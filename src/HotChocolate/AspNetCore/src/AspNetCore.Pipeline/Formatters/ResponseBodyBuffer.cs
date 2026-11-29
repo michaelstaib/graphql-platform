@@ -13,7 +13,12 @@ namespace HotChocolate.AspNetCore.Formatters;
 internal sealed class ResponseBodyBuffer : PipeWriter, IDisposable
 {
     private const int ChunkSize = 64 * 1024;
-    private const int MaxCopySize = 64 * 1024;
+
+    /// <summary>
+    /// The largest span that is requested from the response writer in one copy step.
+    /// </summary>
+    private const int MaxCopySize = 4 * 1024;
+
     private const int MaxCopyPerCall = 1024 * 1024;
 
     [ThreadStatic]
