@@ -243,6 +243,17 @@ To publish without the code order file, set `HotChocolateFusionCodeOrder` to `di
 </PropertyGroup>
 ```
 
+On Linux, the package can keep the type data of the gateway in the executable. By default the Native AOT compiler packs this data and unpacks all of it into memory at startup. With `HotChocolateFusionTypeDataInFile` set to `enable`, the data stays in the executable and only the parts in use are read into memory, which lowers the resident memory and the startup time of the gateway. The executable is larger on disk.
+
+The setting links the gateway for a fixed load address (`PositionIndependentExecutable` is `false`), so the code and data of the executable itself are no longer loaded at a random address. Shared libraries, the heap and the stacks keep their random addresses. The setting is off by default.
+
+```xml
+<PropertyGroup>
+  <PublishAot>true</PublishAot>
+  <HotChocolateFusionTypeDataInFile>enable</HotChocolateFusionTypeDataInFile>
+</PropertyGroup>
+```
+
 # Next Steps
 
 - **"I want to cut the number of subgraph round trips"**: [Batching](./batching.md) covers variable, request, and alias batching, and the per-subgraph capabilities that select them.

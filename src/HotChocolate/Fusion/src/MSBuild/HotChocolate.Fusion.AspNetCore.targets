@@ -10,4 +10,16 @@
     <IlcArg Include="--order:$(MSBuildThisFileDirectory)HotChocolate.Fusion.AspNetCore.order" />
     <IlcArg Include="--file-layout:MethodOrder" />
   </ItemGroup>
+
+  <!--
+    Linux: keeps the type data of the gateway in the executable, so that only the parts in use are read into memory.
+    By default the Native AOT compiler packs this data and unpacks all of it into memory at startup. The data holds
+    addresses, which a program loaded at a random address would have to correct at startup, so the gateway is linked
+    for a fixed load address.
+    HotChocolateFusionTypeDataInFile: enable|disable
+  -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true' AND '$(HotChocolateFusionTypeDataInFile)' == 'enable' AND '$(RuntimeIdentifier)' != '' AND $(RuntimeIdentifier.StartsWith('linux'))">
+    <IlcDehydrate>false</IlcDehydrate>
+    <PositionIndependentExecutable>false</PositionIndependentExecutable>
+  </PropertyGroup>
 </Project>
