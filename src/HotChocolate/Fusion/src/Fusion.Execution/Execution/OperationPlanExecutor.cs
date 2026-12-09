@@ -49,11 +49,19 @@ internal static partial class OperationPlanExecutor
             switch (operationPlan.Operation.Definition.Operation)
             {
                 case OperationType.Query:
-                    await ExecuteQueryAsync(context, operationPlan, executionCts.Token);
+                    await ExecuteQueryAsync(
+                        context,
+                        operationPlan,
+                        executionCts.Token,
+                        registerSignalReset: false);
                     break;
 
                 case OperationType.Mutation:
-                    await ExecuteMutationAsync(context, operationPlan, executionCts.Token);
+                    await ExecuteMutationAsync(
+                        context,
+                        operationPlan,
+                        executionCts.Token,
+                        registerSignalReset: false);
                     break;
 
                 default:
@@ -972,118 +980,40 @@ internal static partial class OperationPlanExecutor
     private static async Task ExecuteQueryAsync(
         OperationPlanContext context,
         IOperationPlan plan,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool registerSignalReset = true)
     {
         var executionState = context.ExecutionState;
 
-        await using var cancellationRegistration = cancellationToken.Register(
-            static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
-            executionState.Signal);
+        var cancellationRegistration = registerSignalReset
+            ? cancellationToken.Register(
+                static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
+                executionState.Signal)
+            : default;
 
-        // GraphQL queries allow us to execute the plan by using full parallelism.
-        // We fill the backlog with all nodes from the operation plan.
-        executionState.FillBacklog(plan);
-
-        // Then we start all root nodes as they can be processed in parallel.
-        foreach (var root in plan.RootNodes)
+        try
         {
-            executionState.StartNode(context, root, cancellationToken);
-        }
+            // GraphQL queries allow us to execute the plan by using full parallelism.
+            // We fill the backlog with all nodes from the operation plan.
+            executionState.FillBacklog(plan);
 
-        while (!cancellationToken.IsCancellationRequested && executionState.IsProcessing())
-        {
-            while (executionState.TryDequeuePendingMerge(out var merge))
+            // Then we start all root nodes as they can be processed in parallel.
+            foreach (var root in plan.RootNodes)
             {
-                executionState.ApplyMerge(context, merge);
+                executionState.StartNode(context, root, cancellationToken);
             }
 
-            while (executionState.TryDequeueCompletedResult(out var result))
+            while (!cancellationToken.IsCancellationRequested && executionState.IsProcessing())
             {
-                while (executionState.TryDequeuePendingMerge(out var merge))
-                {
-                    executionState.ApplyMerge(context, merge);
-                }
-
-                result = executionState.ApplyPendingMergeFailure(result);
-                var node = plan.GetNodeById(result.Id);
-                executionState.CompleteNode(plan, node, result);
-            }
-
-            if (!cancellationToken.IsCancellationRequested)
-            {
-                executionState.EnqueueNextNodes(context, cancellationToken);
-            }
-
-            if (cancellationToken.IsCancellationRequested || !executionState.IsProcessing())
-            {
-                break;
-            }
-
-            // The signal will be set every time a node completes and will release the executor
-            // from the async wait to go through the completed results.
-            await executionState.Signal;
-        }
-
-        await DrainActiveNodesAsync(plan, executionState);
-        executionState.ThrowIfFailed();
-
-        if (context.CollectTelemetry)
-        {
-            context.Traces = executionState.Traces.ToImmutableDictionary();
-        }
-    }
-
-    private static async Task ExecuteMutationAsync(
-        OperationPlanContext context,
-        IOperationPlan plan,
-        CancellationToken cancellationToken)
-    {
-        var executionState = context.ExecutionState;
-
-        await using var cancellationRegistration = cancellationToken.Register(
-            static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
-            executionState.Signal);
-
-        // For mutations, we fill the backlog with all nodes from the operation plan just like for queries.
-        executionState.FillBacklog(plan);
-
-        // The difference here is that the planner has one root node for each mutation field.
-        // We execute the root nodes one after the other to cater for the GraphQL spec mutation algorithm
-        // that requires sequential execution the roots but allows for parallel execution of their subtrees.
-        foreach (var root in plan.RootNodes)
-        {
-            // We start the first root ...
-            executionState.StartNode(context, root, cancellationToken);
-
-            // ... and then process the subtree until its complete.
-            // This is why in the mutation algorithm check for `HasActiveNodes` instead of `IsProcessing` which
-            // would be true as long as there are items on the backlog. `HasActiveNodes` however will be true
-            // as long as there are active nodes that result from processing the current subtree.
-            while (!cancellationToken.IsCancellationRequested && executionState.HasActiveNodes())
-            {
-                while (executionState.TryDequeuePendingMerge(out var merge))
-                {
-                    executionState.ApplyMerge(context, merge);
-                }
-
-                while (executionState.TryDequeueCompletedResult(out var result))
-                {
-                    while (executionState.TryDequeuePendingMerge(out var merge))
-                    {
-                        executionState.ApplyMerge(context, merge);
-                    }
-
-                    result = executionState.ApplyPendingMergeFailure(result);
-                    var node = plan.GetNodeById(result.Id);
-                    executionState.CompleteNode(plan, node, result);
-                }
+                executionState.DrainPendingMerges(context);
+                executionState.DrainCompletedResults(context, plan);
 
                 if (!cancellationToken.IsCancellationRequested)
                 {
                     executionState.EnqueueNextNodes(context, cancellationToken);
                 }
 
-                if (cancellationToken.IsCancellationRequested || !executionState.HasActiveNodes())
+                if (cancellationToken.IsCancellationRequested || !executionState.IsProcessing())
                 {
                     break;
                 }
@@ -1093,18 +1023,94 @@ internal static partial class OperationPlanExecutor
                 await executionState.Signal;
             }
 
-            if (cancellationToken.IsCancellationRequested)
+            await DrainActiveNodesAsync(plan, executionState);
+            executionState.ThrowIfFailed();
+
+            if (context.CollectTelemetry)
             {
-                break;
+                context.Traces = executionState.Traces.ToImmutableDictionary();
             }
         }
-
-        await DrainActiveNodesAsync(plan, executionState);
-        executionState.ThrowIfFailed();
-
-        if (context.CollectTelemetry)
+        finally
         {
-            context.Traces = executionState.Traces.ToImmutableDictionary();
+            if (registerSignalReset)
+            {
+                await cancellationRegistration.DisposeAsync();
+            }
+        }
+    }
+
+    private static async Task ExecuteMutationAsync(
+        OperationPlanContext context,
+        IOperationPlan plan,
+        CancellationToken cancellationToken,
+        bool registerSignalReset = true)
+    {
+        var executionState = context.ExecutionState;
+
+        var cancellationRegistration = registerSignalReset
+            ? cancellationToken.Register(
+                static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
+                executionState.Signal)
+            : default;
+
+        try
+        {
+            // For mutations, we fill the backlog with all nodes from the operation plan just like for queries.
+            executionState.FillBacklog(plan);
+
+            // The difference here is that the planner has one root node for each mutation field.
+            // We execute the root nodes one after the other to cater for the GraphQL spec mutation algorithm
+            // that requires sequential execution the roots but allows for parallel execution of their subtrees.
+            foreach (var root in plan.RootNodes)
+            {
+                // We start the first root ...
+                executionState.StartNode(context, root, cancellationToken);
+
+                // ... and then process the subtree until its complete.
+                // This is why in the mutation algorithm check for `HasActiveNodes` instead of `IsProcessing` which
+                // would be true as long as there are items on the backlog. `HasActiveNodes` however will be true
+                // as long as there are active nodes that result from processing the current subtree.
+                while (!cancellationToken.IsCancellationRequested && executionState.HasActiveNodes())
+                {
+                    executionState.DrainPendingMerges(context);
+                    executionState.DrainCompletedResults(context, plan);
+
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        executionState.EnqueueNextNodes(context, cancellationToken);
+                    }
+
+                    if (cancellationToken.IsCancellationRequested || !executionState.HasActiveNodes())
+                    {
+                        break;
+                    }
+
+                    // The signal will be set every time a node completes and will release the executor
+                    // from the async wait to go through the completed results.
+                    await executionState.Signal;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
+
+            await DrainActiveNodesAsync(plan, executionState);
+            executionState.ThrowIfFailed();
+
+            if (context.CollectTelemetry)
+            {
+                context.Traces = executionState.Traces.ToImmutableDictionary();
+            }
+        }
+        finally
+        {
+            if (registerSignalReset)
+            {
+                await cancellationRegistration.DisposeAsync();
+            }
         }
     }
 
@@ -1190,22 +1196,8 @@ internal static partial class OperationPlanExecutor
 
                     while (!eventToken.IsCancellationRequested && executionState.IsProcessing())
                     {
-                        while (executionState.TryDequeuePendingMerge(out var merge))
-                        {
-                            executionState.ApplyMerge(context, merge);
-                        }
-
-                        while (executionState.TryDequeueCompletedResult(out var nodeResult))
-                        {
-                            while (executionState.TryDequeuePendingMerge(out var merge))
-                            {
-                                executionState.ApplyMerge(context, merge);
-                            }
-
-                            nodeResult = executionState.ApplyPendingMergeFailure(nodeResult);
-                            var node = plan.GetNodeById(nodeResult.Id);
-                            executionState.CompleteNode(plan, node, nodeResult);
-                        }
+                        executionState.DrainPendingMerges(context);
+                        executionState.DrainCompletedResults(context, plan);
 
                         if (!eventToken.IsCancellationRequested)
                         {
@@ -1331,11 +1323,7 @@ internal static partial class OperationPlanExecutor
         // the next request that reuses this context.
         while (executionState.HasActiveNodes())
         {
-            while (executionState.TryDequeueCompletedResult(out var result))
-            {
-                var node = plan.GetNodeById(result.Id);
-                executionState.CompleteNode(plan, node, result);
-            }
+            executionState.DrainCompletedResultsWithoutMerges(plan);
 
             if (!executionState.HasActiveNodes())
             {

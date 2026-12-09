@@ -391,18 +391,18 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         return (_transportUris[node.Id], _transportContentTypes[node.Id]);
     }
 
-    internal void CompleteNode(ExecutionNodeResult result)
-        => _executionState.EnqueueForCompletion(result);
+    internal void CompleteNode(in ExecutionNodeResult result)
+        => _executionState.EnqueueForCompletion(in result);
 
-    internal void EnqueuePendingMerge(PendingMerge merge)
-        => _executionState.EnqueueMerge(merge);
+    internal void EnqueuePendingMerge(in PendingMerge merge)
+        => _executionState.EnqueueMerge(in merge);
 
     /// <summary>
     /// Enqueues a pending merge without signaling the executor.
     /// The node must report its completion afterwards, which signals the executor.
     /// </summary>
-    internal void EnqueuePendingMergeBeforeCompletion(PendingMerge merge)
-        => _executionState.EnqueueMergeBeforeCompletion(merge);
+    internal void EnqueuePendingMergeBeforeCompletion(in PendingMerge merge)
+        => _executionState.EnqueueMergeBeforeCompletion(in merge);
 
     internal ImmutableArray<VariableValues> CreateVariableValueSets(
         SelectionPath selectionSet,
