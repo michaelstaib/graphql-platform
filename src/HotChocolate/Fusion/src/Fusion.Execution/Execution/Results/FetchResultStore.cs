@@ -1620,7 +1620,15 @@ AddErrors_Next:
 
         ReadOnlySpan<CompositeResultDocument.DbRow> producerRows = _reuseProducerRows;
         ReadOnlySpan<int> fieldRowOffsets = default;
+        ReadOnlySpan<int> otherLeafRowOffsets = default;
         var layoutSelectionSetId = -1;
+        var canShareLayout = false;
+        var allowLeafSharing = (_errors is null || _errors.Count == 0)
+            && targets.Length >= 2
+            && producerCount <= 64;
+        Span<int> canonicalLeafTargets = allowLeafSharing
+            ? stackalloc int[producerCount]
+            : [];
 
         for (var i = 0; i < matches.Length; i++)
         {
@@ -1648,7 +1656,30 @@ AddErrors_Next:
             if (target.SelectionSetId != layoutSelectionSetId)
             {
                 layoutSelectionSetId = target.SelectionSetId;
-                fieldRowOffsets = layouts[IndexOfLayout(layouts, layoutSelectionSetId)].FieldRowOffsets;
+                var currentLayout = layouts[IndexOfLayout(layouts, layoutSelectionSetId)];
+                fieldRowOffsets = currentLayout.FieldRowOffsets;
+                canShareLayout = allowLeafSharing && currentLayout.IsLeafOnlySelectionSet;
+
+                if (canShareLayout)
+                {
+                    otherLeafRowOffsets = currentLayout.OtherLeafRowOffsets;
+                    canonicalLeafTargets.Fill(-1);
+                }
+            }
+
+            if (canShareLayout)
+            {
+                var canonicalValue = canonicalLeafTargets[producerIndex];
+
+                if (canonicalValue >= 0
+                    && result.TryShareLeafEntity(
+                        new CompositeResultDocument.Cursor(targets[i]),
+                        target.StartCursor,
+                        new CompositeResultDocument.Cursor(canonicalValue),
+                        otherLeafRowOffsets))
+                {
+                    continue;
+                }
             }
 
             var fieldRows = producerRows.Slice(producerIndex * fieldCount, fieldCount);
@@ -1656,6 +1687,13 @@ AddErrors_Next:
             for (var j = 0; j < fieldRowOffsets.Length; j++)
             {
                 result.AssignLeafValue(target.StartCursor + fieldRowOffsets[j], fieldRows[j]);
+            }
+
+            if (canShareLayout
+                && canonicalLeafTargets[producerIndex] < 0
+                && result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
+            {
+                canonicalLeafTargets[producerIndex] = target.StartCursor.Value;
             }
         }
 

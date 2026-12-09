@@ -37,6 +37,10 @@ public sealed partial class CompositeResultDocument
         internal const int SourceDocumentIdBitCount = 28;
         internal const int MaxSourceDocumentId = (1 << SourceDocumentIdBitCount) - 1;
 
+        // Bit layout of _locationOrRows: low 29 bits hold Location or NumberOfRows; bit 31 marks
+        // a StartObject whose formatted JSON is reused across multiple references.
+        internal const int SharedFormattedBit = unchecked((int)0x80000000);
+
         // 29 bits parent cursor value + 3 reserved
         private readonly int _parent;
 

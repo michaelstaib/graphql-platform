@@ -651,6 +651,81 @@ public sealed partial class CompositeResultDocument
             return Unsafe.ReadUnaligned<DbRow>(ref RowRef(cursor));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool AreLeafRowsPopulated(Cursor startCursor, ReadOnlySpan<int> rowOffsets)
+        {
+            for (var i = 0; i < rowOffsets.Length; i++)
+            {
+                ref var row = ref RowRef(startCursor + rowOffsets[i]);
+                var tokenType = DbRow.ReadTokenType(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset)));
+
+                if (tokenType is < ElementTokenType.String or > ElementTokenType.Null)
+                {
+                    return false;
+                }
+
+                var flags = DbRow.ReadFlags(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset)));
+
+                if ((flags & ElementFlags.Invalidated) != ElementFlags.None)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool TryShareLeafEntity(
+            Cursor referenceSlot,
+            Cursor expectedTarget,
+            Cursor canonicalStart,
+            ReadOnlySpan<int> otherLeafRowOffsets)
+        {
+            for (var i = 0; i < otherLeafRowOffsets.Length; i++)
+            {
+                var offset = otherLeafRowOffsets[i];
+                ref var canonicalRow = ref RowRef(canonicalStart + offset);
+                ref var targetRow = ref RowRef(expectedTarget + offset);
+
+                if (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
+                    != System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
+                {
+                    return false;
+                }
+            }
+
+            ref var slotRow = ref RowRef(referenceSlot);
+            var sourceAndType = Unsafe.ReadUnaligned<int>(
+                ref Unsafe.Add(ref slotRow, DbRow.SourceAndTypeOffset));
+
+            if (DbRow.ReadTokenType(sourceAndType) is not ElementTokenType.Reference)
+            {
+                return false;
+            }
+
+            ref var locationField = ref Unsafe.Add(ref slotRow, DbRow.LocationOrRowsOffset);
+            var currentLocation = DbRow.ReadLocationOrRows(Unsafe.ReadUnaligned<int>(ref locationField));
+
+            if (currentLocation != expectedTarget.Value)
+            {
+                return false;
+            }
+
+            Unsafe.WriteUnaligned(ref locationField, canonicalStart.Value & 0x1FFFFFFF);
+
+            ref var canonicalStartLocation = ref Unsafe.Add(
+                ref RowRef(canonicalStart),
+                DbRow.LocationOrRowsOffset);
+            Unsafe.WriteUnaligned(
+                ref canonicalStartLocation,
+                Unsafe.ReadUnaligned<int>(ref canonicalStartLocation) | DbRow.SharedFormattedBit);
+
+            return true;
+        }
+
         /// <summary>
         /// Gets a reference to the first row of the chunk at <paramref name="chunkIndex"/>.
         /// <paramref name="length"/> is the size of the chunk in bytes.

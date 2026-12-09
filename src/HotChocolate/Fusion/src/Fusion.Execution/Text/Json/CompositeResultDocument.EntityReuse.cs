@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace HotChocolate.Fusion.Text.Json;
 
 public sealed partial class CompositeResultDocument
@@ -31,6 +33,26 @@ public sealed partial class CompositeResultDocument
         }
 
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool AreLeafRowsPopulated(Cursor startCursor, ReadOnlySpan<int> rowOffsets)
+        => _metaDb.AreLeafRowsPopulated(startCursor, rowOffsets);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryShareLeafEntity(
+        Cursor referenceSlot,
+        Cursor expectedTarget,
+        Cursor canonicalStart,
+        ReadOnlySpan<int> otherLeafRowOffsets)
+    {
+        if (_metaDb.TryShareLeafEntity(referenceSlot, expectedTarget, canonicalStart, otherLeafRowOffsets))
+        {
+            _hasSharedFormattedObjects = true;
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
