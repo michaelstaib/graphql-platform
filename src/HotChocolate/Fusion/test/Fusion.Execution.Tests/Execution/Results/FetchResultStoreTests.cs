@@ -3697,6 +3697,103 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateVariableValueSets_Should_DeduplicateThreeScalarAndNullableNullRequirements_When_UsingDirectPath()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            type Item {
+              id: ID!
+              weight: Int
+              fragile: Boolean
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { id weight fragile } }",
+            """
+            {"data":{"items":[
+              {"id":"1","weight":10,"fragile":true},
+              {"id":"1","weight":10,"fragile":true},
+              {"id":"2","weight":null,"fragile":false},
+              {"id":"2","weight":null,"fragile":false}
+            ]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("items"),
+            [],
+            [
+                Requirement(schema, "__fusion_1_id", "id", new NonNullTypeNode(new NamedTypeNode("ID"))),
+                Requirement(schema, "__fusion_2_weight", "weight", new NamedTypeNode("Int")),
+                Requirement(schema, "__fusion_3_fragile", "fragile", new NamedTypeNode("Boolean"))
+            ]);
+
+        // assert
+        RenderVariableValueSets(store, result).MatchInlineSnapshot(
+            """
+            Path: items[0]
+            Additional paths: [items[1]]
+            Variables: {"__fusion_1_id":"1","__fusion_2_weight":10,"__fusion_3_fragile":true}
+            Path: items[2]
+            Additional paths: [items[3]]
+            Variables: {"__fusion_1_id":"2","__fusion_2_weight":null,"__fusion_3_fragile":false}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FallbackToJsonWriter_When_RequirementKeyExceedsDirectPrefixBuffer()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            type Item {
+              id: ID!
+            }
+            """);
+
+        var longKey = "__fusion_" + new string('k', 64);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { id } }",
+            """{"data":{"items":[{"id":"1"},{"id":"1"},{"id":"2"}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("items"),
+            [],
+            [
+                Requirement(schema, longKey, "id", new NonNullTypeNode(new NamedTypeNode("ID")))
+            ]);
+
+        // assert
+        Assert.Equal(2, result.Length);
+        Assert.Equal(1, result[0].AdditionalPaths.Length);
+        Assert.Equal($$"""{"{{longKey}}":"1"}""", Normalize(result[0].Values));
+        Assert.Equal($$"""{"{{longKey}}":"2"}""", Normalize(result[1].Values));
+    }
+
+    [Fact]
     public void CreateVariableValueSets_Should_CopyObjectScalarValue_When_RequirementPathResolvesObjectValuedScalar()
     {
         // arrange
