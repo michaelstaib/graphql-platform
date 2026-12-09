@@ -497,7 +497,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var selections = selectionSet.Selections;
 
         var startObjectCursor = template.ConditionalSelections.IsEmpty
-            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [])
+            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, selections.Length)
             : AppendConditionalObjectBlock(parent, template, selections);
 
         objectContext = new CompositeObjectContext(
@@ -597,12 +597,7 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     internal CompositeResultElement CreateArray(Cursor parent, int length)
     {
-        var cursor = WriteStartArray(parent, length);
-
-        _metaDb.AppendNullRange(cursor.Value, length);
-
-        WriteEndArray();
-
+        var cursor = _metaDb.AppendArrayBlock(parent.Value, length);
         return new CompositeResultElement(this, cursor);
     }
 
