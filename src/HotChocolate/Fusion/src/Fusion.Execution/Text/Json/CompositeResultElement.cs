@@ -62,6 +62,8 @@ public readonly partial struct CompositeResultElement
     /// </summary>
     internal Cursor Cursor => _cursor;
 
+    internal CompositeResultDocument Document => _parent;
+
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     private ElementTokenType TokenType => _parent?.GetElementTokenType(_cursor) ?? ElementTokenType.None;
 

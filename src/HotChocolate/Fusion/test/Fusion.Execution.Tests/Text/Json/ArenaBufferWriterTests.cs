@@ -170,6 +170,34 @@ public class ArenaBufferWriterTests
         Assert.False(matchesDifferent);
     }
 
+    [Fact]
+    public void FirstSegmentFastPaths_Should_MatchMultiSegmentBehavior_When_RangeFitsFirstSegment()
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        using var writer = new ArenaBufferWriter(arena);
+        var aStart = writer.Position;
+        Write(writer, """{"__fusion_1":"42"}"""u8.ToArray());
+        var bStart = writer.Position;
+        Write(writer, """{"__fusion_1":"42"}"""u8.ToArray());
+        var cStart = writer.Position;
+        Write(writer, """{"__fusion_1":"99"}"""u8.ToArray());
+        var length = bStart - aStart;
+
+        // act
+        writer.ResetTo(cStart);
+        var sequence = writer.GetSequence(aStart, length);
+        var hashA = writer.GetHashCode(aStart, length);
+        var hashB = writer.GetHashCode(bStart, length);
+
+        // assert
+        Assert.Equal(cStart, writer.Position);
+        Assert.True(sequence.IsSingleSegment);
+        Assert.Equal("""{"__fusion_1":"42"}""", Encoding.UTF8.GetString(sequence.FirstSpan));
+        Assert.True(writer.SequenceEqual(aStart, bStart, length));
+        Assert.Equal(hashA, hashB);
+    }
+
     private static void Write(ArenaBufferWriter writer, byte[] bytes)
     {
         bytes.CopyTo(writer.GetSpan(bytes.Length));

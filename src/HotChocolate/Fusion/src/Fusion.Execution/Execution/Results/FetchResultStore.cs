@@ -2828,13 +2828,24 @@ AddErrors_Next:
         OperationRequirement requirement,
         string fieldName)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
         var isNonNullRequirement = requirement.Type.Kind is SyntaxKind.NonNullType;
         var lookupName = requirement.InternalAlias ?? fieldName;
         var lookupMemo = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefixBuffer = stackalloc byte[64];
+        var hasDirectPrefix = TryBuildDirectVariablePrefix(
+            (byte)'{',
+            requirement.Key,
+            prefixBuffer,
+            out var prefixLength);
+        var prefix = prefixBuffer[..prefixLength];
+        var prefixHash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix)
+            : 0u;
 
         for (var i = 0; i < elements.Length; i++)
         {
@@ -2845,47 +2856,55 @@ AddErrors_Next:
                 continue;
             }
 
-            var valueKind = value.ValueKind;
-
-            if (valueKind is JsonValueKind.Undefined)
+            if (TryGetDirectRequirementLeaf(
+                value,
+                isNonNullRequirement,
+                out var skip,
+                out var raw))
             {
-                continue;
-            }
+                if (hasDirectPrefix)
+                {
+                    variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            if (valueKind is JsonValueKind.Null && isNonNullRequirement)
+                    var startPosition = writer.Position;
+                    var length = prefix.Length + raw.Length + 1;
+                    var destination = writer.GetSpan(length);
+                    prefix.CopyTo(destination);
+                    raw.CopyTo(destination[prefix.Length..]);
+                    destination[length - 1] = (byte)'}';
+                    writer.Advance(length);
+
+                    var hash = (int)(((ChunkedArrayWriter.ComputeHashCore(prefixHash, raw) * 31u)
+                        + (byte)'}') & 0x7FFFFFFF);
+
+                    if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                    {
+                        additionalPaths.Add(existingIndex, result);
+                        writer.ResetTo(startPosition);
+                        continue;
+                    }
+
+                    _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                    variableValueSets[nextIndex++] = new VariableValues(
+                        result.CompactPath,
+                        JsonSegment.Create(writer.GetSequence(startPosition, length)));
+                    continue;
+                }
+            }
+            else if (skip)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
-            {
-                additionalPaths.Add(duplicateIndex, result);
-                continue;
-            }
-
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-
-            // Write variable JSON: {"key":rawValue}
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement.Key);
-            WriteCompositeResultValueUnsafe(value);
-            _jsonWriter.WriteEndObject();
-
-            // we try to create a VariableValues object,
-            // if that fails the variables already were created and we move on.
-            var entry = TryCreateVariableValuesUnsafe(
+            var entry = TryCreateSingleFallbackVariableValuesUnsafe(
+                writer,
                 result,
-                startPosition,
+                requirement.Key,
+                value,
                 ref additionalPaths,
-                nextIndex,
-                out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+                nextIndex);
 
             if (entry is null)
             {
@@ -2896,6 +2915,30 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateSingleFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key,
+        CompositeResultElement value,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key);
+        WriteCompositeResultValueUnsafe(value);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result,
+            fallbackStartPosition,
+            ref additionalPaths,
+            nextIndex,
+            out _);
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsSingleRequirementSlowPathUnsafe(
@@ -2979,57 +3022,126 @@ AddErrors_Next:
         OperationRequirement requirement2,
         string fieldName2)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
+        var isNonNullRequirement1 = requirement1.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement2 = requirement2.Type.Kind is SyntaxKind.NonNullType;
         var lookupName1 = requirement1.InternalAlias ?? fieldName1;
         var lookupName2 = requirement2.InternalAlias ?? fieldName2;
         var lookupMemo1 = default(PropertyLookupMemo);
         var lookupMemo2 = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefix1Buffer = stackalloc byte[64];
+        Span<byte> prefix2Buffer = stackalloc byte[64];
+        var prefix2Length = 0;
+        var hasDirectPrefix =
+            TryBuildDirectVariablePrefix((byte)'{', requirement1.Key, prefix1Buffer, out var prefix1Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement2.Key, prefix2Buffer, out prefix2Length);
+        var prefix1 = prefix1Buffer[..prefix1Length];
+        var prefix2 = prefix2Buffer[..prefix2Length];
+        var prefix1Hash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix1)
+            : 0u;
 
         foreach (var result in elements)
         {
-            if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out var value1)
-                || value1.ValueKind is JsonValueKind.Undefined
-                || (value1.ValueKind is JsonValueKind.Null
-                    && requirement1.Type.Kind == SyntaxKind.NonNullType))
+            var document = result.Document;
+            CompositeResultElement value1 = default;
+            CompositeResultElement value2 = default;
+
+            if (document.TryGetSelectionSetObject(
+                result.Cursor,
+                out var objectStartCursor,
+                out var selectionSetId,
+                out var numberOfRows))
+            {
+                if (numberOfRows == 1
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName1,
+                        ref lookupMemo1,
+                        out value1)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName2,
+                        ref lookupMemo2,
+                        out value2))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out value1)
+                    || !result.TryGetProperty(lookupName2, ref lookupMemo2, out value2))
+                {
+                    continue;
+                }
+            }
+
+            var isLeaf1 = TryGetDirectRequirementLeaf(value1, isNonNullRequirement1, out var skip1, out var raw1);
+
+            if (skip1)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName2, ref lookupMemo2, out var value2)
-                || value2.ValueKind is JsonValueKind.Undefined
-                || (value2.ValueKind is JsonValueKind.Null
-                    && requirement2.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf2 = TryGetDirectRequirementLeaf(value2, isNonNullRequirement2, out var skip2, out var raw2);
+
+            if (skip2)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value1)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value2)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
+            if (hasDirectPrefix && isLeaf1 && isLeaf2)
             {
-                additionalPaths.Add(duplicateIndex, result);
+                var startPosition = writer.Position;
+                var length = prefix1.Length + raw1.Length + prefix2.Length + raw2.Length + 1;
+                var destination = writer.GetSpan(length);
+                prefix1.CopyTo(destination);
+                var offset = prefix1.Length;
+                raw1.CopyTo(destination[offset..]);
+                offset += raw1.Length;
+                prefix2.CopyTo(destination[offset..]);
+                offset += prefix2.Length;
+                raw2.CopyTo(destination[offset..]);
+                destination[length - 1] = (byte)'}';
+                writer.Advance(length);
+
+                var h = ChunkedArrayWriter.ComputeHashCore(prefix1Hash, raw1);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw2);
+                var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
+
+                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                {
+                    additionalPaths.Add(existingIndex, result);
+                    writer.ResetTo(startPosition);
+                    continue;
+                }
+
+                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                variableValueSets[nextIndex++] = new VariableValues(
+                    result.CompactPath,
+                    JsonSegment.Create(writer.GetSequence(startPosition, length)));
                 continue;
             }
 
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement1.Key);
-            WriteCompositeResultValueUnsafe(value1);
-            _jsonWriter.WritePropertyName(requirement2.Key);
-            WriteCompositeResultValueUnsafe(value2);
-            _jsonWriter.WriteEndObject();
-
-            var entry = TryCreateVariableValuesUnsafe(
-                result, startPosition, ref additionalPaths, nextIndex, out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+            var entry = TryCreateTwoFallbackVariableValuesUnsafe(
+                writer,
+                result,
+                requirement1.Key,
+                value1,
+                requirement2.Key,
+                value2,
+                ref additionalPaths,
+                nextIndex);
 
             if (entry is null)
             {
@@ -3040,6 +3152,30 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateTwoFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key1,
+        CompositeResultElement value1,
+        string key2,
+        CompositeResultElement value2,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key1);
+        WriteCompositeResultValueUnsafe(value1);
+        _jsonWriter.WritePropertyName(key2);
+        WriteCompositeResultValueUnsafe(value2);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result, fallbackStartPosition, ref additionalPaths, nextIndex, out _);
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsTwoRequirementsSlowPathUnsafe(
@@ -3148,70 +3284,159 @@ AddErrors_Next:
         OperationRequirement requirement3,
         string fieldName3)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
+        var isNonNullRequirement1 = requirement1.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement2 = requirement2.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement3 = requirement3.Type.Kind is SyntaxKind.NonNullType;
         var lookupName1 = requirement1.InternalAlias ?? fieldName1;
         var lookupName2 = requirement2.InternalAlias ?? fieldName2;
         var lookupName3 = requirement3.InternalAlias ?? fieldName3;
         var lookupMemo1 = default(PropertyLookupMemo);
         var lookupMemo2 = default(PropertyLookupMemo);
         var lookupMemo3 = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefix1Buffer = stackalloc byte[64];
+        Span<byte> prefix2Buffer = stackalloc byte[64];
+        Span<byte> prefix3Buffer = stackalloc byte[64];
+        var prefix2Length = 0;
+        var prefix3Length = 0;
+        var hasDirectPrefix =
+            TryBuildDirectVariablePrefix((byte)'{', requirement1.Key, prefix1Buffer, out var prefix1Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement2.Key, prefix2Buffer, out prefix2Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement3.Key, prefix3Buffer, out prefix3Length);
+        var prefix1 = prefix1Buffer[..prefix1Length];
+        var prefix2 = prefix2Buffer[..prefix2Length];
+        var prefix3 = prefix3Buffer[..prefix3Length];
+        var prefix1Hash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix1)
+            : 0u;
 
         foreach (var result in elements)
         {
-            if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out var value1)
-                || value1.ValueKind is JsonValueKind.Undefined
-                || (value1.ValueKind is JsonValueKind.Null
-                    && requirement1.Type.Kind == SyntaxKind.NonNullType))
+            var document = result.Document;
+            CompositeResultElement value1 = default;
+            CompositeResultElement value2 = default;
+            CompositeResultElement value3 = default;
+
+            if (document.TryGetSelectionSetObject(
+                result.Cursor,
+                out var objectStartCursor,
+                out var selectionSetId,
+                out var numberOfRows))
+            {
+                if (numberOfRows == 1
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName1,
+                        ref lookupMemo1,
+                        out value1)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName2,
+                        ref lookupMemo2,
+                        out value2)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName3,
+                        ref lookupMemo3,
+                        out value3))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out value1)
+                    || !result.TryGetProperty(lookupName2, ref lookupMemo2, out value2)
+                    || !result.TryGetProperty(lookupName3, ref lookupMemo3, out value3))
+                {
+                    continue;
+                }
+            }
+
+            var isLeaf1 = TryGetDirectRequirementLeaf(value1, isNonNullRequirement1, out var skip1, out var raw1);
+
+            if (skip1)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName2, ref lookupMemo2, out var value2)
-                || value2.ValueKind is JsonValueKind.Undefined
-                || (value2.ValueKind is JsonValueKind.Null
-                    && requirement2.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf2 = TryGetDirectRequirementLeaf(value2, isNonNullRequirement2, out var skip2, out var raw2);
+
+            if (skip2)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName3, ref lookupMemo3, out var value3)
-                || value3.ValueKind is JsonValueKind.Undefined
-                || (value3.ValueKind is JsonValueKind.Null
-                    && requirement3.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf3 = TryGetDirectRequirementLeaf(value3, isNonNullRequirement3, out var skip3, out var raw3);
+
+            if (skip3)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value1)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value2)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value3)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
+            if (hasDirectPrefix && isLeaf1 && isLeaf2 && isLeaf3)
             {
-                additionalPaths.Add(duplicateIndex, result);
+                var startPosition = writer.Position;
+                var length = prefix1.Length + raw1.Length
+                    + prefix2.Length + raw2.Length
+                    + prefix3.Length + raw3.Length
+                    + 1;
+                var destination = writer.GetSpan(length);
+                prefix1.CopyTo(destination);
+                var offset = prefix1.Length;
+                raw1.CopyTo(destination[offset..]);
+                offset += raw1.Length;
+                prefix2.CopyTo(destination[offset..]);
+                offset += prefix2.Length;
+                raw2.CopyTo(destination[offset..]);
+                offset += raw2.Length;
+                prefix3.CopyTo(destination[offset..]);
+                offset += prefix3.Length;
+                raw3.CopyTo(destination[offset..]);
+                destination[length - 1] = (byte)'}';
+                writer.Advance(length);
+
+                var h = ChunkedArrayWriter.ComputeHashCore(prefix1Hash, raw1);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix3);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw3);
+                var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
+
+                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                {
+                    additionalPaths.Add(existingIndex, result);
+                    writer.ResetTo(startPosition);
+                    continue;
+                }
+
+                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                variableValueSets[nextIndex++] = new VariableValues(
+                    result.CompactPath,
+                    JsonSegment.Create(writer.GetSequence(startPosition, length)));
                 continue;
             }
 
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement1.Key);
-            WriteCompositeResultValueUnsafe(value1);
-            _jsonWriter.WritePropertyName(requirement2.Key);
-            WriteCompositeResultValueUnsafe(value2);
-            _jsonWriter.WritePropertyName(requirement3.Key);
-            WriteCompositeResultValueUnsafe(value3);
-            _jsonWriter.WriteEndObject();
-
-            var entry = TryCreateVariableValuesUnsafe(
-                result, startPosition, ref additionalPaths, nextIndex, out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+            var entry = TryCreateThreeFallbackVariableValuesUnsafe(
+                writer,
+                result,
+                requirement1.Key,
+                value1,
+                requirement2.Key,
+                value2,
+                requirement3.Key,
+                value3,
+                ref additionalPaths,
+                nextIndex);
 
             if (entry is null)
             {
@@ -3222,6 +3447,113 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateThreeFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key1,
+        CompositeResultElement value1,
+        string key2,
+        CompositeResultElement value2,
+        string key3,
+        CompositeResultElement value3,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key1);
+        WriteCompositeResultValueUnsafe(value1);
+        _jsonWriter.WritePropertyName(key2);
+        WriteCompositeResultValueUnsafe(value2);
+        _jsonWriter.WritePropertyName(key3);
+        WriteCompositeResultValueUnsafe(value3);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result, fallbackStartPosition, ref additionalPaths, nextIndex, out _);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryGetDirectRequirementLeaf(
+        CompositeResultElement value,
+        bool isNonNullRequirement,
+        out bool skip,
+        out ReadOnlySpan<byte> raw)
+    {
+        if (value.TryGetLeafValueKey(out _, out raw))
+        {
+            skip = false;
+            return true;
+        }
+
+        return TryGetNonLeafRequirement(value, isNonNullRequirement, out skip, out raw);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryGetNonLeafRequirement(
+        CompositeResultElement value,
+        bool isNonNullRequirement,
+        out bool skip,
+        out ReadOnlySpan<byte> raw)
+    {
+        var valueKind = value.ValueKind;
+
+        if (valueKind is JsonValueKind.Undefined
+            || (valueKind is JsonValueKind.Null && isNonNullRequirement))
+        {
+            skip = true;
+            raw = default;
+            return false;
+        }
+
+        skip = false;
+
+        if (valueKind is JsonValueKind.Null)
+        {
+            raw = JsonConstants.NullValue;
+            return true;
+        }
+
+        raw = default;
+        return false;
+    }
+
+    private static bool TryBuildDirectVariablePrefix(
+        byte leadingByte,
+        string key,
+        Span<byte> destination,
+        out int written)
+    {
+        if (key.Length > destination.Length - 4)
+        {
+            written = 0;
+            return false;
+        }
+
+        destination[0] = leadingByte;
+        destination[1] = (byte)'"';
+
+        for (var i = 0; i < key.Length; i++)
+        {
+            var c = key[i];
+
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_')
+            {
+                written = 0;
+                return false;
+            }
+
+            destination[i + 2] = (byte)c;
+        }
+
+        destination[key.Length + 2] = (byte)'"';
+        destination[key.Length + 3] = (byte)':';
+        written = key.Length + 4;
+        return true;
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsThreeRequirementsSlowPathUnsafe(
