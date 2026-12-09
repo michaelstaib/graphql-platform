@@ -95,7 +95,7 @@ internal static class MemorySegmentTablePool
             return;
         }
 
-        Array.Clear(table, 0, table.Length);
+        ClearTable(table);
         s_buckets[BucketIndex(length)].Return(table);
     }
 
@@ -110,7 +110,17 @@ internal static class MemorySegmentTablePool
             return;
         }
 
+        if (tables.Length == 1)
+        {
+            Return(tables[0]);
+            return;
+        }
+
         var bucketedCount = 0;
+        var firstBucketIndex = -1;
+        var allSameBucket = true;
+        var touchedBucketsMask = 0u;
+        MemorySegment[]? singleTable = null;
 
         for (var i = 0; i < tables.Length; i++)
         {
@@ -119,11 +129,25 @@ internal static class MemorySegmentTablePool
 
             if (length >= MinLength && length <= MaxLength && IsPowerOfTwo(length))
             {
-                Array.Clear(table, 0, length);
+                ClearTable(table);
+                var bucketIndex = BucketIndex(length);
+                touchedBucketsMask |= 1u << bucketIndex;
+
+                if (firstBucketIndex < 0)
+                {
+                    firstBucketIndex = bucketIndex;
+                    singleTable = table;
+                }
+                else if (bucketIndex != firstBucketIndex)
+                {
+                    allSameBucket = false;
+                }
+
                 bucketedCount++;
             }
             else
             {
+                allSameBucket = false;
                 s_fallbackPool.Return(table, clearArray: true);
             }
         }
@@ -133,40 +157,109 @@ internal static class MemorySegmentTablePool
             return;
         }
 
+        if (bucketedCount == 1)
+        {
+            s_buckets[firstBucketIndex].Return(singleTable!);
+            return;
+        }
+
+        if (allSameBucket)
+        {
+            s_buckets[firstBucketIndex].ReturnMany(tables);
+            return;
+        }
+
+#if NET8_0_OR_GREATER
+        if (bucketedCount <= SmallBatchCapacity)
+        {
+            SmallTableBatch inlineBatch = default;
+            Span<MemorySegment[]> groupedInline = inlineBatch;
+            ReturnGrouped(tables, groupedInline, touchedBucketsMask);
+            return;
+        }
+#endif
+
         var grouped = s_batchGroupPool.Rent(bucketedCount);
-        var groupedCount = 0;
 
         try
         {
-            for (var bucketIndex = 0; bucketIndex < s_buckets.Length; bucketIndex++)
-            {
-                var bucketLength = MinLength << bucketIndex;
-                var start = groupedCount;
-
-                for (var i = 0; i < tables.Length; i++)
-                {
-                    var table = tables[i];
-
-                    if (table.Length == bucketLength)
-                    {
-                        grouped[groupedCount++] = table;
-                    }
-                }
-
-                var count = groupedCount - start;
-
-                if (count > 0)
-                {
-                    s_buckets[bucketIndex].ReturnMany(grouped.AsSpan(start, count));
-                }
-            }
+            ReturnGrouped(tables, grouped, touchedBucketsMask);
         }
         finally
         {
-            Array.Clear(grouped, 0, groupedCount);
+            Array.Clear(grouped, 0, bucketedCount);
             s_batchGroupPool.Return(grouped);
         }
     }
+
+    private static void ReturnGrouped(
+        ReadOnlySpan<MemorySegment[]> tables,
+        Span<MemorySegment[]> grouped,
+        uint touchedBucketsMask)
+    {
+        var groupedCount = 0;
+
+        while (touchedBucketsMask != 0)
+        {
+#if NET8_0_OR_GREATER
+            var bucketIndex = BitOperations.TrailingZeroCount(touchedBucketsMask);
+#else
+            var bucketIndex = TrailingZeroCountFallback(touchedBucketsMask);
+#endif
+            touchedBucketsMask &= touchedBucketsMask - 1;
+            var bucketLength = MinLength << bucketIndex;
+            var start = groupedCount;
+
+            for (var i = 0; i < tables.Length; i++)
+            {
+                var table = tables[i];
+
+                if (table.Length == bucketLength)
+                {
+                    grouped[groupedCount++] = table;
+                }
+            }
+
+            var count = groupedCount - start;
+
+            if (count == 1)
+            {
+                s_buckets[bucketIndex].Return(grouped[start]);
+            }
+            else if (count > 1)
+            {
+                s_buckets[bucketIndex].ReturnMany(grouped.Slice(start, count));
+            }
+        }
+    }
+
+    private static void ClearTable(MemorySegment[] table)
+        => Array.Clear(table, 0, table.Length);
+
+#if NET8_0_OR_GREATER
+    private const int SmallBatchCapacity = 16;
+
+    [System.Runtime.CompilerServices.InlineArray(SmallBatchCapacity)]
+    private struct SmallTableBatch
+    {
+#pragma warning disable CS0169, IDE0044, IDE0051
+        private MemorySegment[] _element0;
+#pragma warning restore CS0169, IDE0044, IDE0051
+    }
+#else
+    private static int TrailingZeroCountFallback(uint value)
+    {
+        var index = 0;
+
+        while ((value & 1u) == 0)
+        {
+            value >>= 1;
+            index++;
+        }
+
+        return index;
+    }
+#endif
 
     private static int RoundUpToBucketLength(int minLength)
     {
