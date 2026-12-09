@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -770,6 +771,55 @@ public sealed partial class CompositeResultDocument : IDisposable
             sizeOrLength: source.SizeOrLength,
             sourceDocumentId: source.SourceDocumentId,
             flags: source.Flags);
+    }
+
+    /// <summary>
+    /// Assigns multiple leaf value rows into an object starting at <paramref name="startCursor"/>,
+    /// using a single chunk lookup and 16-byte SIMD copies when the fields lie in one chunk.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AssignLeafValues(
+        Cursor startCursor,
+        ReadOnlySpan<int> fieldRowOffsets,
+        ReadOnlySpan<DbRow> fieldRows,
+        int requiredRows)
+    {
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, requiredRows);
+
+        if (!Unsafe.IsNullRef(ref blockStart))
+        {
+            for (var j = 0; j < fieldRowOffsets.Length; j++)
+            {
+                ref readonly var source = ref fieldRows[j];
+                Debug.Assert(IsAssignableLeafValue(source));
+                Debug.Assert(source.OperationReferenceId == 0);
+                Debug.Assert(source.OperationReferenceType is OperationReferenceType.None);
+                Debug.Assert(!source.HasComplexChildren);
+
+                ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
+                var existingToken = DbRow.ReadTokenType(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref dstRow, DbRow.SourceAndTypeOffset)));
+
+                if (existingToken is ElementTokenType.Reference
+                    or ElementTokenType.StartObject
+                    or ElementTokenType.StartArray)
+                {
+                    _layoutVersion++;
+                    _shapeVersion++;
+                }
+
+                ref var srcBytes = ref Unsafe.As<DbRow, byte>(ref Unsafe.AsRef(in source));
+                Vector128.LoadUnsafe(ref srcBytes, DbRow.SelectionAndFlagsOffset)
+                    .StoreUnsafe(ref dstRow, DbRow.SelectionAndFlagsOffset);
+            }
+
+            return;
+        }
+
+        for (var j = 0; j < fieldRowOffsets.Length; j++)
+        {
+            AssignLeafValue(startCursor + fieldRowOffsets[j], fieldRows[j]);
+        }
     }
 
     /// <summary>

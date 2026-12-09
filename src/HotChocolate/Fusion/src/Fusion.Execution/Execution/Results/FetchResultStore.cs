@@ -1512,8 +1512,12 @@ AddErrors_Next:
         nonNullKeys = nonNullKeys[..requiredData.Length];
 
         var result = _result;
+        var keyCount = nonNullKeys.Length;
+        var isSingleKey = HasUniformKeyCount(layouts, 1) && keyCount == 1;
+        var isShortMultiKey = !isSingleKey
+            && keyCount is >= 2 and <= ShortMultiKey.MaxKeyCount
+            && HasUniformKeyCount(layouts, keyCount);
         var producerTable = _variableDedupTable;
-        producerTable.Initialize(producers.Length);
         var producerCount = 0;
 
         // The reused field rows of the producers, fieldCount rows per producer. Every layout has
@@ -1524,6 +1528,24 @@ AddErrors_Next:
         // The keys of the producers are kept back to back at the start of the key buffer; the
         // key of a target is written after them and compared in place.
         var producerKeysLength = 0;
+
+        const int maxShortKeys = 16;
+        Span<ShortSingleKey> producerShortKeys = isSingleKey
+            ? stackalloc ShortSingleKey[maxShortKeys]
+            : [];
+        Span<ShortMultiKey> producerShortMultiKeys = isShortMultiKey
+            ? stackalloc ShortMultiKey[maxShortKeys]
+            : [];
+        var useShortSingleKeys = isSingleKey;
+        var useShortMultiKeys = isShortMultiKey;
+        var producerTableInitialized = false;
+        var rawLeafReader = result.CreateRawLeafValueReader();
+
+        if (!isSingleKey && !isShortMultiKey)
+        {
+            producerTable.Initialize(producers.Length);
+            producerTableInitialized = true;
+        }
 
         // Only entities that hold a leaf value for every reused field and a key that is not
         // all null can produce. The first producer of a key wins.
@@ -1566,11 +1588,145 @@ AddErrors_Next:
                     return false;
             }
 
+            if (isSingleKey)
+            {
+                if (!rawLeafReader.TryGetRawLeafValue(
+                    startCursor + layout.KeyRowOffsets[0],
+                    out var tokenType,
+                    out var value))
+                {
+                    return false;
+                }
+
+                if (tokenType is ElementTokenType.None or ElementTokenType.Null)
+                {
+                    continue;
+                }
+
+                if (useShortSingleKeys)
+                {
+                    if (value.Length <= ShortSingleKey.MaxByteLength)
+                    {
+                        var shortKey = ShortSingleKey.Create(tokenType, value);
+                        var duplicate = false;
+
+                        for (var k = 0; k < producerCount; k++)
+                        {
+                            if (producerShortKeys[k].Equals(shortKey))
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+
+                        if (duplicate)
+                        {
+                            continue;
+                        }
+
+                        if (producerCount < maxShortKeys)
+                        {
+                            producerShortKeys[producerCount++] = shortKey;
+                            continue;
+                        }
+                    }
+
+                    // Spill the accumulated short keys into the hash table.
+                    producerTable.Initialize(producers.Length);
+                    producerTableInitialized = true;
+                    SpillShortSingleKeysUnsafe(
+                        producerShortKeys[..producerCount],
+                        producerTable,
+                        ref producerKeysLength);
+                    useShortSingleKeys = false;
+                }
+
+                if (!producerTableInitialized)
+                {
+                    producerTable.Initialize(producers.Length);
+                    producerTableInitialized = true;
+                }
+
+                var singleKeyLength = WriteSingleRawKeyUnsafe(producerKeysLength, tokenType, value);
+                var singleHash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, singleKeyLength));
+
+                if (producerTable.TryGet(_reuseKeys, singleHash, producerKeysLength, singleKeyLength, out _))
+                {
+                    continue;
+                }
+
+                producerTable.Add(singleHash, producerCount++, producerKeysLength, singleKeyLength);
+                producerKeysLength += singleKeyLength;
+                continue;
+            }
+
+            if (useShortMultiKeys)
+            {
+                var status = TryReadShortMultiKey(
+                    startCursor,
+                    layout.KeyRowOffsets,
+                    nonNullKeys,
+                    ref rawLeafReader,
+                    out var shortMultiKey,
+                    out var hasNonNullMultiKey);
+
+                if (status is ShortKeyReadStatus.Unsupported)
+                {
+                    return false;
+                }
+
+                if (status is ShortKeyReadStatus.NoKey || (status is ShortKeyReadStatus.Ok && !hasNonNullMultiKey))
+                {
+                    continue;
+                }
+
+                if (status is ShortKeyReadStatus.Ok)
+                {
+                    var duplicate = false;
+
+                    for (var k = 0; k < producerCount; k++)
+                    {
+                        if (producerShortMultiKeys[k].Equals(in shortMultiKey, keyCount))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+
+                    if (duplicate)
+                    {
+                        continue;
+                    }
+
+                    if (producerCount < maxShortKeys)
+                    {
+                        producerShortMultiKeys[producerCount++] = shortMultiKey;
+                        continue;
+                    }
+                }
+
+                producerTable.Initialize(producers.Length);
+                producerTableInitialized = true;
+                SpillShortMultiKeysUnsafe(
+                    producerShortMultiKeys[..producerCount],
+                    keyCount,
+                    producerTable,
+                    ref producerKeysLength);
+                useShortMultiKeys = false;
+            }
+
+            if (!producerTableInitialized)
+            {
+                producerTable.Initialize(producers.Length);
+                producerTableInitialized = true;
+            }
+
             if (!TryWriteRawKeyUnsafe(
                 startCursor,
                 layout.KeyRowOffsets,
                 nonNullKeys,
                 producerKeysLength,
+                ref rawLeafReader,
                 out var keyLength,
                 out var hasKey,
                 out var hasNonNullKeyValue))
@@ -1607,9 +1763,37 @@ AddErrors_Next:
 
         // Every target with a key must have a producer before anything is written.
         if (!result.TryGetSelectionSetObjects(targets, targetObjects)
-            || !(HasSingleKey(layouts, nonNullKeys)
-                ? TryFindProducersBySingleKeyUnsafe(targetObjects, matches, layouts, nonNullKeys[0], producerKeysLength)
-                : TryFindProducersUnsafe(targetObjects, matches, layouts, nonNullKeys, producerKeysLength)))
+            || !(isSingleKey
+                ? (useShortSingleKeys
+                    ? TryFindProducersByShortSingleKeyUnsafe(
+                        targetObjects,
+                        matches,
+                        layouts,
+                        nonNullKeys[0],
+                        producerShortKeys[..producerCount],
+                        ref rawLeafReader)
+                    : TryFindProducersBySingleKeyUnsafe(
+                        targetObjects,
+                        matches,
+                        layouts,
+                        nonNullKeys[0],
+                        producerKeysLength,
+                        ref rawLeafReader))
+                : (useShortMultiKeys
+                    ? TryFindProducersByShortMultiKeyUnsafe(
+                        targetObjects,
+                        matches,
+                        layouts,
+                        nonNullKeys,
+                        producerShortMultiKeys[..producerCount],
+                        ref rawLeafReader)
+                    : TryFindProducersUnsafe(
+                        targetObjects,
+                        matches,
+                        layouts,
+                        nonNullKeys,
+                        producerKeysLength,
+                        ref rawLeafReader))))
         {
             return false;
         }
@@ -1621,6 +1805,7 @@ AddErrors_Next:
         ReadOnlySpan<CompositeResultDocument.DbRow> producerRows = _reuseProducerRows;
         ReadOnlySpan<int> fieldRowOffsets = default;
         var layoutSelectionSetId = -1;
+        var layoutRequiredRows = 0;
 
         for (var i = 0; i < matches.Length; i++)
         {
@@ -1648,15 +1833,13 @@ AddErrors_Next:
             if (target.SelectionSetId != layoutSelectionSetId)
             {
                 layoutSelectionSetId = target.SelectionSetId;
-                fieldRowOffsets = layouts[IndexOfLayout(layouts, layoutSelectionSetId)].FieldRowOffsets;
+                var currentLayout = layouts[IndexOfLayout(layouts, layoutSelectionSetId)];
+                fieldRowOffsets = currentLayout.FieldRowOffsets;
+                layoutRequiredRows = currentLayout.MaxRowOffset + 1;
             }
 
             var fieldRows = producerRows.Slice(producerIndex * fieldCount, fieldCount);
-
-            for (var j = 0; j < fieldRowOffsets.Length; j++)
-            {
-                result.AssignLeafValue(target.StartCursor + fieldRowOffsets[j], fieldRows[j]);
-            }
+            result.AssignLeafValues(target.StartCursor, fieldRowOffsets, fieldRows, layoutRequiredRows);
         }
 
         return true;
@@ -1675,8 +1858,9 @@ AddErrors_Next:
         ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
         Span<int> matches,
         ReadOnlySpan<EntityReuseLayout> layouts,
-        ReadOnlySpan<bool> nonNullKeys,
-        int producerKeysLength)
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        int producerKeysLength,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
     {
         var producerTable = _variableDedupTable;
         ReadOnlySpan<int> keyRowOffsets = default;
@@ -1705,6 +1889,7 @@ AddErrors_Next:
                 keyRowOffsets,
                 nonNullKeys,
                 producerKeysLength,
+                ref rawLeafReader,
                 out var keyLength,
                 out var hasKey,
                 out _))
@@ -1729,6 +1914,335 @@ AddErrors_Next:
         return true;
     }
 
+    private static bool TryFindProducersByShortMultiKeyUnsafe(
+        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
+        Span<int> matches,
+        ReadOnlySpan<EntityReuseLayout> layouts,
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        scoped ReadOnlySpan<ShortMultiKey> producerKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
+    {
+        var keyCount = nonNullKeys.Length;
+        ReadOnlySpan<int> keyRowOffsets = default;
+        var layoutSelectionSetId = -1;
+        var lastKey = producerKeys[0];
+        var lastProducerIndex = 0;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            ref readonly var target = ref targets[i];
+
+            if (target.SelectionSetId != layoutSelectionSetId)
+            {
+                var layoutIndex = IndexOfLayout(layouts, target.SelectionSetId);
+
+                if (layoutIndex < 0)
+                {
+                    return false;
+                }
+
+                layoutSelectionSetId = target.SelectionSetId;
+                keyRowOffsets = layouts[layoutIndex].KeyRowOffsets;
+            }
+
+            var status = TryReadShortMultiKey(
+                target.StartCursor,
+                keyRowOffsets,
+                nonNullKeys,
+                ref rawLeafReader,
+                out var targetKey,
+                out _);
+
+            if (status is ShortKeyReadStatus.NoKey)
+            {
+                matches[i] = -1;
+                continue;
+            }
+
+            if (status is not ShortKeyReadStatus.Ok)
+            {
+                return false;
+            }
+
+            if (targetKey.Equals(in lastKey, keyCount))
+            {
+                matches[i] = lastProducerIndex;
+                continue;
+            }
+
+            var found = -1;
+
+            for (var p = 0; p < producerKeys.Length; p++)
+            {
+                if (producerKeys[p].Equals(in targetKey, keyCount))
+                {
+                    found = p;
+                    break;
+                }
+            }
+
+            if (found < 0)
+            {
+                return false;
+            }
+
+            lastKey = targetKey;
+            lastProducerIndex = found;
+            matches[i] = found;
+        }
+
+        return true;
+    }
+
+    private static ShortKeyReadStatus TryReadShortMultiKey(
+        CompositeResultDocument.Cursor startCursor,
+        ReadOnlySpan<int> keyRowOffsets,
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader,
+        out ShortMultiKey key,
+        out bool hasNonNullKeyValue)
+    {
+        key = default;
+        hasNonNullKeyValue = false;
+        var overflow = false;
+
+        for (var i = 0; i < keyRowOffsets.Length; i++)
+        {
+            if (!rawLeafReader.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
+            {
+                return ShortKeyReadStatus.Unsupported;
+            }
+
+            if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKeys[i]))
+            {
+                return ShortKeyReadStatus.NoKey;
+            }
+
+            hasNonNullKeyValue |= tokenType is not ElementTokenType.Null;
+
+            if (value.Length > ShortSingleKey.MaxByteLength)
+            {
+                overflow = true;
+                continue;
+            }
+
+            if (!overflow)
+            {
+                var part = ShortSingleKey.Create(tokenType, value);
+
+                switch (i)
+                {
+                    case 0:
+                        key.K0 = part;
+                        break;
+                    case 1:
+                        key.K1 = part;
+                        break;
+                    case 2:
+                        key.K2 = part;
+                        break;
+                    default:
+                        key.K3 = part;
+                        break;
+                }
+            }
+        }
+
+        return overflow ? ShortKeyReadStatus.Overflow : ShortKeyReadStatus.Ok;
+    }
+
+    private void SpillShortMultiKeysUnsafe(
+        ReadOnlySpan<ShortMultiKey> producerKeys,
+        int keyCount,
+        VariableDedupTable producerTable,
+        ref int producerKeysLength)
+    {
+        Span<byte> bytes = stackalloc byte[ShortSingleKey.MaxByteLength];
+
+        for (var i = 0; i < producerKeys.Length; i++)
+        {
+            ref readonly var multiKey = ref producerKeys[i];
+            var start = producerKeysLength;
+
+            for (var k = 0; k < keyCount; k++)
+            {
+                var part = multiKey.GetPart(k);
+                var length = part.Length;
+                part.CopyBytesTo(bytes);
+                producerKeysLength += WriteSingleRawKeyUnsafe(
+                    producerKeysLength,
+                    part.TokenType,
+                    bytes[..length]);
+            }
+
+            var totalLength = producerKeysLength - start;
+            var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(start, totalLength));
+            producerTable.Add(hash, i, start, totalLength);
+        }
+    }
+
+    private enum ShortKeyReadStatus : byte
+    {
+        Ok = 0,
+        NoKey = 1,
+        Overflow = 2,
+        Unsupported = 3
+    }
+
+    private struct ShortMultiKey
+    {
+        public const int MaxKeyCount = 4;
+
+        public ShortSingleKey K0;
+        public ShortSingleKey K1;
+        public ShortSingleKey K2;
+        public ShortSingleKey K3;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool Equals(in ShortMultiKey other, int keyCount)
+        {
+            if (!K0.Equals(other.K0) || !K1.Equals(other.K1))
+            {
+                return false;
+            }
+
+            if (keyCount >= 3 && !K2.Equals(other.K2))
+            {
+                return false;
+            }
+
+            return keyCount < 4 || K3.Equals(other.K3);
+        }
+
+        public readonly ShortSingleKey GetPart(int index)
+            => index switch
+            {
+                0 => K0,
+                1 => K1,
+                2 => K2,
+                _ => K3
+            };
+    }
+
+    /// <summary>
+    /// Does what <see cref="TryFindProducersUnsafe"/> does for entities identified by one short key
+    /// when all producer keys fit in the inline table.
+    /// </summary>
+    private static bool TryFindProducersByShortSingleKeyUnsafe(
+        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
+        Span<int> matches,
+        ReadOnlySpan<EntityReuseLayout> layouts,
+        bool nonNullKey,
+        scoped ReadOnlySpan<ShortSingleKey> producerKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
+    {
+        var layoutSelectionSetId = -1;
+        var keyRowOffset = 0;
+        var lastKey = producerKeys[0];
+        var lastProducerIndex = 0;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            ref readonly var target = ref targets[i];
+
+            if (target.SelectionSetId != layoutSelectionSetId)
+            {
+                var layoutIndex = IndexOfLayout(layouts, target.SelectionSetId);
+
+                if (layoutIndex < 0)
+                {
+                    return false;
+                }
+
+                layoutSelectionSetId = target.SelectionSetId;
+                keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
+            }
+
+            if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
+            {
+                return false;
+            }
+
+            if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKey))
+            {
+                matches[i] = -1;
+                continue;
+            }
+
+            if (value.Length > ShortSingleKey.MaxByteLength)
+            {
+                return false;
+            }
+
+            var targetKey = ShortSingleKey.Create(tokenType, value);
+
+            if (targetKey.Equals(lastKey))
+            {
+                matches[i] = lastProducerIndex;
+                continue;
+            }
+
+            var found = -1;
+
+            for (var p = 0; p < producerKeys.Length; p++)
+            {
+                if (producerKeys[p].Equals(targetKey))
+                {
+                    found = p;
+                    break;
+                }
+            }
+
+            if (found < 0)
+            {
+                return false;
+            }
+
+            lastKey = targetKey;
+            lastProducerIndex = found;
+            matches[i] = found;
+        }
+
+        return true;
+    }
+
+    private void SpillShortSingleKeysUnsafe(
+        ReadOnlySpan<ShortSingleKey> producerKeys,
+        VariableDedupTable producerTable,
+        ref int producerKeysLength)
+    {
+        Span<byte> bytes = stackalloc byte[ShortSingleKey.MaxByteLength];
+
+        for (var i = 0; i < producerKeys.Length; i++)
+        {
+            var shortKey = producerKeys[i];
+            var length = shortKey.Length;
+            shortKey.CopyBytesTo(bytes);
+            var keyLength = WriteSingleRawKeyUnsafe(producerKeysLength, shortKey.TokenType, bytes[..length]);
+            var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, keyLength));
+            producerTable.Add(hash, i, producerKeysLength, keyLength);
+            producerKeysLength += keyLength;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int WriteSingleRawKeyUnsafe(int start, ElementTokenType tokenType, ReadOnlySpan<byte> value)
+    {
+        const int prefixLength = sizeof(byte) + sizeof(int);
+        var keyLength = prefixLength + value.Length;
+
+        if (start + keyLength > _reuseKeys.Length)
+        {
+            EnsureLength(ref _reuseKeys, Math.Max((start + keyLength) * 2, 256), start);
+        }
+
+        var span = _reuseKeys.AsSpan(start, keyLength);
+        span[0] = (byte)tokenType;
+        BinaryPrimitives.WriteInt32LittleEndian(span[sizeof(byte)..], value.Length);
+        value.CopyTo(span[prefixLength..]);
+        return keyLength;
+    }
+
     /// <summary>
     /// Does what <see cref="TryFindProducersUnsafe"/> does for entities that one key value identifies.
     /// </summary>
@@ -1737,10 +2251,10 @@ AddErrors_Next:
         Span<int> matches,
         ReadOnlySpan<EntityReuseLayout> layouts,
         bool nonNullKey,
-        int producerKeysLength)
+        int producerKeysLength,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
     {
         const int prefixLength = sizeof(byte) + sizeof(int);
-        var result = _result;
         var producerTable = _variableDedupTable;
         var keys = _reuseKeys;
         var layoutSelectionSetId = -1;
@@ -1764,7 +2278,7 @@ AddErrors_Next:
                 keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
             }
 
-            if (!result.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
+            if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
             {
                 return false;
             }
@@ -1797,19 +2311,90 @@ AddErrors_Next:
         return true;
     }
 
-    /// <summary>
-    /// Determines whether one key value identifies the entities of every layout.
-    /// </summary>
-    private static bool HasSingleKey(ReadOnlySpan<EntityReuseLayout> layouts, ReadOnlySpan<bool> nonNullKeys)
+    private readonly struct ShortSingleKey(ulong payload, ushort meta)
     {
-        if (nonNullKeys.Length != 1)
+        public const int MaxByteLength = sizeof(ulong);
+
+        private readonly ulong _payload = payload;
+        private readonly ushort _meta = meta;
+
+        public ElementTokenType TokenType => (ElementTokenType)(_meta >> 8);
+
+        public int Length => _meta & 0xFF;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ShortSingleKey Create(ElementTokenType tokenType, ReadOnlySpan<byte> value)
         {
-            return false;
+            var len = value.Length;
+            Debug.Assert((uint)len <= MaxByteLength);
+
+            ulong payload = 0;
+
+            if (len > 0)
+            {
+                ref var src = ref MemoryMarshal.GetReference(value);
+
+                switch (len)
+                {
+                    case 1:
+                        payload = src;
+                        break;
+                    case 2:
+                        payload = Unsafe.ReadUnaligned<ushort>(ref src);
+                        break;
+                    case 3:
+                        payload = Unsafe.ReadUnaligned<ushort>(ref src)
+                            | ((ulong)Unsafe.Add(ref src, 2) << 16);
+                        break;
+                    case 4:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src);
+                        break;
+                    case 5:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.Add(ref src, 4) << 32);
+                        break;
+                    case 6:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 4)) << 32);
+                        break;
+                    case 7:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 4)) << 32)
+                            | ((ulong)Unsafe.Add(ref src, 6) << 48);
+                        break;
+                    case 8:
+                        payload = Unsafe.ReadUnaligned<ulong>(ref src);
+                        break;
+                }
+            }
+
+            return new ShortSingleKey(payload, (ushort)(((int)tokenType << 8) | len));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool Equals(ShortSingleKey other)
+            => _payload == other._payload && _meta == other._meta;
+
+        public void CopyBytesTo(Span<byte> destination)
+        {
+            var payload = _payload;
+            var len = Length;
+
+            for (var i = 0; i < len; i++)
+            {
+                destination[i] = (byte)(payload >> (i * 8));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Determines whether every layout uses exactly <paramref name="keyCount"/> key values.
+    /// </summary>
+    private static bool HasUniformKeyCount(ReadOnlySpan<EntityReuseLayout> layouts, int keyCount)
+    {
         foreach (var layout in layouts)
         {
-            if (layout.KeyRowOffsets.Length != 1)
+            if (layout.KeyRowOffsets.Length != keyCount)
             {
                 return false;
             }
@@ -1871,8 +2456,9 @@ AddErrors_Next:
     private bool TryWriteRawKeyUnsafe(
         CompositeResultDocument.Cursor startCursor,
         ReadOnlySpan<int> keyRowOffsets,
-        ReadOnlySpan<bool> nonNullKeys,
+        scoped ReadOnlySpan<bool> nonNullKeys,
         int start,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader,
         out int length,
         out bool hasKey,
         out bool hasNonNullKeyValue)
@@ -1885,7 +2471,7 @@ AddErrors_Next:
 
         for (var i = 0; i < keyRowOffsets.Length; i++)
         {
-            if (!_result.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
+            if (!rawLeafReader.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
             {
                 return false;
             }
