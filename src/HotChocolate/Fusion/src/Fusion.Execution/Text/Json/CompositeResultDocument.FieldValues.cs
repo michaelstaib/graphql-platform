@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using HotChocolate.Types;
 
 namespace HotChocolate.Fusion.Text.Json;
 
@@ -54,26 +56,74 @@ public sealed partial class CompositeResultDocument
             }
 
             var valueCursor = cursor + (memo.PropertyRowIndex + 1);
-            var valueStart = valueCursor;
-            var valueRow = _metaDb.GetValue(ref valueStart);
+            var rawRow = _metaDb.Get(valueCursor);
+            var tokenType = rawRow.TokenType;
 
-            switch (valueRow.TokenType)
+            if (tokenType is ElementTokenType.None or ElementTokenType.Null)
             {
-                case ElementTokenType.None:
-                case ElementTokenType.Null:
-                    continue;
+                continue;
+            }
 
-                case ElementTokenType.StartObject:
+            if (tokenType is ElementTokenType.Reference)
+            {
+                if (memo.IsObjectField)
+                {
                     AppendCursor(ref values, ref count, valueCursor.Value);
                     continue;
+                }
 
-                case ElementTokenType.StartArray:
-                    AppendListElements(valueStart, valueRow.NumberOfRows, ref values, ref count);
+                var valueStart = new Cursor(rawRow.Location);
+                var valueRow = _metaDb.GetValue(ref valueStart);
+
+                if (valueRow.TokenType is ElementTokenType.StartArray)
+                {
+                    if (memo.IsFlatList)
+                    {
+                        AppendFlatListElements(valueStart, valueRow.NumberOfRows, ref values, ref count);
+                    }
+                    else
+                    {
+                        AppendListElements(valueStart, valueRow.NumberOfRows, ref values, ref count);
+                    }
+
                     continue;
+                }
 
-                default:
-                    return i;
+                if (valueRow.TokenType is ElementTokenType.StartObject)
+                {
+                    AppendCursor(ref values, ref count, valueCursor.Value);
+                    continue;
+                }
+
+                if (valueRow.TokenType is ElementTokenType.None or ElementTokenType.Null)
+                {
+                    continue;
+                }
+
+                return i;
             }
+
+            if (tokenType is ElementTokenType.StartObject)
+            {
+                AppendCursor(ref values, ref count, valueCursor.Value);
+                continue;
+            }
+
+            if (tokenType is ElementTokenType.StartArray)
+            {
+                if (memo.IsFlatList)
+                {
+                    AppendFlatListElements(valueCursor, rawRow.NumberOfRows, ref values, ref count);
+                }
+                else
+                {
+                    AppendListElements(valueCursor, rawRow.NumberOfRows, ref values, ref count);
+                }
+
+                continue;
+            }
+
+            return i;
         }
 
         return objects.Length;
@@ -89,11 +139,68 @@ public sealed partial class CompositeResultDocument
         {
             memo.PropertyRowIndex = ((selection.Id - selectionSet.Id - 1) * 2) + 1;
             memo.Hit = true;
+            var unwrappedKind = selection.UnwrappedKind;
+            memo.IsFlatList = unwrappedKind is TypeKind.List
+                && selection.ListElementKind is not TypeKind.List;
+            memo.IsObjectField = unwrappedKind
+                is TypeKind.Object or TypeKind.Interface or TypeKind.Union;
             return;
         }
 
         memo.PropertyRowIndex = 0;
         memo.Hit = false;
+        memo.IsFlatList = false;
+        memo.IsObjectField = false;
+    }
+
+    private void AppendFlatListElements(Cursor list, int numberOfRows, ref int[] values, ref int count)
+    {
+        var elementCount = numberOfRows - 1;
+
+        if (elementCount <= 0)
+        {
+            return;
+        }
+
+        var first = list + 1;
+        ref var chunk = ref _metaDb.GetChunk(first.Chunk, out var chunkBytes);
+        var firstByteOffset = first.ByteOffset;
+
+        if ((long)elementCount * DbRow.Size <= chunkBytes - firstByteOffset)
+        {
+            var required = count + elementCount;
+
+            if (required > values.Length)
+            {
+                GrowCursors(ref values, count, required);
+            }
+
+            ref var rowRef = ref Unsafe.Add(ref chunk, firstByteOffset);
+            ref var dst = ref MemoryMarshal.GetArrayDataReference(values);
+            var outCount = count;
+            var cursorVal = first.Value;
+
+            for (var i = 0; i < elementCount; i++)
+            {
+                var tokenType = DbRow.ReadTokenType(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref rowRef, DbRow.SourceAndTypeOffset)));
+
+                if (tokenType is ElementTokenType.Reference
+                    or ElementTokenType.StartObject
+                    or (>= ElementTokenType.String and <= ElementTokenType.False))
+                {
+                    Unsafe.Add(ref dst, outCount++) = cursorVal;
+                }
+
+                rowRef = ref Unsafe.Add(ref rowRef, DbRow.Size);
+                cursorVal++;
+            }
+
+            count = outCount;
+            return;
+        }
+
+        AppendListElements(list, numberOfRows, ref values, ref count);
     }
 
     private void AppendListElements(Cursor list, int numberOfRows, ref int[] values, ref int count)
@@ -123,16 +230,17 @@ public sealed partial class CompositeResultDocument
     {
         if (count == values.Length)
         {
-            GrowCursors(ref values, count);
+            GrowCursors(ref values, count, count + 1);
         }
 
         values[count++] = cursor;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void GrowCursors(ref int[] values, int count)
+    private static void GrowCursors(ref int[] values, int count, int minLength)
     {
-        var grown = ArrayPool<int>.Shared.Rent(Math.Max(64, values.Length * 2));
+        var targetLength = Math.Max(minLength, Math.Max(64, values.Length * 2));
+        var grown = ArrayPool<int>.Shared.Rent(targetLength);
         values.AsSpan(0, count).CopyTo(grown);
 
         if (values.Length > 0)
