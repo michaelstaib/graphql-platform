@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using HotChocolate.Buffers;
 
@@ -141,13 +142,11 @@ public sealed partial class SourceResultDocument
         var containerHasComplexBits = 0UL;
         var stackIndex = 0;
 
-        // With an expected shape every open container has the shape node of its object, or of the
-        // objects of its elements, and every open object has the position of the next expected
-        // field. An object that had a property other than the expected one is marked in
-        // containerMismatchBits, an object that had a property that it does not expect at all in
+        // With an expected shape every open container tracks the shape node of its object (or of
+        // the objects of its elements) and the position of the next expected field inside
+        // Container. An object that had a property other than the expected one is marked in
+        // containerMismatchBits, an object that had an unexpected property in
         // containerUnknownNameBits. pendingShape is the shape node of the value that is read next.
-        var containerShapes = TShape.HasShape ? stackalloc int[MaxSourceDepth] : default;
-        var containerNextFields = TShape.HasShape ? stackalloc int[MaxSourceDepth] : default;
         var containerMismatchBits = 0UL;
         var containerUnknownNameBits = 0UL;
         var pendingShape = SourceResultShape.NoNode;
@@ -232,13 +231,14 @@ ReadValue:
                         containerHasComplexBits |= 1UL << (stackIndex - 1);
                     }
 
-                    containers[stackIndex] = new Container(rowWriter.Reserve(ref metaDb), location);
+                    containers[stackIndex] = new Container(
+                        rowWriter.Reserve(ref metaDb),
+                        location,
+                        TShape.HasShape ? pendingShape : SourceResultShape.NoNode);
                     containerHasComplexBits &= ~(1UL << stackIndex);
 
                     if (TShape.HasShape)
                     {
-                        containerShapes[stackIndex] = pendingShape;
-                        containerNextFields[stackIndex] = 0;
                         containerMismatchBits &= ~(1UL << stackIndex);
                         containerUnknownNameBits &= ~(1UL << stackIndex);
                     }
@@ -284,11 +284,21 @@ ReadValue:
                     goto AfterValue;
 
                 case (byte)'t':
-                    end = ReadLiteral(data, position, offset, "true"u8);
-
-                    if (end < 0)
+                    if (BitConverter.IsLittleEndian
+                        && data.Length - position >= 4
+                        && Unsafe.ReadUnaligned<uint>(
+                            ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position)) == 0x65757274u)
                     {
-                        goto IncompleteValue;
+                        end = position + 4;
+                    }
+                    else
+                    {
+                        end = ReadLiteral(data, position, offset, "true"u8);
+
+                        if (end < 0)
+                        {
+                            goto IncompleteValue;
+                        }
                     }
 
                     rowWriter.Append(
@@ -302,11 +312,21 @@ ReadValue:
                     goto AfterValue;
 
                 case (byte)'f':
-                    end = ReadLiteral(data, position, offset, "false"u8);
-
-                    if (end < 0)
+                    if (BitConverter.IsLittleEndian
+                        && data.Length - position >= 5
+                        && Unsafe.ReadUnaligned<uint>(
+                            ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position + 1)) == 0x65736C61u)
                     {
-                        goto IncompleteValue;
+                        end = position + 5;
+                    }
+                    else
+                    {
+                        end = ReadLiteral(data, position, offset, "false"u8);
+
+                        if (end < 0)
+                        {
+                            goto IncompleteValue;
+                        }
                     }
 
                     rowWriter.Append(
@@ -320,11 +340,21 @@ ReadValue:
                     goto AfterValue;
 
                 case (byte)'n':
-                    end = ReadLiteral(data, position, offset, "null"u8);
-
-                    if (end < 0)
+                    if (BitConverter.IsLittleEndian
+                        && data.Length - position >= 4
+                        && Unsafe.ReadUnaligned<uint>(
+                            ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position)) == 0x6C6C756Eu)
                     {
-                        goto IncompleteValue;
+                        end = position + 4;
+                    }
+                    else
+                    {
+                        end = ReadLiteral(data, position, offset, "null"u8);
+
+                        if (end < 0)
+                        {
+                            goto IncompleteValue;
+                        }
                     }
 
                     rowWriter.Append(
@@ -384,11 +414,12 @@ ContainerStart:
 
             if (isArray)
             {
-                containers[stackIndex - 1].ChildCount++;
+                ref var arrayContainer = ref containers[stackIndex - 1];
+                arrayContainer.ChildCount++;
 
                 if (TShape.HasShape)
                 {
-                    pendingShape = containerShapes[stackIndex - 1];
+                    pendingShape = arrayContainer.ShapeNode;
                 }
 
                 goto ReadValue;
@@ -443,6 +474,7 @@ AfterValue:
 
 EndContainer:
             stackIndex--;
+            ref var closing = ref containers[stackIndex];
             isArray = (containerIsArrayBits & (1UL << stackIndex)) != 0;
             shapeNode = SourceResultShape.NoNode;
 
@@ -450,26 +482,25 @@ EndContainer:
             // an object of its shape node.
             if (TShape.HasShape
                 && !isArray
-                && containerShapes[stackIndex] >= 0
+                && closing.ShapeNode >= 0
                 && (containerMismatchBits & (1UL << stackIndex)) == 0)
             {
-                ref readonly var closedNode = ref shapeNodes[containerShapes[stackIndex]];
+                ref readonly var closedNode = ref shapeNodes[closing.ShapeNode];
 
-                if (closedNode.IsIdentified && containerNextFields[stackIndex] == closedNode.FieldCount)
+                if (closedNode.IsIdentified && closing.NextField == closedNode.FieldCount)
                 {
-                    shapeNode = containerShapes[stackIndex];
+                    shapeNode = closing.ShapeNode;
                 }
             }
 
-            CloseContainer(
+            rowWriter.CloseContainer(
                 ref metaDb,
-                ref rowWriter,
                 isArray ? JsonTokenType.StartArray : JsonTokenType.StartObject,
                 isArray ? JsonTokenType.EndArray : JsonTokenType.EndObject,
-                containers[stackIndex].Start,
-                containers[stackIndex].StartLocation,
+                closing.Start,
+                closing.StartLocation,
                 MapLocation(position, singleChunk, ref locationChunk, ref locationChunkStart, ref locationChunkEnd),
-                containers[stackIndex].ChildCount,
+                closing.ChildCount,
                 (containerHasComplexBits & (1UL << stackIndex)) != 0,
                 shapeNode);
             position++;
@@ -499,23 +530,26 @@ AfterComma:
 
             if ((containerIsArrayBits & (1UL << (stackIndex - 1))) != 0)
             {
-                containers[stackIndex - 1].ChildCount++;
+                ref var arrayContainer = ref containers[stackIndex - 1];
+                arrayContainer.ChildCount++;
 
                 if (TShape.HasShape)
                 {
-                    pendingShape = containerShapes[stackIndex - 1];
+                    pendingShape = arrayContainer.ShapeNode;
                 }
 
                 goto ReadValue;
             }
 
 ReadPropertyName:
-            if (TShape.HasShape && containerShapes[stackIndex - 1] >= 0)
+            ref var objectContainer = ref containers[stackIndex - 1];
+
+            if (TShape.HasShape && objectContainer.ShapeNode >= 0)
             {
                 // The next expected field of the object is compared with the input as a whole
                 // token, which is the property name with its quotes and the colon after it.
-                ref readonly var objectNode = ref shapeNodes[containerShapes[stackIndex - 1]];
-                var nextField = containerNextFields[stackIndex - 1];
+                ref readonly var objectNode = ref shapeNodes[objectContainer.ShapeNode];
+                var nextField = objectContainer.NextField;
 
                 if ((uint)nextField < (uint)objectNode.FieldCount)
                 {
@@ -530,8 +564,8 @@ ReadPropertyName:
                             expectedField.TokenLength - 1,
                             numberOfRows: 1,
                             hasComplexChildren: false);
-                        containers[stackIndex - 1].ChildCount++;
-                        containerNextFields[stackIndex - 1] = nextField + 1;
+                        objectContainer.ChildCount++;
+                        objectContainer.NextField = nextField + 1;
                         pendingShape = expectedField.Child;
                         position += expectedField.TokenLength;
                         goto SkipToValue;
@@ -572,16 +606,16 @@ ReadPropertyName:
                 end - position,
                 numberOfRows: 1,
                 hasComplexChildren: escaped);
-            containers[stackIndex - 1].ChildCount++;
+            objectContainer.ChildCount++;
 
             if (TShape.HasShape)
             {
-                pendingShape = containerShapes[stackIndex - 1] < 0
+                pendingShape = objectContainer.ShapeNode < 0
                     ? SourceResultShape.NoNode
                     : shape!.ResolveUnexpectedName(
-                        containerShapes[stackIndex - 1],
+                        objectContainer.ShapeNode,
                         escaped ? default : data[position..end],
-                        ref containerNextFields[stackIndex - 1],
+                        ref objectContainer.NextField,
                         ref containerMismatchBits,
                         ref containerUnknownNameBits,
                         stackIndex - 1);
@@ -657,15 +691,16 @@ ContinueString:
                 goto AfterValue;
             }
 
-            containers[stackIndex - 1].ChildCount++;
+            ref var resumedObjectContainer = ref containers[stackIndex - 1];
+            resumedObjectContainer.ChildCount++;
 
             // The bytes of the name are not in one window, so the name is not compared.
             if (TShape.HasShape)
             {
                 pendingShape = shape!.ResolveUnexpectedName(
-                    containerShapes[stackIndex - 1],
+                    resumedObjectContainer.ShapeNode,
                     default,
-                    ref containerNextFields[stackIndex - 1],
+                    ref resumedObjectContainer.NextField,
                     ref containerMismatchBits,
                     ref containerUnknownNameBits,
                     stackIndex - 1);
@@ -1157,7 +1192,14 @@ NextWindow:
             return -1;
         }
 
-        if (data[position] == (byte)'.')
+        var nextByte = data[position];
+
+        if (nextByte is (byte)',' or (byte)'}' or (byte)']')
+        {
+            return position;
+        }
+
+        if (nextByte == (byte)'.')
         {
             position++;
 
@@ -1408,13 +1450,17 @@ NextWindow:
     /// <summary>
     /// An open container of the parser.
     /// </summary>
-    private struct Container(Cursor start, int startLocation)
+    private struct Container(Cursor start, int startLocation, int shapeNode)
     {
         public readonly Cursor Start = start;
 
         public readonly int StartLocation = startLocation;
 
         public int ChildCount;
+
+        public int ShapeNode = shapeNode;
+
+        public int NextField;
     }
 
     /// <summary>
