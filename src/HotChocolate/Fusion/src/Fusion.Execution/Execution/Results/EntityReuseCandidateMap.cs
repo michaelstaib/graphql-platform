@@ -423,7 +423,37 @@ internal sealed class EntityReuseCandidateMap
             fieldRowOffsets[i] = CompositeResultDocument.GetValueRowOffset(selectionSet, selection);
         }
 
-        return new EntityReuseLayout(selectionSet.Id, keyRowOffsets, fieldRowOffsets);
+        var isLeafOnly = selectionSet.ObjectTemplate.ConditionalSelections.IsEmpty;
+        List<int>? otherLeafOffsets = null;
+
+        if (isLeafOnly)
+        {
+            foreach (var selection in selectionSet.Selections)
+            {
+                if (!selection.IsLeaf || selection.IsConditional)
+                {
+                    isLeafOnly = false;
+                    otherLeafOffsets = null;
+                    break;
+                }
+
+                var offset = CompositeResultDocument.GetValueRowOffset(selectionSet, selection);
+
+                if (Array.IndexOf(keyRowOffsets, offset) < 0
+                    && Array.IndexOf(fieldRowOffsets, offset) < 0)
+                {
+                    otherLeafOffsets ??= [];
+                    otherLeafOffsets.Add(offset);
+                }
+            }
+        }
+
+        return new EntityReuseLayout(
+            selectionSet.Id,
+            keyRowOffsets,
+            fieldRowOffsets,
+            isLeafOnly,
+            otherLeafOffsets is null ? [] : [.. otherLeafOffsets]);
     }
 
     private static bool IsProducer(

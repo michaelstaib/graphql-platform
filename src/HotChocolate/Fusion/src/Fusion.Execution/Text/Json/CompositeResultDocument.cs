@@ -25,6 +25,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     private NullMarkerState _nullMarkerState;
     private int _layoutVersion;
     private int _shapeVersion;
+    private bool _hasSharedFormattedObjects;
     private int _disposed;
 
     internal CompositeResultDocument(

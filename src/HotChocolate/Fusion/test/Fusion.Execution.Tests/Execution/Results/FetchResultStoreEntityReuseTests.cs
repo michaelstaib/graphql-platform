@@ -507,6 +507,28 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         Assert.Null(fieldName);
     }
 
+    [Fact]
+    public void CreateVariableValueSets_Should_ShareLeafEntitiesAndFormatIdentically_When_DuplicateLeafTargetsExist()
+    {
+        // arrange
+        const string bars = """{"key":"1","code":10,"flag":true,"name":"Alpha"}""";
+        const string foos =
+            """{"key":"1","code":10,"flag":true},{"key":"1","code":10,"flag":true},{"key":"1","code":99,"flag":false}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            ["key"],
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderDocumentMinimized().MatchInlineSnapshot(
+            """{"foos":[{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":99,"flag":false,"name":"Alpha"}],"bars":[{"key":"1","code":10,"flag":true,"name":"Alpha"}]}""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);
@@ -536,13 +558,14 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         public List<string> CreateVariableValueSets(
             string[] keyFields,
             out int reusedCount,
-            bool nonNullKeys = false)
+            bool nonNullKeys = false,
+            bool enableLeafSharing = false)
         {
             var remaining = _store.CreateVariableValueSets(
                 [s_foos],
                 [],
                 CreateRequirements(keyFields, nonNullKeys),
-                CreateCandidates(keyFields),
+                CreateCandidates(keyFields, enableLeafSharing),
                 out reusedCount);
 
             return remaining
@@ -579,6 +602,14 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         {
             using var buffer = new PooledArrayWriter();
             _store.Result.Data.GetProperty("foos").WriteTo(buffer);
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        }
+
+        public string RenderDocumentMinimized()
+        {
+            using var buffer = new PooledArrayWriter();
+            var writer = new HotChocolate.Text.Json.JsonWriter(buffer, default);
+            _store.Result.WriteDataTo(writer);
             return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
 
@@ -648,23 +679,54 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
 
         // Mirrors the candidate list that the plan analysis creates for a lookup of the foos
         // whose name the bars hold.
-        private EntityReuseCandidateList CreateCandidates(string[] keyFields)
+        private EntityReuseCandidateList CreateCandidates(string[] keyFields, bool enableLeafSharing = false)
             => new(
                 [s_bars],
                 ["name"],
                 keyFields,
-                [CreateLayout("foos", keyFields), CreateLayout("bars", keyFields)]);
+                [
+                    CreateLayout("foos", keyFields, enableLeafSharing),
+                    CreateLayout("bars", keyFields, enableLeafSharing)
+                ]);
 
-        private EntityReuseLayout CreateLayout(string rootField, string[] keyFields)
+        private EntityReuseLayout CreateLayout(
+            string rootField,
+            string[] keyFields,
+            bool enableLeafSharing = false)
         {
             var operation = _plan.Operation;
             Assert.True(operation.RootSelectionSet.TryGetSelection(rootField, out var rootSelection));
             var selectionSet = operation.GetSelectionSet(rootSelection);
+            var reusedOffset = GetRowOffset("name");
+            int[] otherLeafRowOffsets;
+
+            if (enableLeafSharing)
+            {
+                var offsets = new List<int>();
+
+                foreach (var selection in selectionSet.Selections)
+                {
+                    var offset = CompositeResultDocument.GetValueRowOffset(selectionSet, selection);
+
+                    if (offset != reusedOffset)
+                    {
+                        offsets.Add(offset);
+                    }
+                }
+
+                otherLeafRowOffsets = [.. offsets];
+            }
+            else
+            {
+                otherLeafRowOffsets = [];
+            }
 
             return new EntityReuseLayout(
                 selectionSet.Id,
                 keyFields.Select(GetRowOffset).ToArray(),
-                [GetRowOffset("name")]);
+                [reusedOffset],
+                isLeafOnlySelectionSet: enableLeafSharing,
+                otherLeafRowOffsets: otherLeafRowOffsets);
 
             int GetRowOffset(string responseName)
             {

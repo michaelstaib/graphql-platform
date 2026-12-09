@@ -7,7 +7,9 @@ namespace HotChocolate.Fusion.Execution.Results;
 internal sealed class EntityReuseLayout(
     int selectionSetId,
     int[] keyRowOffsets,
-    int[] fieldRowOffsets)
+    int[] fieldRowOffsets,
+    bool isLeafOnlySelectionSet,
+    int[] otherLeafRowOffsets)
 {
     /// <summary>
     /// Gets the id of the selection set whose objects this layout describes.
@@ -24,6 +26,17 @@ internal sealed class EntityReuseLayout(
     /// <see cref="EntityReuseCandidateList.ResponseNames"/>, from the first row of the object.
     /// </summary>
     public ReadOnlySpan<int> FieldRowOffsets => fieldRowOffsets;
+
+    /// <summary>
+    /// Gets whether every selection of the selection set is an unconditional leaf field.
+    /// </summary>
+    public bool IsLeafOnlySelectionSet => isLeafOnlySelectionSet;
+
+    /// <summary>
+    /// Gets the value row offsets of leaf selections outside <see cref="KeyRowOffsets"/> and
+    /// <see cref="FieldRowOffsets"/> when <see cref="IsLeafOnlySelectionSet"/> is <c>true</c>.
+    /// </summary>
+    public ReadOnlySpan<int> OtherLeafRowOffsets => otherLeafRowOffsets;
 
     /// <summary>
     /// Gets the largest row offset of <see cref="KeyRowOffsets"/> and <see cref="FieldRowOffsets"/>.

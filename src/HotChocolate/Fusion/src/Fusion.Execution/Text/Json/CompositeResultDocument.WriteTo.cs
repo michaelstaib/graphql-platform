@@ -229,6 +229,8 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
     internal ref struct MinimizedRawJsonFormatter
     {
         private const int NoChunk = -1;
+        private const int SharedCacheBytesCapacity = 4096;
+        private const int SharedCacheEntryCapacity = 16;
         private const int SourceResultFlag = (int)ElementFlags.SourceResult << DbRow.FlagsShift;
         private const int SkippedPropertyFlags =
             (int)(ElementFlags.IsInternal | ElementFlags.IsExcluded) << DbRow.FlagsShift;
@@ -250,18 +252,37 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         private int _sourceLength0;
         private int _sourceLength1;
 
+        // Stack-backed cache of formatted JSON for leaf objects shared across multiple references.
+        private Span<byte> _sharedCacheBytes;
+        private Span<SharedObjectCacheEntry> _sharedCacheEntries;
+        private int _sharedCacheBytePosition;
+        private int _sharedCacheEntryCount;
+
         /// <summary>
         /// Initializes a new formatter for <paramref name="document"/>. When
         /// <paramref name="useNameTables"/> is <c>false</c>, the property names of every object
         /// are resolved from its property rows.
         /// </summary>
         public MinimizedRawJsonFormatter(CompositeResultDocument document, bool useNameTables)
+            : this(document, useNameTables, [], [])
+        {
+        }
+
+        private MinimizedRawJsonFormatter(
+            CompositeResultDocument document,
+            bool useNameTables,
+            Span<byte> sharedCacheBytes,
+            Span<SharedObjectCacheEntry> sharedCacheEntries)
         {
             _document = document;
             _useNameTables = useNameTables;
             _rowChunkIndex = NoChunk;
             _sourceKey0 = NoChunk;
             _sourceKey1 = NoChunk;
+            _sharedCacheBytes = sharedCacheBytes;
+            _sharedCacheEntries = sharedCacheEntries;
+            _sharedCacheBytePosition = 0;
+            _sharedCacheEntryCount = 0;
         }
 
         public static bool CanWrite(JsonWriter writer)
@@ -290,11 +311,30 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
                 return;
             }
 
+            if (_document._hasSharedFormattedObjects)
+            {
+                Span<byte> sharedCacheBytes = stackalloc byte[SharedCacheBytesCapacity];
+                Span<SharedObjectCacheEntry> sharedCacheEntries =
+                    stackalloc SharedObjectCacheEntry[SharedCacheEntryCapacity];
+                var cached = new MinimizedRawJsonFormatter(
+                    _document,
+                    _useNameTables,
+                    sharedCacheBytes,
+                    sharedCacheEntries);
+                cached.WriteCore(writer, root, row.NumberOfRows);
+                return;
+            }
+
+            WriteCore(writer, root, row.NumberOfRows);
+        }
+
+        private void WriteCore(JsonWriter writer, Cursor root, int numberOfRows)
+        {
             var maxDepth = writer.Options.MaxDepth == 0 ? 64 : writer.Options.MaxDepth;
 
             writer.WriteRawValueStart([]);
             var emitter = new MinimizedJsonEmitter(writer.InnerWriter, writer.CurrentDepth, maxDepth);
-            WriteObject(ref emitter, root, row.NumberOfRows);
+            WriteObject(ref emitter, root, numberOfRows);
             emitter.Flush();
             writer.WriteRawValueEnd(JsonTokenType.EndObject);
         }
@@ -716,11 +756,18 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             if ((ReadInt32(ref row, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) == 0)
             {
-                var numberOfRows = DbRow.ReadLocationOrRows(ReadInt32(ref row, DbRow.LocationOrRowsOffset));
+                var locationOrRows = ReadInt32(ref row, DbRow.LocationOrRowsOffset);
+                var numberOfRows = DbRow.ReadLocationOrRows(locationOrRows);
 
                 switch (DbRow.ReadTokenType(ReadInt32(ref row, DbRow.SourceAndTypeOffset)))
                 {
                     case ElementTokenType.StartObject:
+                        if (locationOrRows < 0)
+                        {
+                            WriteSharedObject(ref emitter, cursor, numberOfRows);
+                            return;
+                        }
+
                         WriteObject(ref emitter, cursor, numberOfRows);
                         return;
 
@@ -731,6 +778,55 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             }
 
             WriteValue(ref emitter, cursor, Unsafe.ReadUnaligned<DbRow>(ref row));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void WriteSharedObject(ref MinimizedJsonEmitter emitter, Cursor cursor, int numberOfRows)
+        {
+            var cursorValue = cursor.Value;
+            var entries = _sharedCacheEntries;
+            var count = _sharedCacheEntryCount;
+
+            for (var i = 0; i < count; i++)
+            {
+                ref readonly var entry = ref entries[i];
+
+                if (entry.CursorValue == cursorValue)
+                {
+                    emitter.CheckObjectDepth();
+                    emitter.WriteRawValue(_sharedCacheBytes.Slice(entry.Offset, entry.Length));
+                    return;
+                }
+            }
+
+            if (count < entries.Length)
+            {
+                ref var captureSpanRef = ref emitter.BeginValueCapture(out var captureStart);
+                WriteObject(ref emitter, cursor, numberOfRows);
+
+                if (emitter.TryEndValueCapture(ref captureSpanRef, captureStart, out var captured)
+                    && captured.Length <= _sharedCacheBytes.Length - _sharedCacheBytePosition)
+                {
+                    captured.CopyTo(_sharedCacheBytes[_sharedCacheBytePosition..]);
+                    entries[count] = new SharedObjectCacheEntry(
+                        cursorValue,
+                        _sharedCacheBytePosition,
+                        captured.Length);
+                    _sharedCacheBytePosition += captured.Length;
+                    _sharedCacheEntryCount = count + 1;
+                }
+
+                return;
+            }
+
+            WriteObject(ref emitter, cursor, numberOfRows);
+        }
+
+        private readonly struct SharedObjectCacheEntry(int cursorValue, int offset, int length)
+        {
+            public readonly int CursorValue = cursorValue;
+            public readonly int Offset = offset;
+            public readonly int Length = length;
         }
 
         /// <summary>
