@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -13,13 +12,25 @@ internal sealed class ExecutionState
     private const byte NodeStateNone = 0;
     private const byte NodeStateBacklog = 1;
     private const byte NodeStateSkipped = 2;
+    private const int InitialQueueCapacity = 8;
 
     private readonly List<ExecutionNode> _stack = [];
     private readonly List<ExecutionNode> _ready = [];
     private readonly List<int> _trackedNodeStateSlots = [];
     private readonly List<int> _trackedDependencySlots = [];
-    private readonly ConcurrentQueue<ExecutionNodeResult> _completedResults = new();
-    private readonly ConcurrentQueue<PendingMerge> _pendingMerges = new();
+#if NET9_0_OR_GREATER
+    private readonly Lock _resultLock = new();
+    private readonly Lock _mergeLock = new();
+#else
+    private readonly object _resultLock = new();
+    private readonly object _mergeLock = new();
+#endif
+    private ExecutionNodeResult[] _completedResults = new ExecutionNodeResult[InitialQueueCapacity];
+    private ExecutionNodeResult[] _drainingResults = new ExecutionNodeResult[InitialQueueCapacity];
+    private int _completedResultCount;
+    private PendingMerge[] _pendingMerges = new PendingMerge[InitialQueueCapacity];
+    private PendingMerge[] _drainingMerges = new PendingMerge[InitialQueueCapacity];
+    private int _pendingMergeCount;
     private Dictionary<int, Exception?>? _mergeFailures;
     private ExceptionDispatchInfo? _failure;
     private ulong[] _failedOrSkippedBitset = [];
@@ -153,11 +164,7 @@ internal sealed class ExecutionState
         ResetNodeStates();
         ResetRemainingDependencies();
 
-        while (_completedResults.TryDequeue(out _))
-        {
-            // do nothing, just clear the queue
-        }
-
+        ClearCompletedResults();
         ClearPendingMerges();
         _mergeFailures?.Clear();
         _failure = null;
@@ -188,18 +195,39 @@ internal sealed class ExecutionState
         node.BeginExecute(context, cancellationToken);
     }
 
-    public void EnqueueForCompletion(ExecutionNodeResult result)
+    public void EnqueueForCompletion(in ExecutionNodeResult result)
     {
-        _completedResults.Enqueue(result);
+        lock (_resultLock)
+        {
+            var count = _completedResultCount;
+
+            if (count == _completedResults.Length)
+            {
+                Array.Resize(ref _completedResults, count * 2);
+            }
+
+            _completedResults[count] = result;
+            _completedResultCount = count + 1;
+        }
+
         Signal.Set();
     }
 
-    public bool TryDequeueCompletedResult(out ExecutionNodeResult result)
-        => _completedResults.TryDequeue(out result);
-
-    public void EnqueueMerge(PendingMerge merge)
+    public void EnqueueMerge(in PendingMerge merge)
     {
-        _pendingMerges.Enqueue(merge);
+        lock (_mergeLock)
+        {
+            var count = _pendingMergeCount;
+
+            if (count == _pendingMerges.Length)
+            {
+                Array.Resize(ref _pendingMerges, count * 2);
+            }
+
+            _pendingMerges[count] = merge;
+            _pendingMergeCount = count + 1;
+        }
+
         Signal.Set();
     }
 
@@ -207,13 +235,212 @@ internal sealed class ExecutionState
     /// Enqueues a merge without signaling the executor.
     /// The node must report its completion afterwards, which signals the executor.
     /// </summary>
-    public void EnqueueMergeBeforeCompletion(PendingMerge merge)
-        => _pendingMerges.Enqueue(merge);
+    public void EnqueueMergeBeforeCompletion(in PendingMerge merge)
+    {
+        lock (_mergeLock)
+        {
+            var count = _pendingMergeCount;
+
+            if (count == _pendingMerges.Length)
+            {
+                Array.Resize(ref _pendingMerges, count * 2);
+            }
+
+            _pendingMerges[count] = merge;
+            _pendingMergeCount = count + 1;
+        }
+    }
+
+    public bool TryDequeueCompletedResult(out ExecutionNodeResult result)
+    {
+        lock (_resultLock)
+        {
+            if (_completedResultCount == 0)
+            {
+                result = default;
+                return false;
+            }
+
+            result = _completedResults[0];
+            _completedResultCount--;
+
+            if (_completedResultCount > 0)
+            {
+                Array.Copy(_completedResults, 1, _completedResults, 0, _completedResultCount);
+            }
+
+            _completedResults[_completedResultCount] = default;
+            return true;
+        }
+    }
 
     public bool TryDequeuePendingMerge(out PendingMerge merge)
-        => _pendingMerges.TryDequeue(out merge);
+    {
+        lock (_mergeLock)
+        {
+            if (_pendingMergeCount == 0)
+            {
+                merge = default;
+                return false;
+            }
 
-    public void ApplyMerge(OperationPlanContext context, PendingMerge merge)
+            merge = _pendingMerges[0];
+            _pendingMergeCount--;
+
+            if (_pendingMergeCount > 0)
+            {
+                Array.Copy(_pendingMerges, 1, _pendingMerges, 0, _pendingMergeCount);
+            }
+
+            _pendingMerges[_pendingMergeCount] = default;
+            return true;
+        }
+    }
+
+    public ExecutionNodeResult ApplyPendingMergeFailure(in ExecutionNodeResult result)
+    {
+        if (_mergeFailures is not null
+            && _mergeFailures.Remove(result.Id, out var exception))
+        {
+            return result with
+            {
+                Status = ExecutionStatus.Failed,
+                Exception = exception
+            };
+        }
+
+        return result;
+    }
+
+    public void DrainPendingMerges(OperationPlanContext context)
+    {
+        while (Volatile.Read(ref _pendingMergeCount) != 0)
+        {
+            PendingMerge[] batch;
+            int count;
+
+            lock (_mergeLock)
+            {
+                count = _pendingMergeCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _pendingMerges;
+                _pendingMerges = _drainingMerges;
+                _drainingMerges = batch;
+                _pendingMergeCount = 0;
+            }
+
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    ApplyMerge(context, in batch[i]);
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void DrainCompletedResults(OperationPlanContext context, IOperationPlan plan)
+    {
+        while (Volatile.Read(ref _completedResultCount) != 0)
+        {
+            ExecutionNodeResult[] batch;
+            int count;
+
+            lock (_resultLock)
+            {
+                count = _completedResultCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _completedResults;
+                _completedResults = _drainingResults;
+                _drainingResults = batch;
+                _completedResultCount = 0;
+            }
+
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    DrainPendingMerges(context);
+                    ref var result = ref batch[i];
+
+                    if (_mergeFailures is not null
+                        && _mergeFailures.Remove(result.Id, out var exception))
+                    {
+                        var failedResult = result with
+                        {
+                            Status = ExecutionStatus.Failed,
+                            Exception = exception
+                        };
+                        var failedNode = plan.GetNodeById(failedResult.Id);
+                        CompleteNode(plan, failedNode, in failedResult);
+                    }
+                    else
+                    {
+                        var node = plan.GetNodeById(result.Id);
+                        CompleteNode(plan, node, in result);
+                    }
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void DrainCompletedResultsWithoutMerges(IOperationPlan plan)
+    {
+        while (Volatile.Read(ref _completedResultCount) != 0)
+        {
+            ExecutionNodeResult[] batch;
+            int count;
+
+            lock (_resultLock)
+            {
+                count = _completedResultCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _completedResults;
+                _completedResults = _drainingResults;
+                _drainingResults = batch;
+                _completedResultCount = 0;
+            }
+
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    ref readonly var result = ref batch[i];
+                    var node = plan.GetNodeById(result.Id);
+                    CompleteNode(plan, node, in result);
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void ApplyMerge(OperationPlanContext context, in PendingMerge merge)
     {
         try
         {
@@ -249,24 +476,10 @@ internal sealed class ExecutionState
     /// </summary>
     public void ThrowIfFailed() => _failure?.Throw();
 
-    public ExecutionNodeResult ApplyPendingMergeFailure(ExecutionNodeResult result)
-    {
-        if (_mergeFailures is not null
-            && _mergeFailures.Remove(result.Id, out var exception))
-        {
-            return result with
-            {
-                Status = ExecutionStatus.Failed,
-                Exception = exception
-            };
-        }
-
-        return result;
-    }
-
     public void CancelProcessing()
     {
         _processingCompletedEarly = true;
+        Signal.TryResetToIdle();
 
         if (!_cts.IsCancellationRequested)
         {
@@ -277,7 +490,7 @@ internal sealed class ExecutionState
     public void CompleteNode(
         IOperationPlan plan,
         ExecutionNode node,
-        ExecutionNodeResult result)
+        in ExecutionNodeResult result)
     {
         Interlocked.Decrement(ref _activeNodes);
 
@@ -690,11 +903,48 @@ internal sealed class ExecutionState
         _mergeFailures[nodeId] = exception;
     }
 
+    private void ClearCompletedResults()
+    {
+        lock (_resultLock)
+        {
+            if (_completedResultCount > 0)
+            {
+                _completedResults.AsSpan(0, _completedResultCount).Clear();
+                _completedResultCount = 0;
+            }
+        }
+    }
+
     private void ClearPendingMerges()
     {
-        while (_pendingMerges.TryDequeue(out var merge))
+        PendingMerge[]? batch = null;
+        var count = 0;
+
+        lock (_mergeLock)
         {
-            merge.DisposeUnmerged();
+            if (_pendingMergeCount > 0)
+            {
+                count = _pendingMergeCount;
+                batch = _pendingMerges;
+                _pendingMerges = _drainingMerges;
+                _drainingMerges = batch;
+                _pendingMergeCount = 0;
+            }
+        }
+
+        if (batch is not null)
+        {
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    batch[i].DisposeUnmerged();
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
         }
     }
 
