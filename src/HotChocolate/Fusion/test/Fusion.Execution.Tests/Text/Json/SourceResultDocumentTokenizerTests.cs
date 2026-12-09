@@ -1110,6 +1110,69 @@ public partial class SourceResultDocumentTokenizerTests
         Assert.Equal(2302, rejected);
     }
 
+    [Fact]
+    public void Parse_Should_MatchShapeNamesAcrossLengths_When_ExpectedShapeHasShortMediumAndLongFields()
+    {
+        // arrange
+        // Field token lengths cover <=8 bytes ("a":), 9..16 bytes ("mediumName":), and >16 bytes.
+        var builder = new SourceResultShape.Builder();
+        var item = builder.AddObject(
+            ["a", "mediumName", "veryLongPropertyNameExceedingSixteenBytes"],
+            [SourceResultShape.NoNode, SourceResultShape.NoNode, SourceResultShape.NoNode],
+            identify: true);
+        var shape = builder.Build(builder.AddObject(["data"], [item], identify: false));
+        const string json =
+            """{"data":{"a":1,"mediumName":true,"veryLongPropertyNameExceedingSixteenBytes":false}}""";
+        var bytes = Encoding.UTF8.GetBytes(json);
+
+        // act
+        var withShape = ParseFilled(bytes, padding: 0, ChunkLayout.Adjacent, shape);
+        var withoutShape = ParseFilled(bytes, padding: 0, ChunkLayout.Adjacent, shape: null);
+
+        // assert
+        Assert.Equal(withoutShape, withShape);
+        using var arena = new MemoryArena();
+        var (segments, usedChunks, lastLength) = CreateSegments(bytes, ChunkLayout.Adjacent);
+        using var document = SourceResultDocument.ParseFilled(arena, segments, usedChunks, lastLength, shape);
+        var data = document.Root.GetProperty("data");
+        Assert.Equal(1, data.GetProperty("a").GetInt32());
+        Assert.True(data.GetProperty("mediumName").GetBoolean());
+        Assert.False(data.GetProperty("veryLongPropertyNameExceedingSixteenBytes").GetBoolean());
+    }
+
+    [Fact]
+    public void Parse_Should_CloseContainersCorrectly_When_ObjectAndArrayRowsSpanMetaDbChunks()
+    {
+        // arrange
+        // First MetaDb chunk holds 64 rows (1024 bytes / 16 bytes per row); 100 items span chunks.
+        var sb = new StringBuilder("""{"items":[""");
+
+        for (var i = 0; i < 100; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+
+            sb.Append($$"""{"id":{{i}},"ok":{{(i % 2 == 0 ? "true" : "false")}},"n":null}""");
+        }
+
+        sb.Append("]}");
+        var bytes = Encoding.UTF8.GetBytes(sb.ToString());
+
+        // act
+        using var arena = new MemoryArena();
+        using var document = SourceResultDocument.Parse(arena, bytes, bytes.Length);
+        var items = document.Root.GetProperty("items");
+
+        // assert
+        Assert.Equal(100, items.GetArrayLength());
+        Assert.Equal(0, items[0].GetProperty("id").GetInt32());
+        Assert.True(items[0].GetProperty("ok").GetBoolean());
+        Assert.Equal(99, items[99].GetProperty("id").GetInt32());
+        Assert.Equal(JsonValueKind.Null, items[99].GetProperty("n").ValueKind);
+    }
+
     /// <summary>
     /// Parses <paramref name="input"/> in each chunk layout and returns the rows that every parse
     /// creates, or <see cref="Rejected"/> when every parse rejects it.
