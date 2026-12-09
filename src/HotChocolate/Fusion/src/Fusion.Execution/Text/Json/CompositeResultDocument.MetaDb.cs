@@ -349,6 +349,17 @@ public sealed partial class CompositeResultDocument
             int parentRow,
             ReadOnlySpan<int> excludedRowOffsets)
         {
+            AppendObjectBlock(template, parentRow, excludedRowOffsets, out var startCursor);
+            return startCursor;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref byte AppendObjectBlock(
+            ReadOnlySpan<byte> template,
+            int parentRow,
+            ReadOnlySpan<int> excludedRowOffsets,
+            out Cursor startCursor)
+        {
             Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
             Debug.Assert(template.Length >= DbRow.Size * 2);
             Debug.Assert(template.Length % DbRow.Size == 0);
@@ -385,42 +396,64 @@ public sealed partial class CompositeResultDocument
                 var rowCount = template.Length / DbRow.Size;
                 var startValue = next.Value;
 
-                // Excluded offsets are ascending and always odd (property rows), so the loop
-                // visits every one of them; a sentinel merge stamps the flag into the int right
-                // next to the parent pointer that was just written.
-                var excludedIndex = 0;
-                var nextExcluded = excludedRowOffsets.IsEmpty ? int.MaxValue : excludedRowOffsets[0];
-
-                for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
+                if (excludedRowOffsets.IsEmpty)
                 {
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
-                        startValue);
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size),
-                        startValue + rowOffset);
+                    ref var propDest = ref Unsafe.Add(ref dest, DbRow.Size);
 
-                    if (rowOffset == nextExcluded)
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
                     {
-                        ref var flagsRef = ref Unsafe.Add(
-                            ref dest,
-                            (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
+                        Unsafe.WriteUnaligned(ref propDest, startValue);
                         Unsafe.WriteUnaligned(
-                            ref flagsRef,
-                            Unsafe.ReadUnaligned<int>(ref flagsRef)
-                                | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
-                        excludedIndex++;
-                        nextExcluded = excludedIndex < excludedRowOffsets.Length ? excludedRowOffsets[excludedIndex] : int.MaxValue;
+                            ref Unsafe.Add(ref propDest, DbRow.Size),
+                            startValue + rowOffset);
+                        propDest = ref Unsafe.Add(ref propDest, 2 * DbRow.Size);
                     }
                 }
+                else
+                {
+                    // Excluded offsets are ascending and always odd (property rows), so the loop
+                    // visits every one of them; a sentinel merge stamps the flag into the int right
+                    // next to the parent pointer that was just written.
+                    var excludedIndex = 0;
+                    var nextExcluded = excludedRowOffsets[0];
 
-                Debug.Assert(excludedIndex == excludedRowOffsets.Length);
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
+                    {
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
+                            startValue);
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size),
+                            startValue + rowOffset);
 
-                _next = next + rowCount;
-                return next;
+                        if (rowOffset == nextExcluded)
+                        {
+                            ref var flagsRef = ref Unsafe.Add(
+                                ref dest,
+                                (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
+                            Unsafe.WriteUnaligned(
+                                ref flagsRef,
+                                Unsafe.ReadUnaligned<int>(ref flagsRef)
+                                    | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
+                            excludedIndex++;
+                            nextExcluded = excludedIndex < excludedRowOffsets.Length
+                                ? excludedRowOffsets[excludedIndex]
+                                : int.MaxValue;
+                        }
+                    }
+
+                    Debug.Assert(excludedIndex == excludedRowOffsets.Length);
+                }
+
+                _next = byteOffset + template.Length + DbRow.Size <= _chunkBytes
+                    ? new Cursor(startValue + rowCount)
+                    : next + rowCount;
+                startCursor = next;
+                return ref dest;
             }
 
-            return AppendObjectBlockSpanning(template, parentRow, excludedRowOffsets);
+            startCursor = AppendObjectBlockSpanning(template, parentRow, excludedRowOffsets);
+            return ref Unsafe.NullRef<byte>();
         }
 
         // Applies a block that does not fit into the current chunk, copying whole-row segments
@@ -649,6 +682,53 @@ public sealed partial class CompositeResultDocument
             AssertValidCursor(cursor);
 
             return Unsafe.ReadUnaligned<DbRow>(ref RowRef(cursor));
+        }
+
+        /// <summary>
+        /// Gets a reference to the first byte of the object block at <paramref name="startCursor"/>
+        /// when all <paramref name="numberOfRows"/> rows lie in a single chunk; otherwise returns a
+        /// null reference.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly ref byte TryGetContiguousObjectBlock(Cursor startCursor, int numberOfRows)
+        {
+            var chunk = _chunks[startCursor.Chunk];
+            var byteOffset = startCursor.ByteOffset;
+
+            if (byteOffset + (numberOfRows * DbRow.Size) <= chunk.Length)
+            {
+                return ref Unsafe.Add(
+                    ref MemoryMarshal.GetArrayDataReference(chunk.Buffer),
+                    chunk.Offset + byteOffset);
+            }
+
+            return ref Unsafe.NullRef<byte>();
+        }
+
+        /// <summary>
+        /// Writes a scalar source leaf value directly into an unpopulated value slot inside a
+        /// contiguous object block, preserving the stamped parent pointer.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void WriteNewObjectScalarLeaf(
+            ref byte blockStart,
+            int rowOffset,
+            ElementTokenType tokenType,
+            int location,
+            int sizeOrLength,
+            int sourceDocumentId)
+        {
+            ref var row = ref Unsafe.Add(ref blockStart, rowOffset * DbRow.Size);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset),
+                (int)ElementFlags.SourceResult << DbRow.FlagsShift);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, DbRow.SizeOffset), sizeOrLength);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset),
+                location & 0x1FFFFFFF);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset),
+                DbRow.PackSourceAndType(tokenType, sourceDocumentId));
         }
 
         /// <summary>

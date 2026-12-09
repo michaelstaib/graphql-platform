@@ -105,6 +105,10 @@ internal readonly ref struct SourceResultElementSnapshot
         return node < 0 ? null : shape.GetSelections(node, selectionSet);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetObjectShapeNode()
+        => _parent.Shape is null ? -1 : _parent.GetObjectShapeNode(_cursor, _row);
+
     /// <summary>
     /// Gets the value of a required property with name <paramref name="propertyName"/>.
     /// </summary>

@@ -35,6 +35,34 @@ internal sealed class ResultSelectionSet
             sourceResponseNameMappings is not null
             || fragments.Any(static fragment => fragment.Body.HasSourceResponseNameMappings);
 
+        var hasSubtreeCompletionFeatures = HasSourceResponseNameMappings;
+
+        if (!hasSubtreeCompletionFeatures)
+        {
+            for (var i = 0; i < selections.Length; i++)
+            {
+                if (selections[i].Child is { HasSubtreeCompletionFeatures: true })
+                {
+                    hasSubtreeCompletionFeatures = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasSubtreeCompletionFeatures)
+        {
+            for (var i = 0; i < fragments.Length; i++)
+            {
+                if (fragments[i].Body.HasSubtreeCompletionFeatures)
+                {
+                    hasSubtreeCompletionFeatures = true;
+                    break;
+                }
+            }
+        }
+
+        HasSubtreeCompletionFeatures = hasSubtreeCompletionFeatures;
+
         if (selections.Length >= SmallThreshold)
         {
             var lookup = new Dictionary<string, ResultSelectionSet?>(
@@ -70,13 +98,23 @@ internal sealed class ResultSelectionSet
     public bool HasSourceResponseNameMappings { get; }
 
     /// <summary>
+    /// Gets whether this selection set or any descendant carries source response-name mappings
+    /// or opaque stand-in markers.
+    /// </summary>
+    public bool HasSubtreeCompletionFeatures { get; private set; }
+
+    /// <summary>
     /// Gets a value indicating whether the objects described by this selection set are opaque
     /// interface values produced by an <c>@interfaceObject</c> stand-in. Such values initialize
     /// interface-typed and only recover their concrete identity through a covering lookup.
     /// </summary>
     public bool ProducesOpaqueElements { get; private set; }
 
-    private void MarkProducesOpaqueElements() => ProducesOpaqueElements = true;
+    private void MarkProducesOpaqueElements()
+    {
+        ProducesOpaqueElements = true;
+        HasSubtreeCompletionFeatures = true;
+    }
 
     /// <summary>
     /// Gets a value indicating whether direct child lookups on this selection set
