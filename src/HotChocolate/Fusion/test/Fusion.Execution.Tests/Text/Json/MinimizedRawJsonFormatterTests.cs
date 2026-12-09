@@ -617,6 +617,105 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
         Assert.Equal(reference, nameTables);
     }
 
+    [Fact]
+    public void Write_Should_WriteLongSourceStrings_When_StringExceedsBlockSize()
+    {
+        // arrange
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        id
+                        name
+                        count
+                    }
+                }
+            }
+            """);
+        var medium = new string('m', 48);
+        var large = new string('L', 2500);
+        var payload = $$$"""{"item":{"children":[{"id":"1","name":"{{{medium}}}","count":1},{"id":"2","name":"{{{large}}}","count":2}]}}""";
+        using var document = Materialize(operation, [payload], sourceSegmentSize: 1024);
+
+        // act
+        var nameTables = Write(document, WriteMode.NameTables);
+        var propertyRows = Write(document, WriteMode.PropertyRows);
+        var reference = Write(document, WriteMode.Reference);
+
+        // assert
+        Assert.Equal(payload, Encoding.UTF8.GetString(nameTables));
+        Assert.Equal(propertyRows, nameTables);
+        Assert.Equal(reference, nameTables);
+    }
+
+    [Fact]
+    public void Write_Should_WriteValuesFromAllSources_When_SourceCountExceedsDirectCache()
+    {
+        // arrange
+        // 20 distinct source documents exercise both the 16-entry direct cache and the overflow slot.
+        const int sourceCount = 20;
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        id
+                        name
+                        count
+                    }
+                }
+            }
+            """);
+        var sources = new string[sourceCount];
+        var expected = new StringBuilder("""{"item":{"children":[""");
+
+        for (var s = 0; s < sourceCount; s++)
+        {
+            var sb = new StringBuilder("""{"item":{"children":[""");
+
+            for (var i = 0; i < sourceCount; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append($$"""{"id":"s{{s}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{s}}_{{i}}","count":{{(s * 100) + i}}}""");
+            }
+
+            sources[s] = sb.Append("]}}").ToString();
+        }
+
+        // FillValue rotates source index per leaf (3 leaves per child).
+        var leaf = 0;
+        for (var i = 0; i < sourceCount; i++)
+        {
+            if (i > 0)
+            {
+                expected.Append(',');
+            }
+
+            var sId = leaf++ % sourceCount;
+            var sName = leaf++ % sourceCount;
+            var sCount = leaf++ % sourceCount;
+            expected.Append($$"""{"id":"s{{sId}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{sName}}_{{i}}","count":{{(sCount * 100) + i}}}""");
+        }
+
+        expected.Append("]}}");
+        using var document = Materialize(operation, sources);
+
+        // act
+        var nameTables = Write(document, WriteMode.NameTables);
+        var propertyRows = Write(document, WriteMode.PropertyRows);
+        var reference = Write(document, WriteMode.Reference);
+
+        // assert
+        Assert.Equal(expected.ToString(), Encoding.UTF8.GetString(nameTables));
+        Assert.Equal(propertyRows, nameTables);
+        Assert.Equal(reference, nameTables);
+    }
+
     private static Operation Compile(string operationText)
     {
         var document = Utf8GraphQLParser.Parse(operationText);
