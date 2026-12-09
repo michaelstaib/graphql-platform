@@ -13,6 +13,8 @@ namespace HotChocolate.Fusion.Execution.Clients;
 
 public sealed partial class HttpSourceSchemaClient
 {
+    private static readonly List<Utf8VariableDefinitionNode> s_emptySharedVariables = [];
+
     private static ReadOnlySpan<byte> ErrorsProperty => "errors"u8;
 
     /// <summary>
@@ -26,8 +28,7 @@ public sealed partial class HttpSourceSchemaClient
     {
         var requests = ImmutableArray.Create(request);
         var items = new AliasBatchItem[request.Variables.Length];
-        var sharedVariables = new List<Utf8VariableDefinitionNode>();
-        var itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+        var itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
         await foreach (var result in ExecuteAliasBatchStreamAsync(
             context, requests, items, itemCount, sharedVariables, cancellationToken)
@@ -47,8 +48,7 @@ public sealed partial class HttpSourceSchemaClient
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var items = new AliasBatchItem[CountVariableSets(requests)];
-        var sharedVariables = new List<Utf8VariableDefinitionNode>();
-        var itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+        var itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
         // A batch that merges fewer than two items gains nothing from the alias protocol, so
         // every request stays on the protocol the source schema natively supports.
@@ -106,8 +106,7 @@ public sealed partial class HttpSourceSchemaClient
         try
         {
             var requests = new ReadOnlySpan<SourceSchemaClientRequest>(in request);
-            var sharedVariables = new List<Utf8VariableDefinitionNode>();
-            itemCount = CollectItems(requests, items, sharedVariables);
+            itemCount = CollectItems(requests, items, out var sharedVariables);
             httpRequest = CreateAliasBatchHttpRequest(context, requests, items, itemCount, sharedVariables);
         }
         catch
@@ -145,8 +144,7 @@ public sealed partial class HttpSourceSchemaClient
 
         try
         {
-            var sharedVariables = new List<Utf8VariableDefinitionNode>();
-            itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+            itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
             // A batch with too few items or with a request that cannot join it is executed on the
             // streaming path, which sends those requests on their own.
@@ -520,9 +518,10 @@ public sealed partial class HttpSourceSchemaClient
     private static int CollectItems(
         ReadOnlySpan<SourceSchemaClientRequest> requests,
         AliasBatchItem[] items,
-        List<Utf8VariableDefinitionNode> sharedVariables)
+        out List<Utf8VariableDefinitionNode> sharedVariables)
     {
         var itemCount = 0;
+        List<Utf8VariableDefinitionNode>? collectedShared = null;
 
         for (var requestIndex = 0; requestIndex < requests.Length; requestIndex++)
         {
@@ -535,7 +534,8 @@ public sealed partial class HttpSourceSchemaClient
 
             if (!request.ForwardedVariables.IsEmpty)
             {
-                CollectSharedVariables(request.ForwardedVariables, operation, sharedVariables);
+                collectedShared ??= [];
+                CollectSharedVariables(request.ForwardedVariables, operation, collectedShared);
             }
 
             var lookupTypeName = request.LookupTypeName!;
@@ -554,9 +554,14 @@ public sealed partial class HttpSourceSchemaClient
             }
         }
 
-        if (sharedVariables.Count > 0)
+        if (collectedShared is { Count: > 0 })
         {
-            DemoteConflictingVariables(requests, sharedVariables);
+            DemoteConflictingVariables(requests, collectedShared);
+            sharedVariables = collectedShared;
+        }
+        else
+        {
+            sharedVariables = s_emptySharedVariables;
         }
 
         return itemCount;

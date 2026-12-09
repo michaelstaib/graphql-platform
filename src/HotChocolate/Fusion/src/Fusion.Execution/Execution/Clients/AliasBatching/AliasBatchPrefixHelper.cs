@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Runtime.CompilerServices;
 
 namespace HotChocolate.Fusion.Execution.Clients.AliasBatching;
 
@@ -20,9 +21,27 @@ internal static class AliasBatchPrefixHelper
     /// </param>
     /// <param name="index">The zero-based item index.</param>
     /// <returns>The written prefix.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ReadOnlySpan<byte> ComposePrefix(Span<byte> buffer, int index)
     {
         buffer[0] = (byte)'_';
+
+        if ((uint)index < 10)
+        {
+            buffer[1] = (byte)('0' + index);
+            buffer[2] = (byte)'_';
+            return buffer[..3];
+        }
+
+        if ((uint)index < 100)
+        {
+            var tens = (uint)index / 10;
+            buffer[1] = (byte)('0' + tens);
+            buffer[2] = (byte)('0' + ((uint)index - (tens * 10)));
+            buffer[3] = (byte)'_';
+            return buffer[..4];
+        }
+
         Utf8Formatter.TryFormat(index, buffer[1..], out var written);
         buffer[written + 1] = (byte)'_';
         return buffer[..(written + 2)];
@@ -39,6 +58,7 @@ internal static class AliasBatchPrefixHelper
     /// <param name="index">The zero-based item index.</param>
     /// <param name="name">The name that is prefixed.</param>
     /// <returns>The written name.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ReadOnlySpan<byte> ComposeName(
         Span<byte> buffer,
         int index,
@@ -54,6 +74,7 @@ internal static class AliasBatchPrefixHelper
     /// <paramref name="nameLength"/> bytes.
     /// </summary>
     /// <param name="nameLength">The length of the name that is prefixed.</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int GetNameBufferLength(int nameLength) => nameLength + MaxPrefixLength;
 
     /// <summary>
@@ -66,18 +87,53 @@ internal static class AliasBatchPrefixHelper
     /// <see langword="true"/> when <paramref name="prefixedName"/> carries a prefix; otherwise,
     /// <see langword="false"/>.
     /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryReadIndex(
+        ReadOnlySpan<byte> prefixedName,
+        out int index,
+        out ReadOnlySpan<byte> name)
+    {
+        if (prefixedName.Length < 3 || prefixedName[0] != (byte)'_')
+        {
+            index = 0;
+            name = default;
+            return false;
+        }
+
+        var d0 = (uint)(prefixedName[1] - (byte)'0');
+
+        if (d0 <= 9)
+        {
+            if (prefixedName[2] == (byte)'_')
+            {
+                index = (int)d0;
+                name = prefixedName[3..];
+                return true;
+            }
+
+            if (prefixedName.Length >= 4)
+            {
+                var d1 = (uint)(prefixedName[2] - (byte)'0');
+
+                if (d1 <= 9 && prefixedName[3] == (byte)'_')
+                {
+                    index = (int)((d0 * 10) + d1);
+                    name = prefixedName[4..];
+                    return true;
+                }
+            }
+        }
+
+        return TryReadIndexSlow(prefixedName, out index, out name);
+    }
+
+    private static bool TryReadIndexSlow(
         ReadOnlySpan<byte> prefixedName,
         out int index,
         out ReadOnlySpan<byte> name)
     {
         index = 0;
         name = default;
-
-        if (prefixedName.Length < 3 || prefixedName[0] != (byte)'_')
-        {
-            return false;
-        }
 
         var value = 0;
         var position = 1;
