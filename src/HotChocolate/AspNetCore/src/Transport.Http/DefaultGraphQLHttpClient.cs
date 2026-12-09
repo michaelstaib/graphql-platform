@@ -1,5 +1,6 @@
 // ReSharper disable IntroduceOptionalParameters.Global
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using HotChocolate.Buffers;
@@ -26,6 +27,14 @@ namespace HotChocolate.Transport.Http;
 /// </summary>
 public sealed class DefaultGraphQLHttpClient : GraphQLHttpClient
 {
+    private const int MaxPooledWriterCapacity = 16 * 1024;
+    private const int MaxSharedWriters = 32;
+
+    [ThreadStatic]
+    private static PooledArrayWriter? s_cachedArrayWriter;
+    private static readonly ConcurrentQueue<PooledArrayWriter> s_sharedArrayWriters = new();
+    private static int s_sharedArrayWriterCount;
+
 #if FUSION
     private const string JsonUtf8ContentType = $"{ContentType.Json}; charset=utf-8";
 
@@ -141,49 +150,100 @@ public sealed class DefaultGraphQLHttpClient : GraphQLHttpClient
         // We keep it up here so that the associated memory is being
         // kept until the request is done.
         // DO NOT move the writer out of this method.
-        using var arrayWriter = new PooledArrayWriter();
-        using var requestMessage = CreateRequestMessage(arrayWriter, request, requestUri);
+        var arrayWriter = RentArrayWriter();
+
+        try
+        {
+            using var requestMessage = CreateRequestMessage(arrayWriter, request, requestUri);
 
 #if FUSION
-        if (request.State is { } state)
-        {
-            request.OnMessageCreated?.Invoke(request, requestMessage, state);
-        }
+            if (request.State is { } state)
+            {
+                request.OnMessageCreated?.Invoke(request, requestMessage, state);
+            }
 #else
-        request.OnMessageCreated?.Invoke(request, requestMessage, request.State);
+            request.OnMessageCreated?.Invoke(request, requestMessage, request.State);
 #endif
 
-        requestMessage.Version = _http.DefaultRequestVersion;
-        requestMessage.VersionPolicy = _http.DefaultVersionPolicy;
+            requestMessage.Version = _http.DefaultRequestVersion;
+            requestMessage.VersionPolicy = _http.DefaultVersionPolicy;
 
 #if FUSION
-        HttpResponseMessage responseMessage;
+            HttpResponseMessage responseMessage;
 
-        // A request with a deadline skips the timeout and cancellation setup of the HTTP client.
-        if (_invoker is not null && request.HasDeadline && requestMessage.RequestUri is { IsAbsoluteUri: true })
-        {
-            responseMessage = await _invoker.SendAsync(requestMessage, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            responseMessage = await _http.SendAsync(requestMessage, ResponseHeadersRead, ct).ConfigureAwait(false);
-        }
+            // A request with a deadline skips the timeout and cancellation setup of the HTTP client.
+            if (_invoker is not null && request.HasDeadline && requestMessage.RequestUri is { IsAbsoluteUri: true })
+            {
+                responseMessage = await _invoker.SendAsync(requestMessage, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                responseMessage = await _http.SendAsync(requestMessage, ResponseHeadersRead, ct).ConfigureAwait(false);
+            }
 #else
-        var responseMessage = await _http
-            .SendAsync(requestMessage, ResponseHeadersRead, ct)
-            .ConfigureAwait(false);
+            var responseMessage = await _http
+                .SendAsync(requestMessage, ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
 #endif
 
 #if FUSION
-        if (request.State is { } receivedState)
-        {
-            request.OnMessageReceived?.Invoke(request, responseMessage, receivedState);
-        }
+            if (request.State is { } receivedState)
+            {
+                request.OnMessageReceived?.Invoke(request, responseMessage, receivedState);
+            }
 #else
-        request.OnMessageReceived?.Invoke(request, responseMessage, request.State);
+            request.OnMessageReceived?.Invoke(request, responseMessage, request.State);
 #endif
 
-        return new GraphQLHttpResponse(responseMessage);
+            return new GraphQLHttpResponse(responseMessage);
+        }
+        finally
+        {
+            ReturnArrayWriter(arrayWriter);
+        }
+    }
+
+    private static PooledArrayWriter RentArrayWriter()
+    {
+        var writer = s_cachedArrayWriter;
+
+        if (writer is not null)
+        {
+            s_cachedArrayWriter = null;
+            return writer;
+        }
+
+        if (s_sharedArrayWriters.TryDequeue(out writer))
+        {
+            Interlocked.Decrement(ref s_sharedArrayWriterCount);
+            return writer;
+        }
+
+        return new PooledArrayWriter();
+    }
+
+    private static void ReturnArrayWriter(PooledArrayWriter writer)
+    {
+        if (writer.ResizeCount == 0 || writer.Capacity <= MaxPooledWriterCapacity)
+        {
+            writer.Reset();
+
+            if (s_cachedArrayWriter is null)
+            {
+                s_cachedArrayWriter = writer;
+                return;
+            }
+
+            if (Interlocked.Increment(ref s_sharedArrayWriterCount) <= MaxSharedWriters)
+            {
+                s_sharedArrayWriters.Enqueue(writer);
+                return;
+            }
+
+            Interlocked.Decrement(ref s_sharedArrayWriterCount);
+        }
+
+        writer.Dispose();
     }
 
     private static HttpRequestMessage CreateRequestMessage(
