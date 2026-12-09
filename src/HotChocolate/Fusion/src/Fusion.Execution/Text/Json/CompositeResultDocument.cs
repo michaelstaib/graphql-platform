@@ -81,6 +81,21 @@ public sealed partial class CompositeResultDocument : IDisposable
     /// </summary>
     internal int ShapeVersion => _shapeVersion;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int EnsureSourceRegistered(SourceResultDocument source)
+    {
+        var id = source.Id;
+
+        if (id == -1)
+        {
+            Debug.Assert(!IsSourceRegistered(source), "The source document is marked as unbound but is already registered.");
+            RegisterSource(source);
+            id = source.Id;
+        }
+
+        return id;
+    }
+
     /// <summary>
     /// Stops this document from renting path segment arrays from the request scoped pool.
     /// Paths created afterwards are allocated.
@@ -604,6 +619,51 @@ public sealed partial class CompositeResultDocument : IDisposable
         WriteEndArray();
 
         return new CompositeResultElement(this, cursor);
+    }
+
+    /// <summary>
+    /// Creates an object for <paramref name="selectionSet"/>, assigns it to the undefined slot
+    /// at <paramref name="target"/>, and returns a reference to its contiguous row block when
+    /// all rows fit in one chunk.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte InitializeNewObjectBlock(
+        Cursor target,
+        SelectionSet selectionSet,
+        out Cursor startCursor,
+        out int numberOfRows)
+    {
+        Debug.Assert(
+            _metaDb.GetElementTokenType(target) is ElementTokenType.None,
+            "Only an undefined slot can be initialized.");
+
+        var template = selectionSet.ObjectTemplate;
+        Debug.Assert(template.Rows.Length > 0, "The selection set is in an invalid state.");
+
+        numberOfRows = (selectionSet.Selections.Length * 2) + 1;
+
+        ref byte blockStart = ref template.ConditionalSelections.IsEmpty
+            ? ref _metaDb.AppendObjectBlock(template.Rows, target.Value, excludedRowOffsets: [], out startCursor)
+            : ref AppendConditionalObjectBlock(target, template, selectionSet.Selections, out startCursor);
+
+        _shapeVersion++;
+        _metaDb.ReplacePreserveParent(
+            cursor: target,
+            tokenType: ElementTokenType.Reference,
+            location: startCursor.Value);
+
+        return ref blockStart;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ref byte AppendConditionalObjectBlock(
+        Cursor parent,
+        ObjectTemplate template,
+        ReadOnlySpan<Selection> selections,
+        out Cursor startCursor)
+    {
+        startCursor = AppendConditionalObjectBlock(parent, template, selections);
+        return ref _metaDb.TryGetContiguousObjectBlock(startCursor, (selections.Length * 2) + 1);
     }
 
     /// <summary>
