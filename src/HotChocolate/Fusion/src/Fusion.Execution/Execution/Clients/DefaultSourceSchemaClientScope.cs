@@ -16,6 +16,7 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
     private readonly ISourceSchemaClientFactory[] _clientFactories;
     private readonly FusionSchemaDefinition _schemaDefinition;
     private readonly SourceSchemaClientConfigurations _configurations;
+    private ClientSlot[] _fastClients = [];
     private long _requestTimestamp;
     private int _ownedClientCount;
     private bool _disposed;
@@ -36,9 +37,24 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
 
+        var fastClients = Volatile.Read(ref _fastClients);
+        var requestTimestamp = _requestTimestamp;
+
+        for (var i = 0; i < fastClients.Length; i++)
+        {
+            ref readonly var slot = ref fastClients[i];
+
+            if (ReferenceEquals(slot.Name, name)
+                && slot.OperationType == operationType
+                && slot.Entry.IsValid(requestTimestamp))
+            {
+                return slot.Entry.Client;
+            }
+        }
+
         var key = (name, operationType);
 
-        if (_clients.TryGetValue(key, out var entry) && entry.IsValid(_requestTimestamp))
+        if (_clients.TryGetValue(key, out var entry) && entry.IsValid(requestTimestamp))
         {
             return entry.Client;
         }
@@ -55,6 +71,7 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
                 // A shared client that is no longer valid is replaced, not disposed.
                 entry = CreateClient(config);
                 _clients[key] = entry;
+                UpdateFastClientsLocked(name, operationType, entry);
 
                 if (entry.SharedClient is null)
                 {
@@ -64,6 +81,35 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
         }
 
         return entry.Client;
+    }
+
+    private void UpdateFastClientsLocked(string name, OperationType operationType, ClientEntry entry)
+    {
+        const int maxFastClients = 16;
+        var current = _fastClients;
+
+        for (var i = 0; i < current.Length; i++)
+        {
+            if (current[i].OperationType == operationType
+                && string.Equals(current[i].Name, name, StringComparison.Ordinal))
+            {
+                var updated = new ClientSlot[current.Length];
+                Array.Copy(current, updated, current.Length);
+                updated[i] = new ClientSlot(name, operationType, entry);
+                Volatile.Write(ref _fastClients, updated);
+                return;
+            }
+        }
+
+        if (current.Length >= maxFastClients)
+        {
+            return;
+        }
+
+        var grown = new ClientSlot[current.Length + 1];
+        Array.Copy(current, grown, current.Length);
+        grown[current.Length] = new ClientSlot(name, operationType, entry);
+        Volatile.Write(ref _fastClients, grown);
     }
 
     /// <summary>
@@ -140,17 +186,53 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
 
     private async ValueTask DisposeOwnedClientsAsync()
     {
+        var removedAny = false;
+
         foreach (var (key, entry) in _clients)
         {
             // Shared clients may still be in use by other requests, so they are never disposed.
             if (entry.SharedClient is null)
             {
                 _clients.TryRemove(key, out _);
+                removedAny = true;
                 await entry.Client.DisposeAsync().ConfigureAwait(false);
             }
         }
 
+        if (removedAny)
+        {
+            RebuildFastClients();
+        }
+
         _ownedClientCount = 0;
+    }
+
+    private void RebuildFastClients()
+    {
+        lock (_sync)
+        {
+            if (_clients.IsEmpty)
+            {
+                Volatile.Write(ref _fastClients, []);
+                return;
+            }
+
+            var count = Math.Min(_clients.Count, 16);
+            var rebuilt = new ClientSlot[count];
+            var i = 0;
+
+            foreach (var (key, entry) in _clients)
+            {
+                if (i == count)
+                {
+                    break;
+                }
+
+                rebuilt[i++] = new ClientSlot(key.Name, key.Type, entry);
+            }
+
+            Volatile.Write(ref _fastClients, i == count ? rebuilt : rebuilt[..i]);
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -163,7 +245,10 @@ public sealed class DefaultSourceSchemaClientScope : ISourceSchemaClientScope
         _disposed = true;
         await DisposeOwnedClientsAsync().ConfigureAwait(false);
         _clients.Clear();
+        Volatile.Write(ref _fastClients, []);
     }
+
+    private readonly record struct ClientSlot(string Name, OperationType OperationType, ClientEntry Entry);
 
     private readonly record struct ClientEntry(ISourceSchemaClient Client, SharedSourceSchemaClient? SharedClient)
     {
