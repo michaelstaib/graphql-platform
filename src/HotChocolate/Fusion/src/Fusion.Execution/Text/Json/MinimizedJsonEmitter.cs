@@ -78,12 +78,16 @@ internal ref struct MinimizedJsonEmitter
         get => ref Unsafe.Add(ref MemoryMarshal.GetReference(LiteralBlocks), 2 * BlockSize);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteStartObject() => WriteStart(JsonConstants.OpenBrace);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteStartArray() => WriteStart(JsonConstants.OpenBracket);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteEndObject() => WriteEnd(JsonConstants.CloseBrace);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteEndArray() => WriteEnd(JsonConstants.CloseBracket);
 
     /// <summary>
@@ -179,6 +183,35 @@ internal ref struct MinimizedJsonEmitter
         CopyBlock(ref Unsafe.Add(ref token, skipped), ref destination);
         CopyBlock(ref value, ref Unsafe.Add(ref destination, length));
         _position = position + length + valueLength;
+        _needsSeparator = true;
+    }
+
+    /// <summary>
+    /// Writes a property name token followed by a raw JSON value whose length exceeds
+    /// <see cref="BlockSize"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void WriteSeparatedPropertySpan(ref byte token, int length, ref byte value, int valueLength)
+    {
+        Debug.Assert(length is > 1 and <= BlockSize);
+        Debug.Assert(valueLength > BlockSize);
+
+        var skipped = _needsSeparator ? 0 : 1;
+        var tokenBytes = length - skipped;
+        var totalLength = tokenBytes + valueLength;
+        var position = _position;
+
+        if (_span.Length - position < Math.Max(BlockSize, totalLength))
+        {
+            Grow(Math.Max(BlockSize, totalLength));
+            position = _position;
+        }
+
+        ref var destination = ref Unsafe.Add(ref MemoryMarshal.GetReference(_span), position);
+        CopyBlock(ref Unsafe.Add(ref token, skipped), ref destination);
+        MemoryMarshal.CreateReadOnlySpan(ref value, valueLength)
+            .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref destination, tokenBytes), valueLength));
+        _position = position + totalLength;
         _needsSeparator = true;
     }
 
@@ -335,6 +368,7 @@ internal ref struct MinimizedJsonEmitter
         _position = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteStart(byte token)
     {
         if (_depth >= _maxDepth)
@@ -361,6 +395,7 @@ internal ref struct MinimizedJsonEmitter
         _needsSeparator = false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteEnd(byte token)
     {
         var position = _position;

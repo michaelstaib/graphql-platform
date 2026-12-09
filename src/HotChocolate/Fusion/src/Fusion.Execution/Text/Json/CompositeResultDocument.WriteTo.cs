@@ -229,6 +229,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
     internal ref struct MinimizedRawJsonFormatter
     {
         private const int NoChunk = -1;
+        private const int DirectSourceCacheSize = 16;
         private const int SourceResultFlag = (int)ElementFlags.SourceResult << DbRow.FlagsShift;
         private const int SkippedPropertyFlags =
             (int)(ElementFlags.IsInternal | ElementFlags.IsExcluded) << DbRow.FlagsShift;
@@ -241,14 +242,13 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         private int _rowChunkIndex;
         private int _rowChunkLength;
 
-        // The two chunks of source data that were loaded last. A key holds the source document
-        // id in its low half and the index of the data chunk in its high half.
-        private ref byte _sourceChunk0;
-        private ref byte _sourceChunk1;
-        private long _sourceKey0;
-        private long _sourceKey1;
-        private int _sourceLength0;
-        private int _sourceLength1;
+        // Direct-indexed cache of the most recently read data chunk per source document.
+        private SourceChunkCache _sourceChunks;
+
+        // Overflow cache slot for documents with sourceDocumentId >= DirectSourceCacheSize.
+        private ref byte _overflowSourceChunk;
+        private long _overflowSourceKey;
+        private int _overflowSourceLength;
 
         /// <summary>
         /// Initializes a new formatter for <paramref name="document"/>. When
@@ -260,8 +260,8 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             _document = document;
             _useNameTables = useNameTables;
             _rowChunkIndex = NoChunk;
-            _sourceKey0 = NoChunk;
-            _sourceKey1 = NoChunk;
+            _sourceChunks = default;
+            _overflowSourceKey = NoChunk;
         }
 
         public static bool CanWrite(JsonWriter writer)
@@ -459,7 +459,15 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
                     if (!Unsafe.IsNullRef(ref value))
                     {
-                        emitter.WriteSeparatedProperty(ref token, nameLength, ref value, valueLength);
+                        if (valueLength <= MinimizedJsonEmitter.BlockSize)
+                        {
+                            emitter.WriteSeparatedProperty(ref token, nameLength, ref value, valueLength);
+                        }
+                        else
+                        {
+                            emitter.WriteSeparatedPropertySpan(ref token, nameLength, ref value, valueLength);
+                        }
+
                         continue;
                     }
 
@@ -514,25 +522,37 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             if (tokenType is ElementTokenType.String or ElementTokenType.Number)
             {
-                var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
-
-                if ((ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) != 0
-                    && (uint)size <= MinimizedJsonEmitter.BlockSize)
+                if ((ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) != 0)
                 {
+                    var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
                     var location = DbRow.ReadLocationOrRows(ReadInt32(ref valueRow, DbRow.LocationOrRowsOffset));
                     ref var chunk = ref GetSourceChunk(
                         DbRow.ReadSourceDocumentId(sourceAndType),
                         location,
                         out var chunkLength);
                     var offset = SourceResultDocument.GetDataChunkOffset(location);
+                    var remaining = chunkLength - offset;
 
-                    if (chunkLength - offset >= MinimizedJsonEmitter.BlockSize)
+                    if ((uint)size <= MinimizedJsonEmitter.BlockSize)
+                    {
+                        if (remaining >= MinimizedJsonEmitter.BlockSize)
+                        {
+                            ref var value = ref Unsafe.Add(ref chunk, offset);
+
+                            // A string that is empty or does not start with a quote is written with
+                            // added quotes.
+                            if (tokenType is ElementTokenType.Number || (size != 0 && value == JsonConstants.Quote))
+                            {
+                                length = size;
+                                return ref value;
+                            }
+                        }
+                    }
+                    else if (size <= remaining)
                     {
                         ref var value = ref Unsafe.Add(ref chunk, offset);
 
-                        // A string that is empty or does not start with a quote is written with
-                        // added quotes.
-                        if (tokenType is ElementTokenType.Number || (size != 0 && value == JsonConstants.Quote))
+                        if (tokenType is ElementTokenType.Number || value == JsonConstants.Quote)
                         {
                             length = size;
                             return ref value;
@@ -790,34 +810,66 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ref byte GetSourceChunk(int sourceDocumentId, int location, out int length)
         {
-            var key = ((long)SourceResultDocument.GetDataChunkIndex(location) << 32) | (uint)sourceDocumentId;
+            var chunkIndex = SourceResultDocument.GetDataChunkIndex(location);
 
-            if (key == _sourceKey0)
+            if ((uint)sourceDocumentId < DirectSourceCacheSize)
             {
-                length = _sourceLength0;
-                return ref _sourceChunk0;
+                ref var slot = ref _sourceChunks[sourceDocumentId];
+
+                if (slot.ChunkIndexPlusOne == chunkIndex + 1)
+                {
+                    length = slot.Length;
+                    return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(slot.Buffer!), slot.Offset);
+                }
+
+                return ref LoadDirectSourceChunk(sourceDocumentId, chunkIndex, out length);
             }
 
-            if (key != _sourceKey1)
-            {
-                LoadSourceChunk(key);
-            }
-
-            length = _sourceLength1;
-            return ref _sourceChunk1;
+            return ref GetOverflowSourceChunk(sourceDocumentId, chunkIndex, out length);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void LoadSourceChunk(long key)
+        private ref byte LoadDirectSourceChunk(int sourceDocumentId, int chunkIndex, out int length)
         {
-            _sourceChunk0 = ref _sourceChunk1;
-            _sourceKey0 = _sourceKey1;
-            _sourceLength0 = _sourceLength1;
+            var segment = _document._sources[sourceDocumentId].GetDataSegment(chunkIndex);
+            ref var slot = ref _sourceChunks[sourceDocumentId];
+            slot.Buffer = segment.Buffer;
+            slot.Offset = segment.Offset;
+            slot.Length = segment.Length;
+            slot.ChunkIndexPlusOne = chunkIndex + 1;
+            length = segment.Length;
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(segment.Buffer), segment.Offset);
+        }
 
-            _sourceChunk1 = ref _document
-                ._sources[(int)key]
-                .GetDataChunk((int)(key >>> 32), out _sourceLength1);
-            _sourceKey1 = key;
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private ref byte GetOverflowSourceChunk(int sourceDocumentId, int chunkIndex, out int length)
+        {
+            var key = ((long)chunkIndex << 32) | (uint)sourceDocumentId;
+
+            if (key != _overflowSourceKey)
+            {
+                _overflowSourceChunk = ref _document
+                    ._sources[sourceDocumentId]
+                    .GetDataChunk(chunkIndex, out _overflowSourceLength);
+                _overflowSourceKey = key;
+            }
+
+            length = _overflowSourceLength;
+            return ref _overflowSourceChunk;
+        }
+
+        [InlineArray(DirectSourceCacheSize)]
+        private struct SourceChunkCache
+        {
+            private CachedSourceChunk _element;
+        }
+
+        private struct CachedSourceChunk
+        {
+            public byte[]? Buffer;
+            public int Offset;
+            public int Length;
+            public int ChunkIndexPlusOne;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
