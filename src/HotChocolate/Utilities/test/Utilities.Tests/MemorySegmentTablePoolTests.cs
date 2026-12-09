@@ -154,6 +154,68 @@ public class MemorySegmentTablePoolTests
         }
     }
 
+    [Fact]
+    public void ReturnBatch_Should_ClearAndRecycleTables_When_AllTablesShareOneBucket()
+    {
+        // arrange
+        var tableA = MemorySegmentTablePool.Rent(32);
+        var tableB = MemorySegmentTablePool.Rent(32);
+        var tableC = MemorySegmentTablePool.Rent(32);
+        tableA[0] = new MemorySegment(new byte[8], 0, 8);
+        tableB[0] = new MemorySegment(new byte[8], 0, 8);
+        tableC[0] = new MemorySegment(new byte[8], 0, 8);
+
+        // act
+        MemorySegmentTablePool.ReturnBatch([tableA, tableB, tableC]);
+        var recycledC = MemorySegmentTablePool.Rent(32);
+        var recycledB = MemorySegmentTablePool.Rent(32);
+        var recycledA = MemorySegmentTablePool.Rent(32);
+
+        try
+        {
+            // assert
+            AssertClearedAndSame(tableC, recycledC);
+            AssertClearedAndSame(tableB, recycledB);
+            AssertClearedAndSame(tableA, recycledA);
+        }
+        finally
+        {
+            MemorySegmentTablePool.ReturnBatch([recycledC, recycledB, recycledA]);
+        }
+    }
+
+    [Fact]
+    public void ReturnBatch_Should_ClearAndRecycleTables_When_BatchExceedsInlineCapacity()
+    {
+        // arrange
+        var tables = new MemorySegment[20][];
+
+        for (var i = 0; i < tables.Length; i++)
+        {
+            tables[i] = MemorySegmentTablePool.Rent(i % 2 == 0 ? 16 : 64);
+            tables[i][0] = new MemorySegment(new byte[8], 0, 8);
+        }
+
+        // act
+        MemorySegmentTablePool.ReturnBatch(tables);
+        var recycled = new MemorySegment[20][];
+
+        for (var i = 0; i < recycled.Length; i++)
+        {
+            recycled[i] = MemorySegmentTablePool.Rent(i % 2 == 0 ? 16 : 64);
+        }
+
+        try
+        {
+            // assert
+            Assert.All(recycled, static table => Assert.Null(table[0].Buffer));
+        }
+        finally
+        {
+            MemorySegmentTablePool.ReturnBatch(recycled);
+        }
+    }
+
     private static void AssertClearedAndSame(MemorySegment[] expected, MemorySegment[] actual)
     {
         Assert.Same(expected, actual);
