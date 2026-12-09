@@ -507,6 +507,82 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         Assert.Null(fieldName);
     }
 
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillSingleShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","name":"N{{{i}}}"}"""));
+        var foos = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}"}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "[" + string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":null,"flag":null,"name":"N{{{i}}}"}""")) + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_ReuseMultiKeyEntities_When_ShortCompositeKeysMatch()
+    {
+        // arrange
+        const string bars =
+            """{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"2","code":20,"flag":false,"name":"Beta"}""";
+        const string foos =
+            """{"key":"1","code":10,"flag":true},{"key":"1","code":10,"flag":true},{"key":"2","code":20,"flag":false}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code", "flag"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"2","code":20,"flag":false,"name":"Beta"}]""");
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillMultiShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"name":"N{{{i}}}"}"""));
+        var foos = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}}}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "[" + string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"flag":null,"name":"N{{{i}}}"}""")) + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SkipTargetWithoutKey_When_MultiKeyHasLongFirstKeyAndNullNonNullSecondKey()
+    {
+        // arrange
+        const string bars = """{"key":"1","code":10,"name":"Alpha"}""";
+        const string foos = """{"key":"1","code":10},{"key":"very-long-identifier-exceeding-8-bytes","code":null}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount, nonNullKeys: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":null,"name":"Alpha"},{"key":"very-long-identifier-exceeding-8-bytes","code":null,"flag":null,"name":null}]""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);

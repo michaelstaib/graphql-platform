@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace HotChocolate.Fusion.Text.Json;
 
 public sealed partial class CompositeResultDocument
@@ -31,6 +34,116 @@ public sealed partial class CompositeResultDocument
         }
 
         return true;
+    }
+
+    internal RawLeafValueReader CreateRawLeafValueReader() => new(this);
+
+    /// <summary>
+    /// Reads raw leaf values across repeated lookups while caching the last metadata and source
+    /// data chunks.
+    /// </summary>
+    internal ref struct RawLeafValueReader
+    {
+        private readonly CompositeResultDocument _document;
+        private ref byte _metaChunk;
+        private int _metaChunkIndex;
+        private ref byte _sourceChunk;
+        private long _sourceKey;
+        private int _sourceChunkLength;
+
+        internal RawLeafValueReader(CompositeResultDocument document)
+        {
+            _document = document;
+            _metaChunk = ref Unsafe.NullRef<byte>();
+            _metaChunkIndex = -1;
+            _sourceChunk = ref Unsafe.NullRef<byte>();
+            _sourceKey = -1;
+            _sourceChunkLength = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetRawLeafValue(
+            Cursor cursor,
+            out ElementTokenType tokenType,
+            out ReadOnlySpan<byte> value)
+        {
+            var chunkIndex = cursor.Chunk;
+
+            if (chunkIndex != _metaChunkIndex)
+            {
+                LoadMetaChunk(chunkIndex);
+            }
+
+            ref var rowRef = ref Unsafe.Add(ref _metaChunk, cursor.ByteOffset);
+            var sourceAndType = Unsafe.ReadUnaligned<int>(
+                ref Unsafe.Add(ref rowRef, DbRow.SourceAndTypeOffset));
+            tokenType = DbRow.ReadTokenType(sourceAndType);
+
+            switch (tokenType)
+            {
+                case ElementTokenType.String or ElementTokenType.Number:
+                    var selectionAndFlags = Unsafe.ReadUnaligned<int>(
+                        ref Unsafe.Add(ref rowRef, DbRow.SelectionAndFlagsOffset));
+
+                    if ((DbRow.ReadFlags(selectionAndFlags) & ElementFlags.SourceResult) != ElementFlags.SourceResult)
+                    {
+                        value = default;
+                        return false;
+                    }
+
+                    var location = DbRow.ReadLocationOrRows(
+                        Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref rowRef, DbRow.LocationOrRowsOffset)));
+                    var size = DbRow.ReadSizeOrLength(
+                        Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref rowRef, DbRow.SizeOffset)));
+                    var sourceDocumentId = DbRow.ReadSourceDocumentId(sourceAndType);
+                    var dataChunkIndex = SourceResultDocument.GetDataChunkIndex(location);
+                    var key = ((long)dataChunkIndex << 32) | (uint)sourceDocumentId;
+
+                    if (key != _sourceKey)
+                    {
+                        LoadSourceChunk(sourceDocumentId, dataChunkIndex, key);
+                    }
+
+                    var dataOffset = SourceResultDocument.GetDataChunkOffset(location);
+
+                    if (dataOffset + size <= _sourceChunkLength)
+                    {
+                        value = MemoryMarshal.CreateReadOnlySpan(
+                            ref Unsafe.Add(ref _sourceChunk, dataOffset),
+                            size);
+                        return true;
+                    }
+
+                    value = _document._sources[sourceDocumentId].ReadRawValue(location, size);
+                    return true;
+
+                case ElementTokenType.True
+                    or ElementTokenType.False
+                    or ElementTokenType.Null
+                    or ElementTokenType.None:
+                    value = default;
+                    return true;
+
+                default:
+                    value = default;
+                    return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void LoadMetaChunk(int chunkIndex)
+        {
+            _metaChunk = ref _document._metaDb.GetChunk(chunkIndex, out _);
+            _metaChunkIndex = chunkIndex;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void LoadSourceChunk(int sourceDocumentId, int dataChunkIndex, long key)
+        {
+            _sourceChunk = ref _document._sources[sourceDocumentId]
+                .GetDataChunk(dataChunkIndex, out _sourceChunkLength);
+            _sourceKey = key;
+        }
     }
 
     /// <summary>

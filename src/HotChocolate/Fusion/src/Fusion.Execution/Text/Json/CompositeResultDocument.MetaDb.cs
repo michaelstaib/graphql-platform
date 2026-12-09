@@ -652,6 +652,27 @@ public sealed partial class CompositeResultDocument
         }
 
         /// <summary>
+        /// Gets a reference to the first byte of the object block at <paramref name="startCursor"/>
+        /// when all <paramref name="numberOfRows"/> rows lie in a single chunk; otherwise returns a
+        /// null reference.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly ref byte TryGetContiguousObjectBlock(Cursor startCursor, int numberOfRows)
+        {
+            var chunk = _chunks[startCursor.Chunk];
+            var byteOffset = startCursor.ByteOffset;
+
+            if (byteOffset + (numberOfRows * DbRow.Size) <= chunk.Length)
+            {
+                return ref Unsafe.Add(
+                    ref MemoryMarshal.GetArrayDataReference(chunk.Buffer),
+                    chunk.Offset + byteOffset);
+            }
+
+            return ref Unsafe.NullRef<byte>();
+        }
+
+        /// <summary>
         /// Gets a reference to the first row of the chunk at <paramref name="chunkIndex"/>.
         /// <paramref name="length"/> is the size of the chunk in bytes.
         /// </summary>
