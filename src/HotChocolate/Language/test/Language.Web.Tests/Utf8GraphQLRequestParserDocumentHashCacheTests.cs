@@ -371,6 +371,95 @@ public class Utf8GraphQLRequestParserDocumentHashCacheTests
         Assert.Equal(new[] { true, false, false, true, true, true }, stored);
     }
 
+    [Fact]
+    public void Parse_Should_UseCachedDocument_When_RequestIncludesOperationNameAndVariables()
+    {
+        // arrange
+        const string request =
+            """{ "query": "query GetA {\n  a\n}", "operationName": "GetA", "variables": { "id": 42 } }""";
+        var context = new ParserContext();
+        var remembered = context.ParseUntilRemembered(Request);
+        var computed = context.HashProvider.Computed;
+        var singleSegment = new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(request));
+
+        // act
+        using var result = context.Parse(singleSegment);
+
+        // assert
+        Assert.Equal(computed, context.HashProvider.Computed);
+        Assert.Same(remembered.Document, result.Document);
+        Assert.Equal("GetA", result.OperationName);
+        Assert.Equal(42, result.Variables!.RootElement.GetProperty("id").GetInt32());
+    }
+
+    [Fact]
+    public void Parse_Should_HandleEscapedQuotesAndBackslashes_When_DocumentIsRemembered()
+    {
+        // arrange
+        const string request = """{ "query": "{ a(x: \"hi\\\\\") }" }""";
+        var context = new ParserContext();
+        var remembered = context.ParseUntilRemembered(request);
+        var computed = context.HashProvider.Computed;
+
+        // act
+        var result = context.Parse(request);
+
+        // assert
+        Assert.Equal(computed, context.HashProvider.Computed);
+        Assert.Same(remembered.Document, result.Document);
+        Assert.Equal(remembered.DocumentHash, result.DocumentHash);
+    }
+
+    [Fact]
+    public void Parse_Should_FallBackAndThrow_When_CachedQueryRequestIsMalformed()
+    {
+        // arrange
+        var context = new ParserContext();
+        context.ParseUntilRemembered(Request);
+
+        // act & assert
+        Assert.Throws<InvalidGraphQLRequestException>(
+            () => context.Parse("""{ "query": "query GetA {\n  a\n}" """));
+        Assert.Throws<InvalidGraphQLRequestException>(
+            () => context.Parse("""{ "query": "query GetA {\n  a\n}", "variables": "not-an-object" }"""));
+    }
+
+    [Fact]
+    public void Parse_Should_FallBack_When_CachedQueryIsFollowedByTrailingCommaOrDuplicateQuery()
+    {
+        // arrange
+        var context = new ParserContext();
+        var remembered = context.ParseUntilRemembered(Request);
+
+        // act
+        var trailingComma = context.Parse("""{ "query": "query GetA {\n  a\n}", }""");
+        var duplicate = context.Parse("""{ "query": "query GetA {\n  a\n}", "query": "query GetB {\n  b\n}" }""");
+
+        // assert
+        Assert.Same(remembered.Document, trailingComma.Document);
+        Assert.Equal("query GetB { b }", duplicate.Document!.ToString(indented: false));
+    }
+
+    [Fact]
+    public void Parse_Should_HandleNullVariablesAndEmptyOperationName_When_DocumentIsRemembered()
+    {
+        // arrange
+        const string request =
+            """{ "operationName": "GetA", "operationName": "", "operationName": null, "variables": null, "query": "query GetA {\n  a\n}" }""";
+        var context = new ParserContext();
+        var remembered = context.ParseUntilRemembered(Request);
+        var computed = context.HashProvider.Computed;
+
+        // act
+        var result = context.Parse(request);
+
+        // assert
+        Assert.Equal(computed, context.HashProvider.Computed);
+        Assert.Same(remembered.Document, result.Document);
+        Assert.Equal("GetA", result.OperationName);
+        Assert.Null(result.Variables);
+    }
+
     private sealed class ParserContext(int maxDocumentLength = 1024, IDocumentHashProvider? hashCacheProvider = null)
     {
         private DocumentHashCache? _hashCache;

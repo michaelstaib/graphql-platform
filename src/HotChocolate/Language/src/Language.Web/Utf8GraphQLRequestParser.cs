@@ -1,4 +1,7 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using static HotChocolate.Language.Properties.LangWebResources;
 
@@ -58,14 +61,386 @@ public ref struct Utf8GraphQLRequestParser
 
     public readonly GraphQLRequest[] Parse(ReadOnlySpan<byte> requestData)
     {
+        if (_useCache
+            && _hashCache is not null
+            && !_skipDocumentBody
+            && TryParseCachedSingleRequest(requestData, out var request))
+        {
+            return [request];
+        }
+
         var reader = new Utf8JsonReader(requestData, s_jsonOptions);
         return Parse(ref reader);
     }
 
     public readonly GraphQLRequest[] Parse(ReadOnlySequence<byte> requestData)
     {
+        if (requestData.IsSingleSegment)
+        {
+#if NET8_0_OR_GREATER
+            return Parse(requestData.FirstSpan);
+#else
+            return Parse(requestData.First.Span);
+#endif
+        }
+
         var reader = new Utf8JsonReader(requestData, s_jsonOptions);
         return Parse(ref reader);
+    }
+
+    private readonly bool TryParseCachedSingleRequest(
+        ReadOnlySpan<byte> requestData,
+        [NotNullWhen(true)] out GraphQLRequest? request)
+    {
+        request = null;
+
+        var pos = SkipJsonWhitespace(requestData, 0);
+
+        if (pos >= requestData.Length || requestData[pos] != (byte)'{')
+        {
+            return false;
+        }
+
+        pos = SkipJsonWhitespace(requestData, pos + 1);
+
+        if (pos >= requestData.Length || requestData[pos] == (byte)'}')
+        {
+            return false;
+        }
+
+        var hashCache = _hashCache!;
+        var hasQuery = false;
+        var isDocumentEscaped = false;
+        ReadOnlySpan<byte> rawQuery = default;
+        OperationDocumentHash knownHash = default;
+        string? operationName = null;
+        JsonDocument? variables = null;
+        var succeeded = false;
+
+        try
+        {
+            while (true)
+            {
+                if (pos >= requestData.Length || requestData[pos] != (byte)'"')
+                {
+                    return false;
+                }
+
+                pos++;
+                var keyStart = pos;
+                var keyEndOffset = requestData.Slice(pos).IndexOf((byte)'"');
+
+                if (keyEndOffset <= 0)
+                {
+                    return false;
+                }
+
+                var key = requestData.Slice(keyStart, keyEndOffset);
+                pos = SkipJsonWhitespace(requestData, keyStart + keyEndOffset + 1);
+
+                if (pos >= requestData.Length || requestData[pos] != (byte)':')
+                {
+                    return false;
+                }
+
+                pos = SkipJsonWhitespace(requestData, pos + 1);
+
+                if (pos >= requestData.Length)
+                {
+                    return false;
+                }
+
+                if (key.SequenceEqual("query"u8))
+                {
+                    if (hasQuery || requestData[pos] != (byte)'"')
+                    {
+                        return false;
+                    }
+
+                    var queryStart = pos + 1;
+                    var quotePos = FindJsonStringEnd(requestData, queryStart, out isDocumentEscaped);
+
+                    if (quotePos <= queryStart)
+                    {
+                        return false;
+                    }
+
+                    rawQuery = requestData.Slice(queryStart, quotePos - queryStart);
+
+                    if (rawQuery.Length > hashCache.MaxDocumentLength
+                        || !hashCache.TryGetHash(rawQuery, isDocumentEscaped, out knownHash)
+                        || knownHash.IsEmpty)
+                    {
+                        return false;
+                    }
+
+                    pos = quotePos + 1;
+                    hasQuery = true;
+                }
+                else if (key.SequenceEqual("operationName"u8))
+                {
+                    if (requestData[pos] == (byte)'"')
+                    {
+                        pos++;
+                        var nameStart = pos;
+                        var nameEndOffset = requestData.Slice(pos).IndexOf((byte)'"');
+
+                        if (nameEndOffset < 0)
+                        {
+                            return false;
+                        }
+
+                        var nameSpan = requestData.Slice(nameStart, nameEndOffset);
+
+                        if (!IsPlainAsciiUnescaped(nameSpan))
+                        {
+                            return false;
+                        }
+
+                        if (nameSpan.Length > 0)
+                        {
+                            operationName = DecodeAscii(nameSpan);
+                        }
+
+                        pos = nameStart + nameEndOffset + 1;
+                    }
+                    else if (TryConsumeNull(requestData, ref pos))
+                    {
+                        // Null is acceptable, leave operationName unchanged.
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else if (key.SequenceEqual("variables"u8))
+                {
+                    var next = requestData[pos];
+
+                    if (next is (byte)'{' or (byte)'[')
+                    {
+                        var valueReader = new Utf8JsonReader(requestData.Slice(pos), s_jsonOptions);
+
+                        try
+                        {
+                            if (!valueReader.Read())
+                            {
+                                return false;
+                            }
+
+                            var parsed = JsonDocument.ParseValue(ref valueReader);
+                            variables?.Dispose();
+                            variables = parsed;
+                            pos += (int)valueReader.BytesConsumed;
+                        }
+                        catch (JsonException)
+                        {
+                            return false;
+                        }
+                    }
+                    else if (TryConsumeNull(requestData, ref pos))
+                    {
+                        // Null is acceptable, leave variables unchanged.
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
+
+                pos = SkipJsonWhitespace(requestData, pos);
+
+                if (pos >= requestData.Length)
+                {
+                    return false;
+                }
+
+                var delimiter = requestData[pos];
+
+                if (delimiter == (byte)',')
+                {
+                    pos = SkipJsonWhitespace(requestData, pos + 1);
+                    continue;
+                }
+
+                if (delimiter == (byte)'}')
+                {
+                    pos = SkipJsonWhitespace(requestData, pos + 1);
+                    break;
+                }
+
+                return false;
+            }
+
+            if (!hasQuery || pos != requestData.Length)
+            {
+                return false;
+            }
+
+            DocumentNode document;
+
+            if (_cache!.TryGetDocument(knownHash.Value, out var cachedDocument))
+            {
+                document = cachedDocument.Body;
+            }
+            else
+            {
+                document = ParseUnescapedDocument(rawQuery, isDocumentEscaped);
+            }
+
+            request = new GraphQLRequest(
+                document,
+                new OperationDocumentId(knownHash.Value),
+                knownHash,
+                operationName,
+                errorHandlingMode: null,
+                variables,
+                extensions: null,
+                hasDocumentBody: false);
+            succeeded = true;
+            return true;
+        }
+        finally
+        {
+            if (!succeeded)
+            {
+                variables?.Dispose();
+            }
+        }
+    }
+
+    private readonly DocumentNode ParseUnescapedDocument(ReadOnlySpan<byte> rawQuery, bool isEscaped)
+    {
+        if (!isEscaped)
+        {
+            return Utf8GraphQLParser.Parse(rawQuery, _options);
+        }
+
+        var rentedBuffer = s_bytePool.Rent(rawQuery.Length);
+
+        try
+        {
+            var documentBody = rentedBuffer.AsSpan(0, Unescape(rawQuery, rentedBuffer));
+            return Utf8GraphQLParser.Parse(documentBody, _options);
+        }
+        finally
+        {
+            s_bytePool.Return(rentedBuffer);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SkipJsonWhitespace(ReadOnlySpan<byte> data, int pos)
+    {
+        while ((uint)pos < (uint)data.Length)
+        {
+            var b = data[pos];
+
+            if (b > (byte)' ')
+            {
+                break;
+            }
+
+            if (b is not ((byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+            {
+                break;
+            }
+
+            pos++;
+        }
+
+        return pos;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryConsumeNull(ReadOnlySpan<byte> data, ref int pos)
+    {
+        if (data.Length - pos >= 4 && data.Slice(pos, 4).SequenceEqual("null"u8))
+        {
+            pos += 4;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static int FindJsonStringEnd(
+        ReadOnlySpan<byte> data,
+        int start,
+        out bool isEscaped)
+    {
+        var searchPos = start;
+        var sawEscapedQuote = false;
+
+        while (true)
+        {
+            var offset = data.Slice(searchPos).IndexOf((byte)'"');
+
+            if (offset < 0)
+            {
+                isEscaped = false;
+                return -1;
+            }
+
+            var quotePos = searchPos + offset;
+
+            if (quotePos > start && data[quotePos - 1] == (byte)'\\')
+            {
+                var backslashes = 1;
+                var checkPos = quotePos - 2;
+
+                while (checkPos >= start && data[checkPos] == (byte)'\\')
+                {
+                    backslashes++;
+                    checkPos--;
+                }
+
+                if ((backslashes & 1) != 0)
+                {
+                    sawEscapedQuote = true;
+                    searchPos = quotePos + 1;
+                    continue;
+                }
+            }
+
+            isEscaped = sawEscapedQuote
+                || data.Slice(start, quotePos - start).IndexOf((byte)'\\') >= 0;
+            return quotePos;
+        }
+    }
+
+    private static string DecodeAscii(ReadOnlySpan<byte> data)
+    {
+#if NET8_0_OR_GREATER
+        return Encoding.ASCII.GetString(data);
+#else
+        unsafe
+        {
+            fixed (byte* ptr = data)
+            {
+                return Encoding.ASCII.GetString(ptr, data.Length);
+            }
+        }
+#endif
+    }
+
+    private static bool IsPlainAsciiUnescaped(ReadOnlySpan<byte> data)
+    {
+        for (var i = 0; i < data.Length; i++)
+        {
+            var b = data[i];
+
+            if (b < 0x20 || b >= 0x7F || b == (byte)'\\')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private readonly GraphQLRequest[] Parse(ref Utf8JsonReader reader)
