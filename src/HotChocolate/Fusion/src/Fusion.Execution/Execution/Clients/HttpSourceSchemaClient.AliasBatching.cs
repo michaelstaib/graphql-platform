@@ -461,11 +461,10 @@ public sealed partial class HttpSourceSchemaClient
                 {
                     var variables = items[i].Variables;
                     results[i] = new SourceSchemaResult(
-                        variables.Path,
+                        in variables,
                         document,
                         documentOwner: documentOwner,
-                        errors: errors,
-                        additionalPaths: variables.AdditionalPaths);
+                        errors: errors);
                 }
 
                 return;

@@ -24,12 +24,19 @@ public readonly record struct RepresentationValue(
 
         for (var i = 0; i < ResultPaths.Length; i++)
         {
-            (var path, var additionalPaths) = ResultPaths[i];
+            var resultPath = ResultPaths[i];
 
-            variables[i] = new VariableValues(path, Value)
-            {
-                AdditionalPaths = additionalPaths
-            };
+            variables[i] = resultPath.PathSource is { } source
+                ? new VariableValues(default, Value)
+                {
+                    PathSource = source,
+                    PathCursor = resultPath.PathCursor,
+                    AdditionalPaths = resultPath.AdditionalPaths
+                }
+                : new VariableValues(resultPath.Path, Value)
+                {
+                    AdditionalPaths = resultPath.AdditionalPaths
+                };
         }
 
         return ImmutableCollectionsMarshal.AsImmutableArray(variables);
