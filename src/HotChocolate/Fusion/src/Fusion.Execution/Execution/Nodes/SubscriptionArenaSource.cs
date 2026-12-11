@@ -23,7 +23,7 @@ internal sealed class SubscriptionArenaSource : IMemoryArenaSource
     /// <inheritdoc />
     public IMemoryArena GetNextArena()
     {
-        Arena = new MemoryArena();
+        Arena = MemoryArena.CreateCompact();
         return Arena;
     }
 }

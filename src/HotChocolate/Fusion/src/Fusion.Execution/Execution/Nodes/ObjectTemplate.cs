@@ -19,18 +19,30 @@ internal readonly struct ObjectTemplate
     private readonly byte[] _rows;
     private readonly int[] _conditionalSelections;
     private readonly byte[] _propertyNames;
+    private readonly bool _hasSynthesizedTypeName;
 
-    private ObjectTemplate(byte[] rows, int[] conditionalSelections, byte[] propertyNames)
+    private ObjectTemplate(
+        byte[] rows,
+        int[] conditionalSelections,
+        byte[] propertyNames,
+        bool hasSynthesizedTypeName)
     {
         _rows = rows;
         _conditionalSelections = conditionalSelections;
         _propertyNames = propertyNames;
+        _hasSynthesizedTypeName = hasSynthesizedTypeName;
     }
 
     /// <summary>
     /// Gets the prepared row block.
     /// </summary>
     public ReadOnlySpan<byte> Rows => _rows;
+
+    /// <summary>
+    /// Gets a value indicating whether any value row in <see cref="Rows"/> carries a synthesized
+    /// <c>__typename</c> token that must be preserved when stamping parent pointers.
+    /// </summary>
+    public bool HasSynthesizedTypeName => _hasSynthesizedTypeName;
 
     /// <summary>
     /// Gets the indices of the selections whose exclusion depends on the request's
@@ -61,6 +73,7 @@ internal readonly struct ObjectTemplate
 
         var conditionalSelections = conditionalCount == 0 ? [] : new int[conditionalCount];
         conditionalCount = 0;
+        var hasSynthesizedTypeName = false;
 
         var startObjectRow = new DbRow(
             ElementTokenType.StartObject,
@@ -94,11 +107,12 @@ internal readonly struct ObjectTemplate
             // the slot with the identical value. The value row stores the selection-set id
             // as an inline string reference, so the interned type name is resolved (and
             // quoted) lazily when read.
-            var valueRow =
-                selection.Field.IsIntrospectionField
-                    && selection.Field.Name == IntrospectionFieldNames.TypeName
-                    ? new DbRow(ElementTokenType.String, location: selectionSet.Id)
-                    : new DbRow(ElementTokenType.None);
+            var isTypeName = selection.Field.IsIntrospectionField
+                && selection.Field.Name == IntrospectionFieldNames.TypeName;
+            hasSynthesizedTypeName |= isTypeName;
+            var valueRow = isTypeName
+                ? new DbRow(ElementTokenType.String, location: selectionSet.Id)
+                : new DbRow(ElementTokenType.None);
             MemoryMarshal.Write(rows.AsSpan(offset), in valueRow);
             offset += DbRow.Size;
         }
@@ -106,7 +120,11 @@ internal readonly struct ObjectTemplate
         var endObjectRow = new DbRow(ElementTokenType.EndObject);
         MemoryMarshal.Write(rows.AsSpan(offset), in endObjectRow);
 
-        return new ObjectTemplate(rows, conditionalSelections, PropertyNameTable.Create(selections, rows));
+        return new ObjectTemplate(
+            rows,
+            conditionalSelections,
+            PropertyNameTable.Create(selections, rows),
+            hasSynthesizedTypeName);
     }
 
     /// <summary>

@@ -72,12 +72,11 @@ public class CompositeResultDocumentMetaDbTests : IDisposable
             sizeOrLength: 10,
             sourceDocumentId: 1,
             parentRow: 0,
-            operationReferenceId: 5,
-            flags: ElementFlags.None);
+            flags: ElementFlags.SourceResult);
 
         // Assert
         Assert.Equal(0, cursor.Index);
-        Assert.Equal(20, TotalBytes(_metaDb.NextCursor));
+        Assert.Equal(DbRow.Size, TotalBytes(_metaDb.NextCursor));
     }
 
     [Fact]
@@ -92,34 +91,41 @@ public class CompositeResultDocumentMetaDbTests : IDisposable
         Assert.Equal(0, index1.Index);
         Assert.Equal(1, index2.Index);
         Assert.Equal(2, index3.Index);
-        Assert.Equal(60, TotalBytes(_metaDb.NextCursor));
+        Assert.Equal(3 * DbRow.Size, TotalBytes(_metaDb.NextCursor));
     }
 
     [Fact]
     public void Get_AfterAppend_ReturnsCorrectData()
     {
         // Arrange
-        var originalIndex = _metaDb.Append(
+        var sourceIndex = _metaDb.Append(
             ElementTokenType.Number,
             location: 123,
             sizeOrLength: 456,
             sourceDocumentId: 7,
             parentRow: 89,
+            flags: ElementFlags.SourceResult | ElementFlags.IsNullable | ElementFlags.IsExcluded);
+        var propertyIndex = _metaDb.Append(
+            ElementTokenType.PropertyName,
+            parentRow: 89,
             operationReferenceId: 12,
+            operationReferenceType: OperationReferenceType.Selection,
             flags: ElementFlags.IsNullable | ElementFlags.IsExcluded);
 
         // Act
-        var row = _metaDb.Get(originalIndex);
+        var sourceRow = _metaDb.Get(sourceIndex);
+        var propertyRow = _metaDb.Get(propertyIndex);
 
         // Assert
-        Assert.Equal(ElementTokenType.Number, row.TokenType);
-        Assert.Equal(123, row.Location);
-        Assert.Equal(456, row.SizeOrLength);
-        Assert.Equal(7, row.SourceDocumentId);
-        Assert.Equal(89, row.Parent);
-        Assert.Equal(12, row.OperationReferenceId);
-        Assert.Equal(ElementFlags.IsNullable | ElementFlags.IsExcluded, row.Flags);
-        Assert.False(row.HasComplexChildren);
+        Assert.Equal(ElementTokenType.Number, sourceRow.TokenType);
+        Assert.Equal(123, sourceRow.Location);
+        Assert.Equal(456, sourceRow.SizeOrLength);
+        Assert.Equal(7, sourceRow.SourceDocumentId);
+        Assert.Equal(89, sourceRow.Parent);
+        Assert.Equal(ElementFlags.SourceResult | ElementFlags.IsNullable | ElementFlags.IsExcluded, sourceRow.Flags);
+        Assert.False(sourceRow.HasComplexChildren);
+        Assert.Equal(12, propertyRow.OperationReferenceId);
+        Assert.Equal(0, propertyRow.SourceDocumentId);
     }
 
     [Fact]
@@ -236,28 +242,35 @@ public class CompositeResultDocumentMetaDbTests : IDisposable
         // Arrange - Test boundary values
         const int maxLocation = 0x07FFFFFF; // 27 bits
         const int maxSizeOrLength = int.MaxValue; // 31 bits
-        const int maxSourceDocumentId = DbRow.MaxSourceDocumentId; // 28 bits
-        const int maxParentRow = 0x0FFFFFFF; // 28 bits
+        const int maxSourceDocumentId = DbRow.MaxSourceDocumentId; // 22 bits
+        const int maxParentRow = DbRow.ParentMask; // 26 bits (cursor value)
         const int maxSelectionSetId = DbRow.OperationReferenceIdMask; // 22 bits
 
         // Act
-        var index = _metaDb.Append(
+        var sourceIndex = _metaDb.Append(
             ElementTokenType.Reference,
             location: maxLocation,
             sizeOrLength: maxSizeOrLength,
             sourceDocumentId: maxSourceDocumentId,
             parentRow: maxParentRow,
+            flags: ElementFlags.SourceResult | ElementFlags.IsRoot | ElementFlags.IsNullable | ElementFlags.IsExcluded);
+        var objectIndex = _metaDb.Append(
+            ElementTokenType.StartObject,
+            parentRow: maxParentRow,
             operationReferenceId: maxSelectionSetId,
+            operationReferenceType: OperationReferenceType.SelectionSet,
             flags: ElementFlags.IsRoot | ElementFlags.IsNullable | ElementFlags.IsExcluded);
 
         // Assert
-        var row = _metaDb.Get(index);
+        var row = _metaDb.Get(sourceIndex);
+        var objectRow = _metaDb.Get(objectIndex);
         Assert.Equal(ElementTokenType.Reference, row.TokenType);
         Assert.Equal(maxLocation, row.Location);
         Assert.Equal(maxSizeOrLength, row.SizeOrLength);
         Assert.Equal(maxSourceDocumentId, row.SourceDocumentId);
         Assert.Equal(maxParentRow, row.Parent);
-        Assert.Equal(maxSelectionSetId, row.OperationReferenceId);
+        Assert.Equal(maxSelectionSetId, objectRow.OperationReferenceId);
+        Assert.Equal(maxParentRow, objectRow.Parent);
     }
 
     [Theory]
@@ -1137,6 +1150,74 @@ public class CompositeResultDocumentMetaDbTests : IDisposable
         {
             metaDb.Dispose();
         }
+    }
+
+    [Fact]
+    public void DbRow_Should_BeSixteenBytes_When_MeasuredWithUnsafeSizeOf()
+    {
+        // act
+        var size = System.Runtime.CompilerServices.Unsafe.SizeOf<DbRow>();
+
+        // assert
+        Assert.Equal(16, size);
+        Assert.Equal(DbRow.Size, size);
+    }
+
+    [Fact]
+    public void ReplacePreserveParent_Should_PreserveMaxParentAndWriteTokenType_When_UpdatingRow()
+    {
+        // arrange
+        const int maxParent = DbRow.ParentMask;
+        var cursor = _metaDb.AppendNull(parentRow: maxParent);
+
+        // act
+        _metaDb.ReplacePreserveParent(
+            cursor,
+            ElementTokenType.String,
+            location: 1234,
+            sizeOrLength: 56,
+            sourceDocumentId: 78,
+            flags: ElementFlags.SourceResult);
+        var row = _metaDb.Get(cursor);
+
+        // assert
+        Assert.Equal(maxParent, row.Parent);
+        Assert.Equal(ElementTokenType.String, row.TokenType);
+        Assert.Equal(78, row.SourceDocumentId);
+        Assert.Equal(ElementFlags.SourceResult, row.Flags);
+    }
+
+    [Fact]
+    public void AppendObjectBlock_Should_PreserveSynthesizedTypeNameToken_When_FlagIsSet()
+    {
+        // arrange
+        var template = new byte[4 * DbRow.Size];
+        var startRow = new DbRow(
+            ElementTokenType.StartObject,
+            sizeOrLength: 1,
+            operationReferenceId: 7,
+            operationReferenceType: OperationReferenceType.SelectionSet,
+            numberOfRows: 3);
+        var propRow = new DbRow(
+            ElementTokenType.PropertyName,
+            operationReferenceId: 11,
+            operationReferenceType: OperationReferenceType.Selection);
+        var valueRow = new DbRow(ElementTokenType.String, location: 7);
+        var endRow = new DbRow(ElementTokenType.EndObject);
+        System.Runtime.InteropServices.MemoryMarshal.Write(template.AsSpan(0), in startRow);
+        System.Runtime.InteropServices.MemoryMarshal.Write(template.AsSpan(DbRow.Size), in propRow);
+        System.Runtime.InteropServices.MemoryMarshal.Write(template.AsSpan(2 * DbRow.Size), in valueRow);
+        System.Runtime.InteropServices.MemoryMarshal.Write(template.AsSpan(3 * DbRow.Size), in endRow);
+
+        // act
+        var start = _metaDb.AppendObjectBlock(template, parentRow: 99, excludedRowOffsets: [], hasSynthesizedTypeName: true);
+        var propCursor = start + 1;
+        var valRow = _metaDb.Get(start + 2);
+
+        // assert
+        Assert.Equal(ElementTokenType.String, valRow.TokenType);
+        Assert.Equal(propCursor.Value, valRow.Parent);
+        Assert.Equal(7, valRow.Location);
     }
 
     public void Dispose() => _metaDb.Dispose();

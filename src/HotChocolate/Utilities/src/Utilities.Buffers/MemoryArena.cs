@@ -47,6 +47,8 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     private MemorySegment[][]? _tables;
     private int _tableCount;
     private readonly long _id = Interlocked.Increment(ref s_nextId);
+    private readonly int _pageSize;
+    private readonly bool _compact;
     private byte[][] _pages = new byte[4][];
     private long _state = InitialState;
     private int _pageCount;
@@ -55,15 +57,28 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     private long _rentBytes;
 
     /// <summary>
-    /// Initializes a new instance of <see cref="MemoryArena"/>.
+    /// Initializes a new instance of <see cref="MemoryArena"/> with standard 128 KB pages.
     /// </summary>
     public MemoryArena()
+        : this(compact: false)
     {
+    }
+
+    private MemoryArena(bool compact)
+    {
+        _compact = compact;
+        _pageSize = compact ? JsonMemory.CompactArenaBufferSize : JsonMemory.BufferSize;
+
         if (Log.IsEnabled())
         {
             Log.ArenaCreated(_id);
         }
     }
+
+    /// <summary>
+    /// Creates a <see cref="MemoryArena"/> backed by compact 104 KB LOH pages.
+    /// </summary>
+    public static MemoryArena CreateCompact() => new(compact: true);
 
     /// <summary>
     /// Gets the number of pages this arena currently holds.
@@ -106,12 +121,12 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     /// <returns>A segment of exactly <paramref name="size"/> bytes.</returns>
     public MemorySegment Rent(int size)
     {
-        if (size < 0 || size > JsonMemory.BufferSize)
+        if (size < 0 || size > _pageSize)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(size),
                 size,
-                $"The size must be between 0 and {JsonMemory.BufferSize}.");
+                $"The size must be between 0 and {_pageSize}.");
         }
 
         var phase = Volatile.Read(ref _phase);
@@ -137,7 +152,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             var pageIndex = (int)(state >> 32);
             var offset = (int)state;
 
-            if (pageIndex >= 0 && offset + size <= JsonMemory.BufferSize)
+            if (pageIndex >= 0 && offset + size <= _pageSize)
             {
                 // fast path: claim [offset, offset + size) by advancing the cursor atomically.
                 var next = ((long)pageIndex << 32) | (uint)(offset + size);
@@ -182,7 +197,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     private void RollOver(int observedPageIndex)
     {
         // Rent the page outside the lock: allocation must never happen while the lock is held.
-        var page = JsonMemory.Rent(JsonMemoryKind.Arena);
+        var page = _compact ? JsonMemory.RentCompactArena() : JsonMemory.Rent(JsonMemoryKind.Arena);
         var published = false;
 
         lock (_lock)
@@ -208,7 +223,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
                 if (Log.IsEnabled())
                 {
-                    Log.MemoryRented(_id, JsonMemory.BufferSize);
+                    Log.MemoryRented(_id, _pageSize);
                 }
             }
         }
@@ -216,7 +231,14 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         if (!published)
         {
             // We lost the rollover race or the arena was disposed; hand the page back.
-            JsonMemory.Return(JsonMemoryKind.Arena, page);
+            if (_compact)
+            {
+                JsonMemory.ReturnCompactArena(page);
+            }
+            else
+            {
+                JsonMemory.Return(JsonMemoryKind.Arena, page);
+            }
         }
     }
 
@@ -375,7 +397,14 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         {
             if (count > 0)
             {
-                JsonMemory.Return(JsonMemoryKind.Arena, pages, count);
+                if (_compact)
+                {
+                    JsonMemory.ReturnCompactArena(pages, count);
+                }
+                else
+                {
+                    JsonMemory.Return(JsonMemoryKind.Arena, pages, count);
+                }
             }
 
             // The arena owns the tables, so on a sealed deterministic dispose it returns them to
@@ -392,7 +421,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                 Log.ArenaSealed(
                     _id,
                     count,
-                    (long)count * JsonMemory.BufferSize,
+                    (long)count * _pageSize,
                     tableCount,
                     Interlocked.Read(ref _rentCount),
                     Interlocked.Read(ref _rentBytes));
@@ -408,7 +437,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             Log.ArenaAbandoned(
                 _id,
                 count,
-                (long)count * JsonMemory.BufferSize,
+                (long)count * _pageSize,
                 tableCount,
                 disposing ? 0 : 1);
         }
@@ -418,7 +447,14 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             return;
         }
 
-        JsonMemory.Abandon(JsonMemoryKind.Arena, count);
+        if (_compact)
+        {
+            JsonMemory.AbandonCompactArena(count);
+        }
+        else
+        {
+            JsonMemory.Abandon(JsonMemoryKind.Arena, count);
+        }
     }
 
     ~MemoryArena() => Dispose(disposing: false);

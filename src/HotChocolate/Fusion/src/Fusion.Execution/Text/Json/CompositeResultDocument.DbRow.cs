@@ -9,18 +9,26 @@ public sealed partial class CompositeResultDocument
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct DbRow
     {
-        public const int Size = 20;
+        public const int Size = 16;
         public const int UnknownSize = -1;
 
         // Byte offsets used by MetaDb's direct-read fast paths.
-        internal const int ParentOffset = 0;
+        internal const int ParentAndTypeOffset = 0;
+        internal const int TokenTypeOffset = 3;
         internal const int SelectionAndFlagsOffset = 4;
         internal const int SizeOffset = 8;
         internal const int LocationOrRowsOffset = 12;
-        internal const int SourceAndTypeOffset = 16;
 
-        // Bit layout of _selectionAndFlags, low to high: OperationReferenceId,
-        // OperationReferenceType, Flags. The layout fills the int exactly.
+        // Bit layout of _parentAndType, low to high: Parent (24-bit cursor in bytes 0..2),
+        // TokenType (8-bit slot in byte 3, values 0..15).
+        internal const int ParentBitCount = 24;
+        internal const int ParentMask = (1 << ParentBitCount) - 1;
+        internal const int TokenTypeShift = ParentBitCount;
+        internal const int TokenTypeBitCount = 4;
+        internal const int TokenTypeMask = (1 << TokenTypeBitCount) - 1;
+
+        // Bit layout of _selectionAndFlags, low to high: ReferenceId (OperationReferenceId or
+        // SourceDocumentId; mutually exclusive), OperationReferenceType, Flags.
         internal const int OperationReferenceIdBitCount = 22;
         internal const int OperationReferenceIdMask = (1 << OperationReferenceIdBitCount) - 1;
         internal const int OperationReferenceTypeShift = OperationReferenceIdBitCount;
@@ -28,19 +36,12 @@ public sealed partial class CompositeResultDocument
         internal const int FlagsShift = OperationReferenceTypeShift + 2;
         internal const int FlagsBitCount = 8;
         internal const int FlagsMask = 0xFF;
+        internal const int MaxSourceDocumentId = OperationReferenceIdMask;
 
-        // Bit layout of _sourceAndType, low to high: TokenType, SourceDocumentId.
-        // The layout fills the int exactly.
-        internal const int TokenTypeBitCount = 4;
-        internal const int TokenTypeMask = (1 << TokenTypeBitCount) - 1;
-        internal const int SourceDocumentIdShift = TokenTypeBitCount;
-        internal const int SourceDocumentIdBitCount = 28;
-        internal const int MaxSourceDocumentId = (1 << SourceDocumentIdBitCount) - 1;
+        // 24 bits parent cursor value (bytes 0..2) + 8-bit TokenType slot (byte 3)
+        private readonly int _parentAndType;
 
-        // 29 bits parent cursor value + 3 reserved
-        private readonly int _parent;
-
-        // 22 bits OperationReferenceId + 2 bits OperationReferenceType + 8 bits Flags
+        // 22 bits OperationReferenceId/SourceDocumentId + 2 bits OperationReferenceType + 8 bits Flags
         private readonly int _selectionAndFlags;
 
         // 1 bit HasComplexChildren (sign) + 31 bits SizeOrLength
@@ -48,9 +49,6 @@ public sealed partial class CompositeResultDocument
 
         // 29 bits, either Location or NumberOfRows, depending on TokenType/Flags
         private readonly int _locationOrRows;
-
-        // 4 bits TokenType + 28 bits SourceDocumentId
-        private readonly int _sourceAndType;
 
         public DbRow(
             ElementTokenType tokenType,
@@ -67,22 +65,23 @@ public sealed partial class CompositeResultDocument
             Debug.Assert(location is >= 0 and <= 0x1FFFFFFF); // 29 bits
             Debug.Assert(sizeOrLength >= UnknownSize);
             Debug.Assert(sourceDocumentId is >= 0 and <= MaxSourceDocumentId);
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF); // 29 bits (cursor value)
+            Debug.Assert(parentRow is >= 0 and <= ParentMask); // 26 bits (cursor value)
             Debug.Assert(operationReferenceId is >= 0 and <= OperationReferenceIdMask); // 22 bits
+            Debug.Assert(sourceDocumentId == 0 || operationReferenceId == 0);
             Debug.Assert(numberOfRows is >= 0 and <= 0x1FFFFFFF); // 29 bits
             Debug.Assert((byte)operationReferenceType <= OperationReferenceTypeMask); // 2 bits
             Debug.Assert((int)flags is >= 0 and <= FlagsMask);
             Debug.Assert(Unsafe.SizeOf<DbRow>() == Size);
 
             var locationOrRows = location != 0 ? location : numberOfRows;
+            var referenceId = sourceDocumentId != 0 ? sourceDocumentId : operationReferenceId;
 
-            _parent = parentRow & 0x1FFFFFFF;
-            _selectionAndFlags = operationReferenceId
+            _parentAndType = PackParentAndType(parentRow, tokenType);
+            _selectionAndFlags = referenceId
                 | ((int)operationReferenceType << OperationReferenceTypeShift)
                 | (((int)flags & FlagsMask) << FlagsShift);
             _sizeOrLengthUnion = sizeOrLength;
             _locationOrRows = locationOrRows & 0x1FFFFFFF;
-            _sourceAndType = PackSourceAndType(tokenType, sourceDocumentId);
         }
 
         /// <summary>
@@ -91,7 +90,7 @@ public sealed partial class CompositeResultDocument
         /// <remarks>
         /// 4 bits = 16 possible values
         /// </remarks>
-        public ElementTokenType TokenType => ReadTokenType(_sourceAndType);
+        public ElementTokenType TokenType => ReadTokenType(_parentAndType);
 
         /// <summary>
         /// Operation reference type indicating the type of GraphQL operation element.
@@ -141,17 +140,20 @@ public sealed partial class CompositeResultDocument
         /// Which source JSON document contains the data.
         /// </summary>
         /// <remarks>
-        /// 28 bits = 268M documents
+        /// 22 bits = 4M documents
         /// </remarks>
-        public int SourceDocumentId => _sourceAndType >>> SourceDocumentIdShift;
+        public int SourceDocumentId
+            => OperationReferenceType == OperationReferenceType.None
+                ? ReadSourceDocumentId(_selectionAndFlags)
+                : 0;
 
         /// <summary>
         /// Packed cursor value of the parent element, used for navigation and null propagation.
         /// </summary>
         /// <remarks>
-        /// 29 bits
+        /// 24 bits
         /// </remarks>
-        public int Parent => _parent & 0x1FFFFFFF;
+        public int Parent => _parentAndType & ParentMask;
 
         /// <summary>
         /// Reference to GraphQL selection set or selection metadata.
@@ -180,6 +182,34 @@ public sealed partial class CompositeResultDocument
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int PackParentAndType(int parentRow, ElementTokenType tokenType)
+            => (parentRow & ParentMask) | ((int)tokenType << TokenTypeShift);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ElementTokenType ReadTokenType(int parentAndType)
+            => (ElementTokenType)(parentAndType >>> TokenTypeShift);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ElementTokenType ReadTokenType(ref byte row)
+            => BitConverter.IsLittleEndian
+                ? (ElementTokenType)Unsafe.Add(ref row, TokenTypeOffset)
+                : ReadTokenType(Unsafe.ReadUnaligned<int>(ref row));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void WriteTokenType(ref byte row, ElementTokenType tokenType)
+        {
+            if (BitConverter.IsLittleEndian)
+            {
+                Unsafe.Add(ref row, TokenTypeOffset) = (byte)tokenType;
+            }
+            else
+            {
+                var existingParent = Unsafe.ReadUnaligned<int>(ref row) & ParentMask;
+                Unsafe.WriteUnaligned(ref row, PackParentAndType(existingParent, tokenType));
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int ReadOperationReferenceId(int selectionAndFlags)
             => selectionAndFlags & OperationReferenceIdMask;
 
@@ -189,16 +219,8 @@ public sealed partial class CompositeResultDocument
                 (selectionAndFlags >>> OperationReferenceTypeShift) & OperationReferenceTypeMask);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static int PackSourceAndType(ElementTokenType tokenType, int sourceDocumentId)
-            => ((int)tokenType & TokenTypeMask) | (sourceDocumentId << SourceDocumentIdShift);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ElementTokenType ReadTokenType(int sourceAndType)
-            => (ElementTokenType)(sourceAndType & TokenTypeMask);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static int ReadSourceDocumentId(int sourceAndType)
-            => sourceAndType >>> SourceDocumentIdShift;
+        internal static int ReadSourceDocumentId(int selectionAndFlags)
+            => selectionAndFlags & OperationReferenceIdMask;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int ReadLocationOrRows(int locationOrRows)

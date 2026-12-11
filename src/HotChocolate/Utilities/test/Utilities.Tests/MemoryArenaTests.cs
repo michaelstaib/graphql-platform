@@ -333,4 +333,35 @@ public class MemoryArenaTests
 
         Assert.False(overlaps);
     }
+
+    [Fact]
+    public void CreateCompact_Should_RentAndRecycleCompactPages_When_Sealed()
+    {
+        // arrange
+        var first = MemoryArena.CreateCompact();
+        var page = first.Rent(100).Buffer;
+        first.Seal();
+
+        // act
+        first.Dispose();
+        using var second = MemoryArena.CreateCompact();
+        var recycled = second.Rent(100).Buffer;
+
+        // assert
+        Assert.Equal(JsonMemory.CompactArenaBufferSize, page.Length);
+        Assert.Same(page, recycled);
+    }
+
+    [Fact]
+    public void CreateCompact_Should_Throw_When_SizeExceedsCompactPage()
+    {
+        // arrange
+        using var arena = MemoryArena.CreateCompact();
+
+        // act
+        void Act() => arena.Rent(JsonMemory.CompactArenaBufferSize + 1);
+
+        // assert
+        Assert.Throws<ArgumentOutOfRangeException>(Act);
+    }
 }

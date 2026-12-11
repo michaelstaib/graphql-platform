@@ -107,7 +107,7 @@ internal sealed class FusionRequestExecutor : IRequestExecutor, IAsyncDisposable
                 context.Features.Set(auditInvocation);
             }
 
-            context.AttachMemory(new MemoryArena());
+            context.AttachMemory(MemoryArena.CreateCompact());
 
             await _requestDelegate(context).ConfigureAwait(false);
 

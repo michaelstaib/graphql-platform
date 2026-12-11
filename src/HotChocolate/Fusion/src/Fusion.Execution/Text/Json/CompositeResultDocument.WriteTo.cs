@@ -509,19 +509,19 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ref byte GetValueBlock(ref byte valueRow, out int length)
         {
-            var sourceAndType = ReadInt32(ref valueRow, DbRow.SourceAndTypeOffset);
-            var tokenType = DbRow.ReadTokenType(sourceAndType);
+            var tokenType = DbRow.ReadTokenType(ref valueRow);
 
             if (tokenType is ElementTokenType.String or ElementTokenType.Number)
             {
                 var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
+                var selectionAndFlags = ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset);
 
-                if ((ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) != 0
+                if ((selectionAndFlags & SourceResultFlag) != 0
                     && (uint)size <= MinimizedJsonEmitter.BlockSize)
                 {
                     var location = DbRow.ReadLocationOrRows(ReadInt32(ref valueRow, DbRow.LocationOrRowsOffset));
                     ref var chunk = ref GetSourceChunk(
-                        DbRow.ReadSourceDocumentId(sourceAndType),
+                        DbRow.ReadSourceDocumentId(selectionAndFlags),
                         location,
                         out var chunkLength);
                     var offset = SourceResultDocument.GetDataChunkOffset(location);
@@ -718,7 +718,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             {
                 var numberOfRows = DbRow.ReadLocationOrRows(ReadInt32(ref row, DbRow.LocationOrRowsOffset));
 
-                switch (DbRow.ReadTokenType(ReadInt32(ref row, DbRow.SourceAndTypeOffset)))
+                switch (DbRow.ReadTokenType(ref row))
                 {
                     case ElementTokenType.StartObject:
                         WriteObject(ref emitter, cursor, numberOfRows);

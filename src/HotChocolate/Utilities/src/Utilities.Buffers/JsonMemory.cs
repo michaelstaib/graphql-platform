@@ -12,34 +12,45 @@ namespace HotChocolate.Buffers;
 internal static class JsonMemory
 {
     public const int BufferSize = 1 << 17;
+    public const int CompactArenaBufferSize = 104 * 1024;
+
+    private static readonly int[] s_poolLevels =
+    [
+        128,
+        192,
+        288,
+        432,
+        648,
+        972,
+        1458,
+        2187,
+        3281,
+        4921,
+        7381,
+        11072,
+        16608,
+        24911,
+        37367,
+        56050,
+        84076,
+        126113,
+        189170,
+        283755,
+        425633
+    ];
 
     private static FixedSizeArrayPool s_pool =
         new FixedSizeArrayPool(
             FixedSizeArrayPoolKinds.JsonMemory,
             arraySize: BufferSize,
-            [
-                128,
-                192,
-                288,
-                432,
-                648,
-                972,
-                1458,
-                2187,
-                3281,
-                4921,
-                7381,
-                11072,
-                16608,
-                24911,
-                37367,
-                56050,
-                84076,
-                126113,
-                189170,
-                283755,
-                425633
-            ],
+            s_poolLevels,
+            trimInterval: TimeSpan.FromMinutes(1),
+            preAllocate: false);
+    private static readonly FixedSizeArrayPool s_compactArenaPool =
+        new FixedSizeArrayPool(
+            FixedSizeArrayPoolKinds.JsonMemory,
+            arraySize: CompactArenaBufferSize,
+            s_poolLevels,
             trimInterval: TimeSpan.FromMinutes(1),
             preAllocate: false);
     private static readonly ArrayPool<byte[]> s_chunkPool = ArrayPool<byte[]>.Shared;
@@ -69,6 +80,13 @@ internal static class JsonMemory
         return buffer;
     }
 
+    public static byte[] RentCompactArena()
+    {
+        var buffer = s_compactArenaPool.Rent();
+        Log.BufferRented(JsonMemoryKind.Arena, bufferCount: 1);
+        return buffer;
+    }
+
     public static byte[][] RentRange(JsonMemoryKind kind, int requiredChunks)
     {
         var chunks = s_chunkPool.Rent(requiredChunks);
@@ -88,6 +106,12 @@ internal static class JsonMemory
         Log.BufferReturned(kind, 1);
     }
 
+    public static void ReturnCompactArena(byte[] chunk)
+    {
+        s_compactArenaPool.Return(chunk);
+        Log.BufferReturned(JsonMemoryKind.Arena, 1);
+    }
+
     public static void Return(JsonMemoryKind kind, byte[][] chunks, int usedChunks)
     {
 #if NET8_0_OR_GREATER
@@ -105,6 +129,25 @@ internal static class JsonMemory
         }
 
         Log.BufferReturned(kind, usedChunks);
+    }
+
+    public static void ReturnCompactArena(byte[][] chunks, int usedChunks)
+    {
+#if NET8_0_OR_GREATER
+        ArgumentNullException.ThrowIfNull(chunks);
+#else
+        if (chunks is null)
+        {
+            throw new ArgumentNullException(nameof(chunks));
+        }
+#endif
+
+        foreach (var chunk in chunks.AsSpan(0, usedChunks))
+        {
+            s_compactArenaPool.Return(chunk);
+        }
+
+        Log.BufferReturned(JsonMemoryKind.Arena, usedChunks);
     }
 
     public static void Return(JsonMemoryKind kind, List<byte[]> chunks)
@@ -139,5 +182,11 @@ internal static class JsonMemory
         // them.
         s_pool.Abandon(count);
         Log.BufferAbandoned(kind, count);
+    }
+
+    public static void AbandonCompactArena(int count)
+    {
+        s_compactArenaPool.Abandon(count);
+        Log.BufferAbandoned(JsonMemoryKind.Arena, count);
     }
 }
