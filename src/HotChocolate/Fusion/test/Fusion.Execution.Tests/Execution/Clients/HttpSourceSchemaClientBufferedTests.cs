@@ -786,6 +786,110 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             """);
     }
 
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_UseDirectDocumentPath_When_NoErrorsAndNoCallback()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":"ok"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.SingleDocument);
+            Assert.Null(collector.Single);
+            Assert.Null(collector.AliasBatchItems);
+            Assert.Equal(1, collector.Count);
+            Assert.False(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_UseDirectAliasBatchPath_When_AliasBatchedAndNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+        var collector = new SourceSchemaResultCollector(initialCapacity: 2);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.SingleDocument);
+            Assert.NotNull(collector.AliasBatchItems);
+            Assert.Null(collector.Single);
+            Assert.Equal(2, collector.Count);
+            Assert.False(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_FallbackToSourceSchemaResult_When_ResponseHasErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":null},"errors":[{"message":"boom"}]}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Null(collector.SingleDocument);
+            Assert.NotNull(collector.Single);
+            Assert.Equal(1, collector.Count);
+            Assert.True(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
     private static HttpSourceSchemaClient CreateClient(
         SourceSchemaClientCapabilities capabilities,
         string contentType,

@@ -201,33 +201,23 @@ public sealed partial class HttpSourceSchemaClient
         ISourceSchemaResultSink sink,
         CancellationToken cancellationToken)
     {
-        var results = ArrayPool<SourceSchemaResult>.Shared.Rent(itemCount);
+        SourceSchemaResult[]? results = null;
         var resultCount = 0;
         var delivered = 0;
 
         try
         {
             GraphQLHttpResponse? httpResponse = null;
+            SourceResultDocument document;
 
             try
             {
                 httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
                 context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
 
-                var document = await httpResponse
+                document = await httpResponse
                     .ReadAsResultAsync(context.Memory, resultShape, cancellationToken)
                     .ConfigureAwait(false);
-
-                try
-                {
-                    SplitResponse(document, items.AsSpan(0, itemCount), results, schemaName);
-                    resultCount = itemCount;
-                }
-                catch
-                {
-                    document.Dispose();
-                    throw;
-                }
             }
             finally
             {
@@ -235,6 +225,50 @@ public sealed partial class HttpSourceSchemaClient
             }
 
             var onSourceSchemaResult = _configuration.OnSourceSchemaResult;
+
+            if (onSourceSchemaResult is null)
+            {
+                var mergeItems = ArrayPool<AliasBatchMergeItem>.Shared.Rent(itemCount);
+                var handedOff = false;
+
+                try
+                {
+                    if (AliasBatchResponseSplitter.TrySplitNoErrors(
+                            document,
+                            items.AsSpan(0, itemCount),
+                            mergeItems)
+                        && sink.TryOnAliasBatchNoErrors(
+                            document,
+                            items.AsSpan(0, itemCount),
+                            mergeItems,
+                            itemCount))
+                    {
+                        handedOff = true;
+                        return;
+                    }
+                }
+                finally
+                {
+                    if (!handedOff)
+                    {
+                        mergeItems.AsSpan(0, itemCount).Clear();
+                        ArrayPool<AliasBatchMergeItem>.Shared.Return(mergeItems);
+                    }
+                }
+            }
+
+            results = ArrayPool<SourceSchemaResult>.Shared.Rent(itemCount);
+
+            try
+            {
+                SplitResponse(document, items.AsSpan(0, itemCount), results, schemaName);
+                resultCount = itemCount;
+            }
+            catch
+            {
+                document.Dispose();
+                throw;
+            }
 
             while (delivered < resultCount)
             {
@@ -257,15 +291,19 @@ public sealed partial class HttpSourceSchemaClient
         }
         finally
         {
-            // A sink that stops before the last item leaves the results it did not receive
-            // behind, so their hold on the shared response document is released here.
-            for (var i = delivered; i < resultCount; i++)
+            if (results is not null)
             {
-                results[i].Dispose();
+                // A sink that stops before the last item leaves the results it did not receive
+                // behind, so their hold on the shared response document is released here.
+                for (var i = delivered; i < resultCount; i++)
+                {
+                    results[i].Dispose();
+                }
+
+                results.AsSpan(0, itemCount).Clear();
+                ArrayPool<SourceSchemaResult>.Shared.Return(results);
             }
 
-            results.AsSpan(0, itemCount).Clear();
-            ArrayPool<SourceSchemaResult>.Shared.Return(results);
             ReturnItems(items, itemCount);
         }
     }

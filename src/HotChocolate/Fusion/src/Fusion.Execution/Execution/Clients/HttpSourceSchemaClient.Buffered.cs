@@ -62,6 +62,14 @@ public sealed partial class HttpSourceSchemaClient
                 var document = await httpResponse
                     .ReadAsResultAsync(context.Memory, resultShape, cancellationToken)
                     .ConfigureAwait(false);
+
+                if (_configuration.OnSourceSchemaResult is null
+                    && !document.Root.TryGetProperty(ErrorsProperty, out _)
+                    && sink.TryOnSingleDocumentNoErrors(document))
+                {
+                    return;
+                }
+
                 OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
                 return;
             }
