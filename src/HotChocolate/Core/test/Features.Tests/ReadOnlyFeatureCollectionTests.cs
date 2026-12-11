@@ -325,6 +325,28 @@ public class ReadOnlyFeatureCollectionTests
         Assert.Same(thing, readOnly.Get<IThing>());
     }
 
+    [Fact]
+    public void Constructor_Should_PreserveSingleFeatureAndIgnoreLaterSourceChanges_When_SourceHoldsOneFeature()
+    {
+        // arrange
+        var source = new FeatureCollection();
+        source[typeof(byte)] = "a";
+
+        // act
+        var features = new ReadOnlyFeatureCollection(source);
+        source[typeof(byte)] = "changed";
+        source[typeof(short)] = "b";
+
+        // assert
+        Assert.False(features.IsEmpty);
+        Assert.Equal("a", features[typeof(byte)]);
+        features.Format().MatchInlineSnapshot(
+            """
+            Revision: 1
+            Byte: a
+            """);
+    }
+
     private sealed class SealableFeature : ISealable
     {
         public bool IsReadOnly { get; private set; }
