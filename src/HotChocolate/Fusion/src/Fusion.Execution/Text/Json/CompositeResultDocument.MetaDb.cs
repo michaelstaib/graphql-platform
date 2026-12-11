@@ -80,18 +80,15 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendNull(int parentRow)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
 
             var (chunk, byteOffset, cursor) = ReserveRow();
 
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: parent cursor value (TokenType=None lives at off 16 and is zero here)
-            Unsafe.WriteUnaligned(ref row, parentRow);
-            // ints 1..4 stamped zero via a single 16-byte vector store
-            // (off 16 = TokenType.None(0) for free)
-            Vector128<byte>.Zero.StoreUnsafe(ref Unsafe.Add(ref row, 4));
+            // int 0: parent cursor value (TokenType.None is 0); ints 1..3 zeroed via 16-byte SIMD store.
+            Vector128.Create(parentRow & DbRow.ParentMask, 0, 0, 0).AsByte().StoreUnsafe(ref row);
 
             _next = cursor + 1;
             return cursor;
@@ -100,7 +97,7 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendEmptyProperty(int parentRow, int selectionId, ElementFlags flags)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(selectionId is >= 0 and <= DbRow.OperationReferenceIdMask);
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
 
@@ -109,8 +106,8 @@ public sealed partial class CompositeResultDocument
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: parent cursor value
-            Unsafe.WriteUnaligned(ref row, parentRow);
+            // int 0: parent cursor value + PropertyName token
+            Unsafe.WriteUnaligned(ref row, DbRow.PackParentAndType(parentRow, ElementTokenType.PropertyName));
 
             // int 1: selectionId + opRefType=Selection + flags
             Unsafe.WriteUnaligned(
@@ -119,13 +116,8 @@ public sealed partial class CompositeResultDocument
                 | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
                 | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
 
-            // ints 2..3 must be zero (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 8), 0, 8);
-
-            // int 4: PropertyName token
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
+            // ints 2..3 zeroed in one 8-byte write
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 8), 0L);
 
             _next = cursor + 1;
             return cursor;
@@ -134,7 +126,7 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendEmptyPropertyWithNullValue(int parentRow, int selectionId, ElementFlags flags)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(selectionId is >= 0 and <= DbRow.OperationReferenceIdMask);
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
 
@@ -151,22 +143,17 @@ public sealed partial class CompositeResultDocument
                 ref var row0 = ref Unsafe.Add(ref dest, segment.Offset + byteOffset);
 
                 // Row 0: PropertyName
-                Unsafe.WriteUnaligned(ref row0, parentRow);
+                Unsafe.WriteUnaligned(ref row0, DbRow.PackParentAndType(parentRow, ElementTokenType.PropertyName));
                 Unsafe.WriteUnaligned(
                     ref Unsafe.Add(ref row0, 4),
                     selectionId
                     | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
                     | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
-                Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row0, 8), 0, 8);
-                // int 4: PropertyName token
-                Unsafe.WriteUnaligned(
-                    ref Unsafe.Add(ref row0, 16),
-                    DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref row0, 8), 0L);
 
                 // Row 1: None value with parent = cursor value of Row 0 (= next.Value)
                 ref var row1 = ref Unsafe.Add(ref row0, DbRow.Size);
-                Unsafe.WriteUnaligned(ref row1, next.Value);
-                Vector128<byte>.Zero.StoreUnsafe(ref Unsafe.Add(ref row1, 4));
+                Vector128.Create(next.Value, 0, 0, 0).AsByte().StoreUnsafe(ref row1);
 
                 _next = next + 2;
                 return next;
@@ -181,7 +168,7 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendStartObject(int parentRow, int selectionSetId, int propertyCount, ElementFlags flags)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(selectionSetId is >= 0 and <= DbRow.OperationReferenceIdMask);
             Debug.Assert(propertyCount is >= 0 and <= 0x0FFFFFFF); // room for (count*2)+1 in 29 bits
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
@@ -191,8 +178,8 @@ public sealed partial class CompositeResultDocument
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: parent cursor value
-            Unsafe.WriteUnaligned(ref row, parentRow);
+            // int 0: parent cursor value + StartObject token
+            Unsafe.WriteUnaligned(ref row, DbRow.PackParentAndType(parentRow, ElementTokenType.StartObject));
 
             // int 1: selectionSetId + SelectionSet + flags
             Unsafe.WriteUnaligned(
@@ -209,11 +196,6 @@ public sealed partial class CompositeResultDocument
                 ref Unsafe.Add(ref row, 12),
                 ((propertyCount * 2) + 1) & 0x1FFFFFFF);
 
-            // int 4: StartObject token (sourceDocumentId = 0)
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.StartObject, 0));
-
             _next = cursor + 1;
             return cursor;
         }
@@ -221,7 +203,7 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendStartArray(int parentRow, int length, ElementFlags flags)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(length is >= 0 and <= int.MaxValue);
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
 
@@ -230,8 +212,8 @@ public sealed partial class CompositeResultDocument
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: parent cursor value
-            Unsafe.WriteUnaligned(ref row, parentRow);
+            // int 0: parent cursor value + StartArray token
+            Unsafe.WriteUnaligned(ref row, DbRow.PackParentAndType(parentRow, ElementTokenType.StartArray));
 
             // int 1: flags only (no OpRefId / no OpRefType for arrays)
             Unsafe.WriteUnaligned(
@@ -243,9 +225,6 @@ public sealed partial class CompositeResultDocument
 
             // int 3: numberOfRows = length + 1
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 12), (length + 1) & 0x1FFFFFFF);
-
-            // int 4: StartArray token (sourceDocumentId = 0)
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 16), DbRow.PackSourceAndType(ElementTokenType.StartArray, 0));
 
             _next = cursor + 1;
             return cursor;
@@ -259,12 +238,7 @@ public sealed partial class CompositeResultDocument
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: no parent
-            Unsafe.WriteUnaligned(ref row, 0);
-            // ints 1..3 zeroed (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 4), 0, 12);
-            // int 4: EndObject token
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 16), DbRow.PackSourceAndType(ElementTokenType.EndObject, 0));
+            Vector128.Create(DbRow.PackParentAndType(0, ElementTokenType.EndObject), 0, 0, 0).AsByte().StoreUnsafe(ref row);
 
             _next = cursor + 1;
             return cursor;
@@ -278,12 +252,7 @@ public sealed partial class CompositeResultDocument
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);
             ref var row = ref Unsafe.Add(ref dest, chunk.Offset + byteOffset);
 
-            // int 0: no parent
-            Unsafe.WriteUnaligned(ref row, 0);
-            // ints 1..3 zeroed (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 4), 0, 12);
-            // int 4: EndArray token
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 16), DbRow.PackSourceAndType(ElementTokenType.EndArray, 0));
+            Vector128.Create(DbRow.PackParentAndType(0, ElementTokenType.EndArray), 0, 0, 0).AsByte().StoreUnsafe(ref row);
 
             _next = cursor + 1;
             return cursor;
@@ -292,7 +261,7 @@ public sealed partial class CompositeResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void AppendNullRange(int parentRow, int count)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(count >= 0);
 
             if (count == 0)
@@ -311,16 +280,11 @@ public sealed partial class CompositeResultDocument
             {
                 ref var dest = ref MemoryMarshal.GetArrayDataReference(buffer);
                 ref var region = ref Unsafe.Add(ref dest, segment.Offset + byteOffset);
-
-                // Zero the whole range once (off 16 = TokenType.None for free), then
-                // stamp the parent cursor value into int 0 of each row.
-                Unsafe.InitBlockUnaligned(ref region, 0, (uint)bytesNeeded);
+                var nullRow = Vector128.Create(parentRow & DbRow.ParentMask, 0, 0, 0).AsByte();
 
                 for (var i = 0; i < count; i++)
                 {
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref region, i * DbRow.Size),
-                        parentRow);
+                    nullRow.StoreUnsafe(ref Unsafe.Add(ref region, i * DbRow.Size));
                 }
 
                 _next = next + count;
@@ -347,9 +311,10 @@ public sealed partial class CompositeResultDocument
         internal Cursor AppendObjectBlock(
             ReadOnlySpan<byte> template,
             int parentRow,
-            ReadOnlySpan<int> excludedRowOffsets)
+            ReadOnlySpan<int> excludedRowOffsets,
+            bool hasSynthesizedTypeName = true)
         {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(parentRow is >= 0 and <= DbRow.ParentMask);
             Debug.Assert(template.Length >= DbRow.Size * 2);
             Debug.Assert(template.Length % DbRow.Size == 0);
 
@@ -378,12 +343,13 @@ public sealed partial class CompositeResultDocument
                     ref MemoryMarshal.GetReference(template),
                     (uint)template.Length);
 
-                // Stamp the StartObject row's parent; the trailing EndObject row keeps its
-                // template parent of zero.
-                Unsafe.WriteUnaligned(ref dest, parentRow);
+                // Stamp the StartObject row's parent while keeping its StartObject token byte;
+                // the trailing EndObject row keeps its template parent of zero.
+                Unsafe.WriteUnaligned(ref dest, DbRow.PackParentAndType(parentRow, ElementTokenType.StartObject));
 
                 var rowCount = template.Length / DbRow.Size;
                 var startValue = next.Value;
+                var propWord0 = DbRow.PackParentAndType(startValue, ElementTokenType.PropertyName);
 
                 // Excluded offsets are ascending and always odd (property rows), so the loop
                 // visits every one of them; a sentinel merge stamps the flag into the int right
@@ -391,26 +357,57 @@ public sealed partial class CompositeResultDocument
                 var excludedIndex = 0;
                 var nextExcluded = excludedRowOffsets.IsEmpty ? int.MaxValue : excludedRowOffsets[0];
 
-                for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
+                if (!hasSynthesizedTypeName)
                 {
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
-                        startValue);
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size),
-                        startValue + rowOffset);
-
-                    if (rowOffset == nextExcluded)
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
                     {
-                        ref var flagsRef = ref Unsafe.Add(
-                            ref dest,
-                            (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
                         Unsafe.WriteUnaligned(
-                            ref flagsRef,
-                            Unsafe.ReadUnaligned<int>(ref flagsRef)
-                                | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
-                        excludedIndex++;
-                        nextExcluded = excludedIndex < excludedRowOffsets.Length ? excludedRowOffsets[excludedIndex] : int.MaxValue;
+                            ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
+                            propWord0);
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size),
+                            startValue + rowOffset);
+
+                        if (rowOffset == nextExcluded)
+                        {
+                            ref var flagsRef = ref Unsafe.Add(
+                                ref dest,
+                                (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
+                            Unsafe.WriteUnaligned(
+                                ref flagsRef,
+                                Unsafe.ReadUnaligned<int>(ref flagsRef)
+                                    | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
+                            excludedIndex++;
+                            nextExcluded = excludedIndex < excludedRowOffsets.Length ? excludedRowOffsets[excludedIndex] : int.MaxValue;
+                        }
+                    }
+                }
+                else
+                {
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
+                    {
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
+                            propWord0);
+
+                        ref var valueWord0 = ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size);
+                        var existingToken = Unsafe.ReadUnaligned<int>(ref valueWord0) & ~DbRow.ParentMask;
+                        Unsafe.WriteUnaligned(
+                            ref valueWord0,
+                            existingToken | ((startValue + rowOffset) & DbRow.ParentMask));
+
+                        if (rowOffset == nextExcluded)
+                        {
+                            ref var flagsRef = ref Unsafe.Add(
+                                ref dest,
+                                (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
+                            Unsafe.WriteUnaligned(
+                                ref flagsRef,
+                                Unsafe.ReadUnaligned<int>(ref flagsRef)
+                                    | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
+                            excludedIndex++;
+                            nextExcluded = excludedIndex < excludedRowOffsets.Length ? excludedRowOffsets[excludedIndex] : int.MaxValue;
+                        }
                     }
                 }
 
@@ -472,7 +469,7 @@ public sealed partial class CompositeResultDocument
                 {
                     startObjectCursor = cursor;
                     startObjectValue = segmentBase;
-                    Unsafe.WriteUnaligned(ref dest, parentRow);
+                    Unsafe.WriteUnaligned(ref dest, DbRow.PackParentAndType(parentRow, ElementTokenType.StartObject));
                 }
 
                 for (var i = 0; i < segmentRows; i++)
@@ -492,9 +489,11 @@ public sealed partial class CompositeResultDocument
                             ? previousRowValue
                             : segmentBase + i - 1;
 
+                    ref var word0Ref = ref Unsafe.Add(ref dest, i * DbRow.Size);
+                    var existingToken = Unsafe.ReadUnaligned<int>(ref word0Ref) & ~DbRow.ParentMask;
                     Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, i * DbRow.Size),
-                        parentValue);
+                        ref word0Ref,
+                        existingToken | (parentValue & DbRow.ParentMask));
 
                     if (blockRow == nextExcluded)
                     {
@@ -602,8 +601,8 @@ public sealed partial class CompositeResultDocument
         }
 
         // Overwrites an existing row's value payload in place, preserving only its parent pointer
-        // (int 0). Every other packed field is fully rewritten so no stale bits survive from a
-        // prior value written into this slot.
+        // bits in int 0. Every other packed field is fully rewritten so no stale bits survive from
+        // a prior value written into this slot.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly void ReplacePreserveParent(
             Cursor cursor,
@@ -618,14 +617,20 @@ public sealed partial class CompositeResultDocument
         {
             AssertValidCursor(cursor);
             Debug.Assert(sourceDocumentId is >= 0 and <= DbRow.MaxSourceDocumentId);
+            Debug.Assert(operationReferenceId is >= 0 and <= DbRow.OperationReferenceIdMask);
+            Debug.Assert(sourceDocumentId == 0 || operationReferenceId == 0);
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
 
             ref var row = ref RowRef(cursor);
 
-            // int 1: OperationReferenceId + OperationReferenceType + Flags
+            // byte 3 of int 0: overwrite TokenType directly without touching parent bytes 0..2
+            DbRow.WriteTokenType(ref row, tokenType);
+
+            // int 1: ReferenceId (SourceDocumentId or OperationReferenceId) + OperationReferenceType + Flags
+            var referenceId = sourceDocumentId != 0 ? sourceDocumentId : operationReferenceId;
             Unsafe.WriteUnaligned(
                 ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset),
-                operationReferenceId
+                referenceId
                 | ((int)operationReferenceType << DbRow.OperationReferenceTypeShift)
                 | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
 
@@ -636,11 +641,6 @@ public sealed partial class CompositeResultDocument
             Unsafe.WriteUnaligned(
                 ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset),
                 (location != 0 ? location : numberOfRows) & 0x1FFFFFFF);
-
-            // int 4: SourceDocumentId + TokenType. int 0 (parent) is intentionally left untouched.
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset),
-                DbRow.PackSourceAndType(tokenType, sourceDocumentId));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -783,16 +783,14 @@ public sealed partial class CompositeResultDocument
             AssertValidCursor(cursor);
 
             ref var row = ref RowRef(cursor);
-            var sourceAndType = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset));
-            var tokenType = DbRow.ReadTokenType(sourceAndType);
+            var tokenType = DbRow.ReadTokenType(ref row);
 
             if (tokenType is ElementTokenType.Reference)
             {
                 var value = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset)) & 0x1FFFFFFF;
                 cursor = new Cursor(value);
                 row = ref RowRef(cursor);
-                sourceAndType = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset));
-                tokenType = DbRow.ReadTokenType(sourceAndType);
+                tokenType = DbRow.ReadTokenType(ref row);
             }
 
             return (cursor, tokenType);
@@ -822,7 +820,7 @@ public sealed partial class CompositeResultDocument
             AssertValidCursor(cursor);
 
             var parent = Unsafe.ReadUnaligned<int>(ref RowRef(cursor));
-            return parent & 0x1FFFFFFF;
+            return parent & DbRow.ParentMask;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -830,7 +828,7 @@ public sealed partial class CompositeResultDocument
         {
             AssertValidCursor(cursor);
 
-            var parent = Unsafe.ReadUnaligned<int>(ref RowRef(cursor)) & 0x1FFFFFFF;
+            var parent = Unsafe.ReadUnaligned<int>(ref RowRef(cursor)) & DbRow.ParentMask;
 
             return new Cursor(parent);
         }
@@ -919,15 +917,13 @@ public sealed partial class CompositeResultDocument
         {
             AssertValidCursor(cursor);
 
-            var sourceAndType = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref RowRef(cursor), DbRow.SourceAndTypeOffset));
-            var tokenType = DbRow.ReadTokenType(sourceAndType);
+            var tokenType = DbRow.ReadTokenType(ref RowRef(cursor));
 
             if (resolveReferences && tokenType == ElementTokenType.Reference)
             {
                 var value = GetLocation(cursor);
                 var resolved = new Cursor(value);
-                sourceAndType = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref RowRef(resolved), DbRow.SourceAndTypeOffset));
-                tokenType = DbRow.ReadTokenType(sourceAndType);
+                tokenType = DbRow.ReadTokenType(ref RowRef(resolved));
             }
 
             return tokenType;

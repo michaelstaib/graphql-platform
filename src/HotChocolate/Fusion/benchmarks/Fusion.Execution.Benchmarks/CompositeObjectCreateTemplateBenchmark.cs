@@ -486,9 +486,7 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk);
             ref var row = ref Unsafe.Add(ref dest, _segmentOffset + byteOffset);
 
-            // int 0: parent cursor value; ints 1..4 stamped zero via one vector store.
-            Unsafe.WriteUnaligned(ref row, parentRow);
-            Vector128<byte>.Zero.StoreUnsafe(ref Unsafe.Add(ref row, 4));
+            Vector128.Create(parentRow & DbRow.ParentMask, 0, 0, 0).AsByte().StoreUnsafe(ref row);
 
             _next = cursor + 1;
             return cursor;
@@ -506,8 +504,8 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk);
             ref var row = ref Unsafe.Add(ref dest, _segmentOffset + byteOffset);
 
-            // int 0: parent cursor value
-            Unsafe.WriteUnaligned(ref row, parentRow);
+            // int 0: parent cursor value + PropertyName token
+            Unsafe.WriteUnaligned(ref row, DbRow.PackParentAndType(parentRow, ElementTokenType.PropertyName));
 
             // int 1: selectionId + opRefType=Selection + flags
             Unsafe.WriteUnaligned(
@@ -516,13 +514,8 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
                 | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
                 | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
 
-            // ints 2..3 must be zero (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 8), 0, 8);
-
-            // int 4: PropertyName token
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
+            // ints 2..3 zeroed
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 8), 0L);
 
             _next = cursor + 1;
             return cursor;
@@ -548,23 +541,18 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
                 ref var dest = ref MemoryMarshal.GetArrayDataReference(buffer);
                 ref var row0 = ref Unsafe.Add(ref dest, _segmentOffset + byteOffset);
 
-                // Row 0: PropertyName (MetaDb.cs lines 153-164)
-                Unsafe.WriteUnaligned(ref row0, parentRow);
+                // Row 0: PropertyName
+                Unsafe.WriteUnaligned(ref row0, DbRow.PackParentAndType(parentRow, ElementTokenType.PropertyName));
                 Unsafe.WriteUnaligned(
                     ref Unsafe.Add(ref row0, 4),
                     selectionId
                     | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
                     | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
-                Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row0, 8), 0, 8);
-                Unsafe.WriteUnaligned(
-                    ref Unsafe.Add(ref row0, 16),
-                    DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref row0, 8), 0L);
 
                 // Row 1: None value with parent = cursor value of Row 0
-                // (MetaDb.cs lines 166-169)
                 ref var row1 = ref Unsafe.Add(ref row0, DbRow.Size);
-                Unsafe.WriteUnaligned(ref row1, next);
-                Vector128<byte>.Zero.StoreUnsafe(ref Unsafe.Add(ref row1, 4));
+                Vector128.Create(next, 0, 0, 0).AsByte().StoreUnsafe(ref row1);
 
                 _next = next + 2;
                 return next;
@@ -588,8 +576,8 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk);
             ref var row = ref Unsafe.Add(ref dest, _segmentOffset + byteOffset);
 
-            // int 0: parent cursor value
-            Unsafe.WriteUnaligned(ref row, parentRow);
+            // int 0: parent cursor value + StartObject token
+            Unsafe.WriteUnaligned(ref row, DbRow.PackParentAndType(parentRow, ElementTokenType.StartObject));
 
             // int 1: selectionSetId + SelectionSet + flags
             Unsafe.WriteUnaligned(
@@ -605,11 +593,6 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
             Unsafe.WriteUnaligned(
                 ref Unsafe.Add(ref row, 12),
                 ((propertyCount * 2) + 1) & 0x1FFFFFFF);
-
-            // int 4: StartObject token (sourceDocumentId = 0)
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.StartObject, 0));
 
             _next = cursor + 1;
             return cursor;
@@ -627,14 +610,7 @@ public class CompositeObjectCreateTemplateBenchmark : FusionBenchmarkBase
             ref var dest = ref MemoryMarshal.GetArrayDataReference(chunk);
             ref var row = ref Unsafe.Add(ref dest, _segmentOffset + byteOffset);
 
-            // int 0: no parent
-            Unsafe.WriteUnaligned(ref row, 0);
-            // ints 1..3 zeroed (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 4), 0, 12);
-            // int 4: EndObject token
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.EndObject, 0));
+            Vector128.Create(DbRow.PackParentAndType(0, ElementTokenType.EndObject), 0, 0, 0).AsByte().StoreUnsafe(ref row);
 
             _next = cursor + 1;
             return cursor;

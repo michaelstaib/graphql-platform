@@ -497,7 +497,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var selections = selectionSet.Selections;
 
         var startObjectCursor = template.ConditionalSelections.IsEmpty
-            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [])
+            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [], template.HasSynthesizedTypeName)
             : AppendConditionalObjectBlock(parent, template, selections);
 
         objectContext = new CompositeObjectContext(
@@ -551,7 +551,8 @@ public sealed partial class CompositeResultDocument : IDisposable
         return _metaDb.AppendObjectBlock(
             template.Rows,
             parent.Value,
-            excludedRowOffsets[..excludedCount]);
+            excludedRowOffsets[..excludedCount],
+            template.HasSynthesizedTypeName);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

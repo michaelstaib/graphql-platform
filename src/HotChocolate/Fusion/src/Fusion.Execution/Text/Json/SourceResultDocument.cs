@@ -50,7 +50,7 @@ public sealed partial class SourceResultDocument : IDisposable
     private const int DataOffsetMask = (1 << DataOffsetBits) - 1;
     internal const int DataMaxChunks = 1 << DataChunkBits;
     private const int DataRampLength = ChunkSchedule.RampLength;
-    private const int DataMaxChunkBytes = 1 << (10 + (int)ChunkSize.Size128K);
+    private const int DataMaxChunkBytes = 1 << (10 + (int)ChunkSchedule.MaxChunkSize);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int GetDataChunkSize(int chunkIndex)

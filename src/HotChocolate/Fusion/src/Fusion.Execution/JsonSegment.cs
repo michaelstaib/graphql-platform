@@ -138,7 +138,7 @@ public readonly struct JsonSegment : IEquatable<JsonSegment>
     // copies as many bytes as the arena hands out at once and moves remaining past them
     private static ReadOnlyMemory<byte> CopyPiece(IMemoryArena arena, ref ReadOnlySequence<byte> remaining)
     {
-        var length = (int)Math.Min(remaining.Length, JsonMemory.BufferSize);
+        var length = (int)Math.Min(remaining.Length, JsonMemory.CompactArenaBufferSize);
         var memory = arena.Rent(length).Memory;
         remaining.Slice(0, length).CopyTo(memory.Span);
         remaining = remaining.Slice(length);

@@ -46,7 +46,7 @@ public sealed partial class SourceResultDocument
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Cursor(uint value) => _value = value;
 
-        private const int MaxRowsPerChunk = (1 << (10 + (int)ChunkSize.Size128K)) / DbRowSize;
+        private const int MaxRowsPerChunk = (1 << (10 + (int)ChunkSchedule.MaxChunkSize)) / DbRowSize;
 
         /// <summary>
         /// Gets the chunk-size bucket for the given chunk index following the geometric schedule.

@@ -11,12 +11,12 @@ public sealed partial class CompositeResultDocument
     [StructLayout(LayoutKind.Sequential, Size = 4)]
     internal readonly struct Cursor : IEquatable<Cursor>, IComparable<Cursor>
     {
-        // A cursor holds the chunk index in bits 13 to 25 and the row within the chunk in bits 0 to 12,
-        // so cursors compare in (chunk, row) order. The size of a chunk follows from its index.
+        // A cursor holds the chunk index in bits 13 to 23 and the row within the chunk in bits 0 to 12,
+        // fitting in 24 bits (bytes 0..2 of DbRow) so byte 3 holds TokenType independently.
         public const int MaxChunks = 1 << ChunkBits;
 
         private const int RowBits = 13;
-        private const int ChunkBits = 13;
+        private const int ChunkBits = 11;
         private const int ChunkShift = RowBits;
 
         private const int RowMask = (1 << RowBits) - 1;
@@ -244,7 +244,7 @@ public sealed partial class CompositeResultDocument
 
             if (linear >= s_rampPrefix[RampLength])
             {
-                const int maxRowsPerChunk = (1 << (10 + (int)ChunkSize.Size128K)) / DbRow.Size;
+                const int maxRowsPerChunk = (1 << (10 + (int)ChunkSchedule.MaxChunkSize)) / DbRow.Size;
                 var rem = linear - s_rampPrefix[RampLength];
                 var carry = rem / maxRowsPerChunk;
                 var chunk = RampLength + carry;
@@ -280,7 +280,7 @@ public sealed partial class CompositeResultDocument
                 return s_rampPrefix[chunk];
             }
 
-            const int maxRowsPerChunk = (1 << (10 + (int)ChunkSize.Size128K)) / DbRow.Size;
+            const int maxRowsPerChunk = (1 << (10 + (int)ChunkSchedule.MaxChunkSize)) / DbRow.Size;
             return s_rampPrefix[RampLength] + ((chunk - RampLength) * maxRowsPerChunk);
         }
 
