@@ -1,4 +1,6 @@
 using System.Buffers;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
+using HotChocolate.Fusion.Text.Json;
 
 namespace HotChocolate.Fusion.Execution.Clients;
 
@@ -10,6 +12,8 @@ internal sealed class SourceSchemaResultCollector(int initialCapacity) : ISource
 {
     private SourceSchemaResult? _single;
     private SourceSchemaResult[]? _buffer;
+    private SourceResultDocument? _singleDocument;
+    private AliasBatchMergeItem[]? _aliasBatchItems;
     private int _count;
     private bool _hasErrors;
 
@@ -17,6 +21,16 @@ internal sealed class SourceSchemaResultCollector(int initialCapacity) : ISource
     /// Gets the first result, or <c>null</c> when no result was collected.
     /// </summary>
     public SourceSchemaResult? Single => _single;
+
+    /// <summary>
+    /// Gets the single error-free document when collected directly without a wrapper.
+    /// </summary>
+    public SourceResultDocument? SingleDocument => _singleDocument;
+
+    /// <summary>
+    /// Gets the alias-batched merge items when collected directly without wrappers.
+    /// </summary>
+    public AliasBatchMergeItem[]? AliasBatchItems => _aliasBatchItems;
 
     /// <summary>
     /// Gets the rented buffer that holds the first <see cref="Count"/> results,
@@ -33,6 +47,37 @@ internal sealed class SourceSchemaResultCollector(int initialCapacity) : ISource
     /// Gets whether any collected result carries errors.
     /// </summary>
     public bool HasErrors => _hasErrors;
+
+    /// <inheritdoc />
+    public bool TryOnSingleDocumentNoErrors(SourceResultDocument document)
+    {
+        if (_count != 0)
+        {
+            return false;
+        }
+
+        _singleDocument = document;
+        _count = 1;
+        return true;
+    }
+
+    /// <inheritdoc />
+    public bool TryOnAliasBatchNoErrors(
+        SourceResultDocument document,
+        ReadOnlySpan<AliasBatchItem> items,
+        AliasBatchMergeItem[] mergeItems,
+        int count)
+    {
+        if (_count != 0)
+        {
+            return false;
+        }
+
+        _singleDocument = document;
+        _aliasBatchItems = mergeItems;
+        _count = count;
+        return true;
+    }
 
     /// <inheritdoc />
     public bool OnResult(int requestIndex, SourceSchemaResult result)
@@ -72,7 +117,20 @@ internal sealed class SourceSchemaResultCollector(int initialCapacity) : ISource
     /// </summary>
     public void DisposeResults()
     {
-        if (_buffer is not null)
+        if (_aliasBatchItems is not null)
+        {
+            _singleDocument?.Dispose();
+            _aliasBatchItems.AsSpan(0, _count).Clear();
+            ArrayPool<AliasBatchMergeItem>.Shared.Return(_aliasBatchItems);
+            _aliasBatchItems = null;
+            _singleDocument = null;
+        }
+        else if (_singleDocument is not null)
+        {
+            _singleDocument.Dispose();
+            _singleDocument = null;
+        }
+        else if (_buffer is not null)
         {
             foreach (var result in _buffer.AsSpan(0, _count))
             {

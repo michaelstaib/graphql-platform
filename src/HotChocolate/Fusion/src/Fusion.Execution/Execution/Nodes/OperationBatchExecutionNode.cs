@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Collections.Immutable;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
+using HotChocolate.Fusion.Text.Json;
 
 namespace HotChocolate.Fusion.Execution.Nodes;
 
@@ -503,6 +505,118 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
         /// </summary>
         public bool IsFailed { get; private set; }
 
+        public bool TryOnSingleDocumentNoErrors(SourceResultDocument document)
+        {
+            var pendingMerge = default(PendingMerge);
+            var hasPendingMerge = false;
+
+            try
+            {
+                pendingMerge = PendingMerge.SingleDocument(
+                    node,
+                    schemaName,
+                    operation.Source,
+                    operation.ResultSelectionSet,
+                    variables,
+                    document);
+                hasPendingMerge = true;
+                context.EnqueuePendingMerge(pendingMerge);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    document.Dispose();
+                }
+
+                IsFailed = true;
+                return true;
+            }
+            catch (Exception exception)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    document.Dispose();
+                }
+
+                context.DiagnosticEvents.SourceSchemaStoreError(context, node, schemaName, exception);
+                context.AddErrors(exception, variables, operation.ResultSelectionSet);
+                IsFailed = true;
+                return true;
+            }
+
+            return true;
+        }
+
+        public bool TryOnAliasBatchNoErrors(
+            SourceResultDocument document,
+            ReadOnlySpan<AliasBatchItem> items,
+            AliasBatchMergeItem[] mergeItems,
+            int count)
+        {
+            var pendingMerge = default(PendingMerge);
+            var hasPendingMerge = false;
+
+            try
+            {
+                pendingMerge = PendingMerge.SharedDocumentBatch(
+                    node,
+                    schemaName,
+                    operation.Source,
+                    operation.ResultSelectionSet,
+                    variables,
+                    document,
+                    mergeItems,
+                    count);
+                hasPendingMerge = true;
+                context.EnqueuePendingMerge(pendingMerge);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    document.Dispose();
+                    mergeItems.AsSpan(0, count).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(mergeItems);
+                }
+
+                IsFailed = true;
+                return true;
+            }
+            catch (Exception exception)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    document.Dispose();
+                    mergeItems.AsSpan(0, count).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(mergeItems);
+                }
+
+                context.DiagnosticEvents.SourceSchemaStoreError(context, node, schemaName, exception);
+                context.AddErrors(exception, variables, operation.ResultSelectionSet);
+                IsFailed = true;
+                return true;
+            }
+
+            return true;
+        }
+
         public bool OnResult(int requestIndex, SourceSchemaResult result)
         {
             var hasErrors = result.Errors is not null;
@@ -581,6 +695,141 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
         /// Gets whether queueing a result was canceled, which stops reading the batch.
         /// </summary>
         public bool IsCanceled { get; private set; }
+
+        public bool TryOnAliasBatchNoErrors(
+            SourceResultDocument document,
+            ReadOnlySpan<AliasBatchItem> items,
+            AliasBatchMergeItem[] mergeItems,
+            int count)
+        {
+            var runCount = 0;
+            var prevReq = -1;
+
+            for (var i = 0; i < count; i++)
+            {
+                var req = items[i].RequestIndex;
+
+                if (req != prevReq)
+                {
+                    runCount++;
+                    prevReq = req;
+                }
+            }
+
+            if (runCount == 1)
+            {
+                var reqIndex = items[0].RequestIndex;
+                var op = operationByIndex[reqIndex];
+                receivedResults[reqIndex] = true;
+                EnqueueSharedBatchRun(op, variablesByIndex[reqIndex], document, mergeItems, count);
+                return true;
+            }
+
+            var owner = new SourceResultDocumentOwner(document, runCount);
+            var remainingOwners = runCount;
+
+            try
+            {
+                var start = 0;
+
+                while (start < count)
+                {
+                    var reqIndex = items[start].RequestIndex;
+                    var end = start + 1;
+
+                    while (end < count && items[end].RequestIndex == reqIndex)
+                    {
+                        end++;
+                    }
+
+                    var runLen = end - start;
+                    var slice = ArrayPool<AliasBatchMergeItem>.Shared.Rent(runLen);
+                    mergeItems.AsSpan(start, runLen).CopyTo(slice);
+
+                    var op = operationByIndex[reqIndex];
+                    receivedResults[reqIndex] = true;
+                    remainingOwners--;
+                    EnqueueSharedBatchRun(op, variablesByIndex[reqIndex], owner, slice, runLen);
+
+                    if (IsCanceled)
+                    {
+                        break;
+                    }
+
+                    start = end;
+                }
+            }
+            finally
+            {
+                while (remainingOwners-- > 0)
+                {
+                    owner.Dispose();
+                }
+
+                mergeItems.AsSpan(0, count).Clear();
+                ArrayPool<AliasBatchMergeItem>.Shared.Return(mergeItems);
+            }
+
+            return true;
+        }
+
+        private void EnqueueSharedBatchRun(
+            OperationDefinition op,
+            ImmutableArray<VariableValues> variables,
+            IDisposable documentOwner,
+            AliasBatchMergeItem[] slice,
+            int runLen)
+        {
+            var pendingMerge = default(PendingMerge);
+            var hasPendingMerge = false;
+
+            try
+            {
+                pendingMerge = PendingMerge.SharedDocumentBatch(
+                    node,
+                    schemaName,
+                    op.Source,
+                    op.ResultSelectionSet,
+                    variables,
+                    documentOwner,
+                    slice,
+                    runLen);
+                hasPendingMerge = true;
+                context.EnqueuePendingMerge(pendingMerge);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    documentOwner.Dispose();
+                    slice.AsSpan(0, runLen).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(slice);
+                }
+
+                IsCanceled = true;
+            }
+            catch (Exception exception)
+            {
+                if (hasPendingMerge)
+                {
+                    pendingMerge.DisposeUnmerged();
+                }
+                else
+                {
+                    documentOwner.Dispose();
+                    slice.AsSpan(0, runLen).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(slice);
+                }
+
+                context.DiagnosticEvents.SourceSchemaStoreError(context, node, schemaName, exception);
+                context.AddErrors(exception, variables, op.ResultSelectionSet);
+                Status = ExecutionStatus.Failed;
+            }
+        }
 
         public bool OnResult(int requestIndex, SourceSchemaResult result)
         {

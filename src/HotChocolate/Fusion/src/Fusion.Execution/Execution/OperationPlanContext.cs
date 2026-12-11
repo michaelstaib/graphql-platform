@@ -9,6 +9,7 @@ using HotChocolate.Features;
 using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.ApolloFederation;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Execution.Nodes.Serialization;
 using HotChocolate.Fusion.Execution.Results;
@@ -879,6 +880,38 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
     {
         var canExecutionContinue =
             _resultStore.AddPartialResults(sourcePath, results, resultSelectionSet, containsErrors);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal void AddPartialResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultNoErrors(sourcePath, document, path, additionalPaths, resultSelectionSet);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal void AddPartialResultsNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        IDisposable documentOwner,
+        ReadOnlySpan<AliasBatchMergeItem> items,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultsNoErrors(sourcePath, document, documentOwner, items, resultSelectionSet);
 
         if (!canExecutionContinue)
         {

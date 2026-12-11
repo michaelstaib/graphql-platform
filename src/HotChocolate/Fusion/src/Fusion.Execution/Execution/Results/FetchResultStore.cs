@@ -11,6 +11,7 @@ using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Language;
 using HotChocolate.Fusion.Policies;
@@ -139,6 +140,185 @@ internal sealed partial class FetchResultStore : IDisposable
         return containsErrors
             ? AddSinglePartialResult(sourcePath, result, resultSelectionSet)
             : AddSinglePartialResultNoErrors(sourcePath, result, resultSelectionSet);
+    }
+
+    public bool AddPartialResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+
+        document.Root.TryGetProperty("data"u8, out var rootData);
+        var dataElement = GetDataElement(sourcePath, rootData, firstSegment: 0);
+
+        lock (_lock)
+        {
+            _memory.Add(document);
+
+            try
+            {
+                return SaveSafeResult(
+                    _result.Data,
+                    path,
+                    additionalPaths,
+                    dataElement,
+                    errorTrie: null,
+                    resultSelectionSet);
+            }
+            finally
+            {
+                ReturnPathSegmentsUnsafe(path, additionalPaths);
+            }
+        }
+    }
+
+    public bool AddPartialResultsNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        IDisposable documentOwner,
+        ReadOnlySpan<AliasBatchMergeItem> items,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+
+        if (items.Length == 0)
+        {
+            throw new ArgumentException(
+                "The results span must contain at least one result.",
+                nameof(items));
+        }
+
+        var returnDataElements = items.Length > MaxRetainedDataElementStagingLength;
+        SourceResultElement[] dataElements;
+
+        if (returnDataElements)
+        {
+            dataElements = ArrayPool<SourceResultElement>.Shared.Rent(items.Length);
+        }
+        else
+        {
+            if (_dataElementStaging.Length < items.Length)
+            {
+                _dataElementStaging = CreateDataElementStaging(items.Length);
+            }
+
+            dataElements = _dataElementStaging;
+        }
+
+        var dataElementsSpan = dataElements.AsSpan(0, items.Length);
+
+        byte[]? rentedUtf8FieldNames = null;
+        int[]? rentedUtf8FieldNameEnds = null;
+        var asciiByteCount = ComputeAsciiFieldNameBytes(sourcePath);
+
+        var utf8FieldNames = asciiByteCount == 0
+            ? default
+            : asciiByteCount <= JsonConstants.StackallocByteThreshold
+                ? stackalloc byte[JsonConstants.StackallocByteThreshold]
+                : (rentedUtf8FieldNames = s_bytePool.Rent(asciiByteCount));
+
+        var utf8FieldNameEnds = sourcePath.Length == 0
+            ? default
+            : sourcePath.Length <= MaxStackAllocPathSegments
+                ? stackalloc int[MaxStackAllocPathSegments]
+                : (rentedUtf8FieldNameEnds = s_intPool.Rent(sourcePath.Length));
+
+        if (sourcePath.Length > 0)
+        {
+            TranscodeFieldSegments(sourcePath, utf8FieldNames, utf8FieldNameEnds);
+        }
+
+        SourceResultElement documentData = default;
+        var resolvedDocumentData = false;
+
+        try
+        {
+            for (var i = 0; i < items.Length; i++)
+            {
+                var lookupData = items[i].LookupData;
+
+                if (lookupData.ValueKind is not JsonValueKind.Undefined)
+                {
+                    dataElementsSpan[i] = GetDataElement(
+                        sourcePath,
+                        utf8FieldNames,
+                        utf8FieldNameEnds,
+                        lookupData,
+                        firstSegment: 1);
+                }
+                else
+                {
+                    if (!resolvedDocumentData)
+                    {
+                        document.Root.TryGetProperty("data"u8, out documentData);
+                        resolvedDocumentData = true;
+                    }
+
+                    dataElementsSpan[i] = GetDataElement(
+                        sourcePath,
+                        utf8FieldNames,
+                        utf8FieldNameEnds,
+                        documentData,
+                        firstSegment: 0);
+                }
+            }
+
+            lock (_lock)
+            {
+                _memory.Add(documentOwner);
+
+                try
+                {
+                    var resultData = _result.Data;
+
+                    for (var i = 0; i < items.Length; i++)
+                    {
+                        ref readonly var item = ref items[i];
+
+                        if (!SaveSafeResult(
+                                resultData,
+                                item.Path,
+                                item.AdditionalPaths,
+                                dataElementsSpan[i],
+                                errorTrie: null,
+                                resultSelectionSet))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    ReturnPathSegmentsUnsafe(items);
+                }
+            }
+        }
+        finally
+        {
+            dataElementsSpan.Clear();
+
+            if (returnDataElements)
+            {
+                ArrayPool<SourceResultElement>.Shared.Return(dataElements);
+            }
+
+            if (rentedUtf8FieldNames is not null)
+            {
+                s_bytePool.Return(rentedUtf8FieldNames);
+            }
+
+            if (rentedUtf8FieldNameEnds is not null)
+            {
+                s_intPool.Return(rentedUtf8FieldNameEnds);
+            }
+        }
     }
 
     public bool AddPartialResults(
@@ -3944,6 +4124,95 @@ AddErrors_Next:
         return buffer;
     }
 
+    private SourceResultElement GetDataElement(
+        SelectionPath sourcePath,
+        SourceResultElement current,
+        int firstSegment)
+    {
+        for (var i = firstSegment; i < sourcePath.Length; i++)
+        {
+            if (current.ValueKind != JsonValueKind.Object)
+            {
+                return current.ValueKind is JsonValueKind.Null ? current : default;
+            }
+
+            var segment = sourcePath[i];
+
+            switch (segment.Kind)
+            {
+                case SelectionPathSegmentKind.Root or SelectionPathSegmentKind.Field:
+                    if (!current.TryGetProperty(segment.Name, out current))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                case SelectionPathSegmentKind.InlineFragment:
+                    if (!TryMatchInlineFragmentType(current, segment.Name))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                default:
+                    throw new NotImplementedException($"Segment kind {segment.Kind} is not supported.");
+            }
+        }
+
+        return current;
+    }
+
+    private SourceResultElement GetDataElement(
+        SelectionPath sourcePath,
+        ReadOnlySpan<byte> utf8FieldNames,
+        ReadOnlySpan<int> utf8FieldNameEnds,
+        SourceResultElement current,
+        int firstSegment)
+    {
+        var start = firstSegment > 0 && sourcePath.Length > 0
+            ? utf8FieldNameEnds[firstSegment - 1]
+            : 0;
+
+        for (var i = firstSegment; i < sourcePath.Length; i++)
+        {
+            if (current.ValueKind != JsonValueKind.Object)
+            {
+                return current.ValueKind is JsonValueKind.Null ? current : default;
+            }
+
+            var segment = sourcePath[i];
+
+            switch (segment.Kind)
+            {
+                case SelectionPathSegmentKind.Root or SelectionPathSegmentKind.Field:
+                    var end = utf8FieldNameEnds[i];
+
+                    if (!current.TryGetProperty(utf8FieldNames[start..end], out current))
+                    {
+                        return default;
+                    }
+
+                    start = end;
+                    break;
+
+                case SelectionPathSegmentKind.InlineFragment:
+                    if (!TryMatchInlineFragmentType(current, segment.Name))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                default:
+                    throw new NotImplementedException($"Segment kind {segment.Kind} is not supported.");
+            }
+        }
+
+        return current;
+    }
+
     private SourceResultElement GetDataElement(SelectionPath sourcePath, SourceSchemaResult result)
     {
         // A source schema client can resolve the root field of a response while it reads it. The
@@ -4436,6 +4705,40 @@ AddErrors_Next:
         _pathPool?.Dispose();
         ReleaseVariableValueArrays();
         _valueCompletion.Clean();
+    }
+
+    private void ReturnPathSegmentsUnsafe(ReadOnlySpan<AliasBatchMergeItem> items)
+    {
+        for (var i = 0; i < items.Length; i++)
+        {
+            ReturnPathSegmentsUnsafe(items[i].Path, items[i].AdditionalPaths, _seenPaths);
+        }
+
+        _seenPaths.Clear();
+    }
+
+    private void ReturnPathSegmentsUnsafe(CompactPath path, CompactPathSegment additionalPaths)
+    {
+        ReturnPathSegmentsUnsafe(path, additionalPaths, _seenPaths);
+        _seenPaths.Clear();
+    }
+
+    private void ReturnPathSegmentsUnsafe(
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        HashSet<int[]> seen)
+    {
+        ReturnPathSegmentsUnsafe(path, seen);
+
+        if (additionalPaths.Source is not null)
+        {
+            return;
+        }
+
+        foreach (var additionalPath in additionalPaths)
+        {
+            ReturnPathSegmentsUnsafe(additionalPath, seen);
+        }
     }
 
     private void ReturnPathSegmentsUnsafe(ReadOnlySpan<SourceSchemaResult> results)
