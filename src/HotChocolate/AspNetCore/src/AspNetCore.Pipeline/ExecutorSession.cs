@@ -1,10 +1,14 @@
+using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Net;
+using System.Security.Claims;
 using System.Text.Json;
 using HotChocolate.AspNetCore.Formatters;
 using HotChocolate.AspNetCore.Instrumentation;
 using HotChocolate.AspNetCore.Parsers;
 using HotChocolate.AspNetCore.Utilities;
+using HotChocolate.Buffers;
 using HotChocolate.Features;
 using HotChocolate.Language;
 using HotChocolate.PersistedOperations;
@@ -27,6 +31,7 @@ public sealed class ExecutorSession
     private readonly HttpRequestLimits _requestLimits;
     private readonly IHttpResponseFormatter _responseFormatter;
     private readonly IServerDiagnosticEvents _diagnosticEvents;
+    private readonly bool _isDefaultRequestInterceptor;
     private readonly bool _skipDocumentBody;
     private readonly IError? _operationNotAllowedError;
 
@@ -37,6 +42,7 @@ public sealed class ExecutorSession
         _executor = executor;
         _errorHandler = executor.Schema.Services.GetRequiredService<IErrorHandler>();
         _requestInterceptor = executor.Schema.Services.GetRequiredService<IHttpRequestInterceptor>();
+        _isDefaultRequestInterceptor = _requestInterceptor.GetType() == typeof(DefaultHttpRequestInterceptor);
         _socketSessionInterceptor = executor.Schema.Services.GetRequiredService<ISocketSessionInterceptor>();
         _responseFormatter = executor.Schema.Services.GetRequiredService<IHttpResponseFormatter>();
         _requestParser = executor.Schema.Services.GetRequiredService<IHttpRequestParser>();
@@ -89,7 +95,43 @@ public sealed class ExecutorSession
         CancellationToken cancellationToken)
         => _requestInterceptor.OnCreateAsync(context, requestExecutor, requestBuilder, cancellationToken);
 
-    public async Task<IExecutionResult> ExecuteSingleAsync(
+    public Task<IExecutionResult> ExecuteSingleAsync(
+        HttpContext context,
+        GraphQLRequest request,
+        RequestFlags flags,
+        GraphQLServerOptions options)
+    {
+        if (_isDefaultRequestInterceptor
+            && (request.Variables is null || request.Variables.RootElement.ValueKind is JsonValueKind.Object)
+            && (request.Document is not null || !OperationDocumentId.IsNullOrEmpty(request.DocumentId))
+            && context.Features.Get<IFileLookup>() is null
+            && !context.IncludeOperationPlan()
+            && context.TryGetCostSwitch() is null)
+        {
+            _diagnosticEvents.StartSingleRequest(context, request);
+
+            var user = context.User;
+            var userState = new UserState(user);
+            var operationRequest = new OperationRequest(
+                document: request.Document is not null ? new OperationDocument(request.Document) : null,
+                documentId: request.DocumentId,
+                documentHash: request.DocumentHash,
+                operationName: request.OperationName,
+                errorHandlingMode: request.ErrorHandlingMode,
+                variableValues: request.Variables is not null ? new JsonDocumentOwner(request.Variables) : null,
+                extensions: request.Extensions is not null ? new JsonDocumentOwner(request.Extensions) : null,
+                contextData: new DefaultHttpContextData(context, user),
+                features: new DefaultHttpRequestFeatures(userState, context, user),
+                services: context.RequestServices,
+                flags: flags);
+
+            return _executor.ExecuteAsync(operationRequest, context.RequestAborted);
+        }
+
+        return ExecuteSingleSlowAsync(context, request, flags, options);
+    }
+
+    private async Task<IExecutionResult> ExecuteSingleSlowAsync(
         HttpContext context,
         GraphQLRequest request,
         RequestFlags flags,
@@ -127,6 +169,180 @@ public sealed class ExecutorSession
         }
 
         return await _executor.ExecuteAsync(operationRequest, context.RequestAborted);
+    }
+
+    private sealed class DefaultHttpRequestFeatures(
+        UserState userState,
+        HttpContext httpContext,
+        ClaimsPrincipal? user)
+        : IFeatureCollection
+    {
+        public bool IsReadOnly => true;
+
+        public bool IsEmpty => false;
+
+        public int Revision => user is not null ? 3 : 2;
+
+        public object? this[Type key]
+        {
+            get
+            {
+                ArgumentNullException.ThrowIfNull(key);
+
+                if (key == typeof(HttpContext))
+                {
+                    return httpContext;
+                }
+
+                if (key == typeof(UserState))
+                {
+                    return userState;
+                }
+
+                if (key == typeof(ClaimsPrincipal))
+                {
+                    return user;
+                }
+
+                return null;
+            }
+            set => throw Utilities.ThrowHelper.FeatureCollection_ReadOnly();
+        }
+
+        public TFeature? Get<TFeature>()
+        {
+            if (typeof(TFeature) == typeof(HttpContext))
+            {
+                return (TFeature)(object)httpContext;
+            }
+
+            if (typeof(TFeature) == typeof(UserState))
+            {
+                return (TFeature)(object)userState;
+            }
+
+            if (typeof(TFeature) == typeof(ClaimsPrincipal))
+            {
+                return (TFeature?)(object?)user;
+            }
+
+            if (typeof(TFeature).IsValueType && Nullable.GetUnderlyingType(typeof(TFeature)) is null)
+            {
+                throw Utilities.ThrowHelper.FeatureCollection_ValueTypeNotFound(typeof(TFeature));
+            }
+
+            return default;
+        }
+
+        public bool TryGet<TFeature>([NotNullWhen(true)] out TFeature? feature)
+        {
+            if (typeof(TFeature) == typeof(HttpContext))
+            {
+                feature = (TFeature)(object)httpContext;
+                return true;
+            }
+
+            if (typeof(TFeature) == typeof(UserState))
+            {
+                feature = (TFeature)(object)userState;
+                return true;
+            }
+
+            if (typeof(TFeature) == typeof(ClaimsPrincipal) && user is not null)
+            {
+                feature = (TFeature)(object)user;
+                return true;
+            }
+
+            feature = default;
+            return false;
+        }
+
+        public void Set<TFeature>(TFeature? instance)
+            => throw Utilities.ThrowHelper.FeatureCollection_ReadOnly();
+
+        public IEnumerator<KeyValuePair<Type, object>> GetEnumerator()
+        {
+            yield return new KeyValuePair<Type, object>(typeof(UserState), userState);
+            yield return new KeyValuePair<Type, object>(typeof(HttpContext), httpContext);
+
+            if (user is not null)
+            {
+                yield return new KeyValuePair<Type, object>(typeof(ClaimsPrincipal), user);
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class DefaultHttpContextData(
+        HttpContext httpContext,
+        ClaimsPrincipal? user)
+        : IReadOnlyDictionary<string, object?>
+    {
+        private static readonly string[] s_keys = [nameof(HttpContext), nameof(ClaimsPrincipal)];
+
+        public int Count => 2;
+
+        public IEnumerable<string> Keys => s_keys;
+
+        public IEnumerable<object?> Values
+        {
+            get
+            {
+                yield return httpContext;
+                yield return user;
+            }
+        }
+
+        public object? this[string key]
+        {
+            get
+            {
+                if (TryGetValue(key, out var value))
+                {
+                    return value;
+                }
+
+                throw Utilities.ThrowHelper.ContextData_KeyNotFound(key);
+            }
+        }
+
+        public bool ContainsKey(string key)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+
+            return string.Equals(key, nameof(HttpContext), StringComparison.Ordinal)
+                || string.Equals(key, nameof(ClaimsPrincipal), StringComparison.Ordinal);
+        }
+
+        public bool TryGetValue(string key, out object? value)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+
+            if (string.Equals(key, nameof(HttpContext), StringComparison.Ordinal))
+            {
+                value = httpContext;
+                return true;
+            }
+
+            if (string.Equals(key, nameof(ClaimsPrincipal), StringComparison.Ordinal))
+            {
+                value = user;
+                return true;
+            }
+
+            value = null;
+            return false;
+        }
+
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
+        {
+            yield return new KeyValuePair<string, object?>(nameof(HttpContext), httpContext);
+            yield return new KeyValuePair<string, object?>(nameof(ClaimsPrincipal), user);
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     [Obsolete("Use the overload that takes GraphQLServerOptions.")]

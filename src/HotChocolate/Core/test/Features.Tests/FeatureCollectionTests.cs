@@ -359,4 +359,62 @@ public class FeatureCollectionTests
         Assert.True(found);
         Assert.Same(thing, feature);
     }
+
+    [Fact]
+    public void Indexer_Should_ReplaceAndRemoveInlineFeature_When_SingleFeatureIsStored()
+    {
+        // arrange
+        var features = new FeatureCollection();
+        features[typeof(byte)] = "a";
+
+        // act
+        features[typeof(byte)] = "b";
+        features[typeof(short)] = null;
+        var beforeRemove = features[typeof(byte)];
+        features[typeof(byte)] = null;
+        features[typeof(byte)] = null;
+        features[typeof(short)] = "c";
+
+        // assert
+        Assert.Equal("b", beforeRemove);
+        features.Format().MatchInlineSnapshot(
+            """
+            Revision: 4
+            Int16: c
+            """);
+    }
+
+    [Fact]
+    public void Indexer_Should_PromoteInlineFeatureToSmallStore_When_SecondFeatureIsAdded()
+    {
+        // arrange
+        var features = new FeatureCollection();
+        features[typeof(byte)] = "a";
+
+        // act
+        features[typeof(short)] = "b";
+
+        // assert
+        features.Format().MatchInlineSnapshot(
+            """
+            Revision: 2
+            Byte: a
+            Int16: b
+            """);
+    }
+
+    [Fact]
+    public void IsEmpty_Should_ReturnTrue_When_SingleInlineFeatureIsRemoved()
+    {
+        // arrange
+        var features = new FeatureCollection();
+        features[typeof(string)] = "only";
+
+        // act
+        features[typeof(string)] = null;
+
+        // assert
+        Assert.True(features.IsEmpty);
+        Assert.Null(features[typeof(string)]);
+    }
 }

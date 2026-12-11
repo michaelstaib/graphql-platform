@@ -16,8 +16,12 @@ public sealed class FeatureCollection : IFeatureCollection
     private readonly IFeatureCollection? _defaults;
     private readonly int _initialCapacity;
 
-    // The store is null until the first feature is set. Up to SmallStoreSize features are kept in a
-    // KeyValuePair<Type, object>[] where free slots have a null key, more features in a Dictionary<Type, object>.
+    // The store is null until a second feature is set (or _initialCapacity > SmallStoreSize).
+    // A single own feature is held inline in (_singleKey, _singleValue) without allocating an array.
+    // Up to SmallStoreSize features are kept in a KeyValuePair<Type, object>[] where free slots
+    // have a null key, more features in a Dictionary<Type, object>.
+    private Type? _singleKey;
+    private object? _singleValue;
     private object? _store;
     private volatile int _containerRevision;
 
@@ -65,14 +69,21 @@ public sealed class FeatureCollection : IFeatureCollection
         {
             var store = _store;
 
-            if (store is KeyValuePair<Type, object>[] items)
+            if (store is null)
+            {
+                if (_singleKey is not null)
+                {
+                    return false;
+                }
+            }
+            else if (store is KeyValuePair<Type, object>[] items)
             {
                 if (CountItems(items) > 0)
                 {
                     return false;
                 }
             }
-            else if (store is not null && Unsafe.As<Dictionary<Type, object>>(store).Count > 0)
+            else if (Unsafe.As<Dictionary<Type, object>>(store).Count > 0)
             {
                 return false;
             }
@@ -166,7 +177,17 @@ public sealed class FeatureCollection : IFeatureCollection
     {
         var store = _store;
 
-        if (store is KeyValuePair<Type, object>[] items)
+        if (store is null)
+        {
+            var singleKey = _singleKey;
+            var singleValue = _singleValue;
+
+            if (singleKey is not null)
+            {
+                yield return new KeyValuePair<Type, object>(singleKey, singleValue!);
+            }
+        }
+        else if (store is KeyValuePair<Type, object>[] items)
         {
             foreach (var pair in items)
             {
@@ -176,7 +197,7 @@ public sealed class FeatureCollection : IFeatureCollection
                 }
             }
         }
-        else if (store is not null)
+        else
         {
             foreach (var pair in Unsafe.As<Dictionary<Type, object>>(store))
             {
@@ -198,6 +219,23 @@ public sealed class FeatureCollection : IFeatureCollection
     }
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    /// <summary>
+    /// Gets the single feature when this collection has no defaults and holds exactly one own feature.
+    /// </summary>
+    /// <param name="feature">The single feature when present.</param>
+    /// <returns><c>true</c> if this collection holds a single own feature without defaults.</returns>
+    internal bool TryGetSingleFeature(out KeyValuePair<Type, object> feature)
+    {
+        if (_defaults is null && _store is null && _singleKey is { } singleKey)
+        {
+            feature = new KeyValuePair<Type, object>(singleKey, _singleValue!);
+            return true;
+        }
+
+        feature = default;
+        return false;
+    }
 
     /// <summary>
     /// Copies the features of this collection into an array that has exactly one element per feature.
@@ -224,6 +262,18 @@ public sealed class FeatureCollection : IFeatureCollection
 
         if (store is null)
         {
+            if (_singleKey is { } singleKey)
+            {
+                if (maxCount < 1)
+                {
+                    features = null;
+                    return false;
+                }
+
+                features = [new KeyValuePair<Type, object>(singleKey, _singleValue!)];
+                return true;
+            }
+
             features = [];
             return true;
         }
@@ -263,6 +313,18 @@ public sealed class FeatureCollection : IFeatureCollection
     {
         var store = _store;
 
+        if (store is null)
+        {
+            if (_singleKey == key)
+            {
+                value = _singleValue!;
+                return true;
+            }
+
+            value = null;
+            return false;
+        }
+
         if (store is KeyValuePair<Type, object>[] items)
         {
             for (var i = 0; i < items.Length; i++)
@@ -278,18 +340,44 @@ public sealed class FeatureCollection : IFeatureCollection
             return false;
         }
 
-        if (store is not null)
-        {
-            return Unsafe.As<Dictionary<Type, object>>(store).TryGetValue(key, out value);
-        }
-
-        value = null;
-        return false;
+        return Unsafe.As<Dictionary<Type, object>>(store).TryGetValue(key, out value);
     }
 
     private void SetOwnFeature(Type key, object value)
     {
         var store = _store;
+
+        if (store is null)
+        {
+            var singleKey = _singleKey;
+
+            if (singleKey is null)
+            {
+                if (_initialCapacity > SmallStoreSize)
+                {
+                    _store = new Dictionary<Type, object>(_initialCapacity) { [key] = value };
+                    return;
+                }
+
+                _singleValue = value;
+                _singleKey = key;
+                return;
+            }
+
+            if (singleKey == key)
+            {
+                _singleValue = value;
+                return;
+            }
+
+            var promoted = new KeyValuePair<Type, object>[SmallStoreSize];
+            promoted[0] = new KeyValuePair<Type, object>(singleKey, _singleValue!);
+            promoted[1] = new KeyValuePair<Type, object>(key, value);
+            _store = promoted;
+            _singleKey = null;
+            _singleValue = null;
+            return;
+        }
 
         if (store is KeyValuePair<Type, object>[] items)
         {
@@ -343,26 +431,24 @@ public sealed class FeatureCollection : IFeatureCollection
             return;
         }
 
-        if (store is not null)
-        {
-            Unsafe.As<Dictionary<Type, object>>(store)[key] = value;
-            return;
-        }
-
-        if (_initialCapacity > SmallStoreSize)
-        {
-            _store = new Dictionary<Type, object>(_initialCapacity) { [key] = value };
-            return;
-        }
-
-        var newItems = new KeyValuePair<Type, object>[SmallStoreSize];
-        newItems[0] = new KeyValuePair<Type, object>(key, value);
-        _store = newItems;
+        Unsafe.As<Dictionary<Type, object>>(store)[key] = value;
     }
 
     private bool RemoveOwnFeature(Type key)
     {
         var store = _store;
+
+        if (store is null)
+        {
+            if (_singleKey == key)
+            {
+                _singleKey = null;
+                _singleValue = null;
+                return true;
+            }
+
+            return false;
+        }
 
         if (store is KeyValuePair<Type, object>[] items)
         {
@@ -378,7 +464,7 @@ public sealed class FeatureCollection : IFeatureCollection
             return false;
         }
 
-        return store is not null && Unsafe.As<Dictionary<Type, object>>(store).Remove(key);
+        return Unsafe.As<Dictionary<Type, object>>(store).Remove(key);
     }
 
     private static int CountItems(KeyValuePair<Type, object>[] items)

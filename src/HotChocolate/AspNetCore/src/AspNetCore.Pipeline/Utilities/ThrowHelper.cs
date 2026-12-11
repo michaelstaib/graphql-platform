@@ -198,4 +198,17 @@ internal static class ThrowHelper
 
     public static InvalidOperationException ResponseBodyBuffer_WriterCompleted()
         => new(ThrowHelper_ResponseBodyBuffer_WriterCompleted);
+
+    public static NotSupportedException FeatureCollection_ReadOnly()
+        => new("The feature collection is read-only.");
+
+    public static InvalidOperationException FeatureCollection_ValueTypeNotFound(Type featureType)
+        => new(
+            $"{featureType.FullName} does not exist in the feature collection "
+            + "and because it is a struct the method can't return null. "
+            + $"Use 'featureCollection[typeof({featureType.FullName})] is not null' "
+            + "to check if the feature exists.");
+
+    public static KeyNotFoundException ContextData_KeyNotFound(string key)
+        => new($"The given key '{key}' was not present in the dictionary.");
 }
