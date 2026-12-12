@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using HotChocolate.Execution.DependencyInjection;
 using HotChocolate.Text.Json;
+using Microsoft.Extensions.ObjectPool;
 using static HotChocolate.Execution.Processing.ValueCompletion;
 
 namespace HotChocolate.Execution.Processing.Tasks;
@@ -25,6 +26,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
     private readonly IAsyncEnumerator<object?> _enumerator;
     private readonly CancellationTokenSource _cancellation;
     private readonly CancellationToken _cancellationToken;
+    private readonly ObjectPool<ResolverTask> _resolverTaskPool;
+    private readonly IFactory<OperationContextOwner> _operationContextFactory;
     private readonly int _maxItemsPerPayload;
     private readonly Channel<object?> _buffer;
     private readonly MiddlewareContext _resolverContext = new();
@@ -42,7 +45,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
         int firstStreamedIndex,
         int maxItemsPerPayload,
         IAsyncEnumerator<object?> enumerator,
-        CancellationTokenSource cancellation)
+        CancellationTokenSource cancellation,
+        ObjectPool<ResolverTask> resolverTaskPool)
     {
         _parentContext = parentContext;
         _selection = selection;
@@ -63,6 +67,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
         _enumerator = enumerator;
         _cancellation = cancellation;
         _cancellationToken = cancellation.Token;
+        _resolverTaskPool = resolverTaskPool;
+        _operationContextFactory = parentContext.Services.GetRequiredService<IFactory<OperationContextOwner>>();
     }
 
     // the stream task runs in the system branch as it's just an orchestration task.
@@ -215,8 +221,7 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
                 return false;
             }
 
-            var contextFactory = _parentContext.Services.GetRequiredService<IFactory<OperationContextOwner>>();
-            contextOwner = contextFactory.Create();
+            contextOwner = _operationContextFactory.Create();
             var context = contextOwner.OperationContext;
 
             context.InitializeStreamContext(_parentContext, _selection, _path.Parent, _nextItemIndex, itemsBranchId);
@@ -288,14 +293,6 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
             if (tasks.Count > 0 && !tasksRegistered)
             {
                 await coordinator.ReleaseChildBranches(itemsBranchId).ConfigureAwait(false);
-
-                foreach (var task in tasks)
-                {
-                    if (task is DeferTask deferTask)
-                    {
-                        deferTask.Reset();
-                    }
-                }
             }
 
             var result = new OperationResult(CreateErrors(ex));
@@ -305,6 +302,15 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
         }
         finally
         {
+            // the tasks of a batch that failed or was stopped before they were registered never run.
+            if (!tasksRegistered && tasks.Count > 0)
+            {
+                ResolverTaskFactory.ReleaseUnregisteredTasks(
+                    tasks,
+                    start: 0,
+                    _resolverTaskPool);
+            }
+
             contextOwner?.Dispose();
         }
     }
@@ -344,31 +350,32 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
             _resolverContext.Clean();
         }
 
-        if (listResult is { IsNullable: false, IsNullOrInvalidated: true })
+        if (listResult.IsNullOrInvalidated)
         {
-            if (context.PropagateNullValues)
+            if (!listResult.IsNullable)
             {
-                PropagateNullValues(listResult);
-            }
-            else
-            {
-                listResult.SetNullValue();
-            }
+                if (context.PropagateNullValues)
+                {
+                    PropagateNullValues(listResult);
+                }
+                else
+                {
+                    listResult.SetNullValue();
+                }
 
-            context.Result.AddNonNullViolation(listResult.Path);
+                context.Result.AddNonNullViolation(listResult.Path);
+            }
 
             await _parentContext.DeferExecutionCoordinator.ReleaseChildBranches(itemsBranchId)
                 .ConfigureAwait(false);
 
-            foreach (var task in tasks)
+            if (tasks.Count > 0)
             {
-                if (task is DeferTask deferTask)
-                {
-                    deferTask.Reset();
-                }
+                ResolverTaskFactory.ReleaseUnregisteredTasks(
+                    tasks,
+                    start: 0,
+                    _resolverTaskPool);
             }
-
-            tasks.Clear();
         }
 
         return listResult;

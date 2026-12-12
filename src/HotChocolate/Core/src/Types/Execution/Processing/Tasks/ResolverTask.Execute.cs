@@ -256,7 +256,8 @@ internal sealed partial class ResolverTask
                     items.Count,
                     options.MaxStreamBatchSize,
                     enumerator,
-                    cancellation);
+                    cancellation,
+                    objectPool);
                 isStreaming = true;
                 _stream.StartProducer();
             }
