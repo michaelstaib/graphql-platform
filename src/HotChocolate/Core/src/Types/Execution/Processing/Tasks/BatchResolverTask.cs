@@ -180,10 +180,7 @@ internal sealed class BatchResolverTask : IResolverTask
             }
             finally
             {
-                // the context can be reused as soon as it is released, so the scheduler is read first.
-                var scheduler = _operationContext.Scheduler;
-                ReleaseOperationContext();
-                scheduler.Complete(this);
+                _operationContext.Scheduler.Complete(this);
 
                 ReturnResolverTasks();
 
