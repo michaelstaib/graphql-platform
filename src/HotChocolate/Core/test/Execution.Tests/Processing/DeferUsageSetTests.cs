@@ -216,6 +216,70 @@ public class DeferUsageSetTests
         Assert.Equal(3, operation.RootSelectionSet.DeferUsageSetCount);
     }
 
+    [Fact]
+    public void Compile_Should_NotAllocateDeferUsageRegistry_When_OperationHasNoDefer()
+    {
+        // arrange
+        var document = Utf8GraphQLParser.Parse("{ a b c }");
+
+        // act
+        var operation = OperationCompiler.Compile("opid", document, CreateSchema());
+
+        // assert
+        Assert.Null(operation.DeferUsageRegistry);
+        Assert.Empty(operation.DeferUsageSets);
+    }
+
+    [Fact]
+    public void Intern_Should_ReturnSameSetInstance_When_SingleAndMultiUsageSetsMatch()
+    {
+        // arrange
+        var registry = new DeferUsageRegistry();
+        var a = registry.GetOrCreateUsage("A", null, 0);
+        var b = registry.GetOrCreateUsage("B", null, 1);
+
+        // act
+        var single1 = registry.Intern([a]);
+        var single2 = registry.Intern([a]);
+        var multi1 = registry.Intern([b, a]);
+        var multi2 = registry.Intern([a, b]);
+
+        // assert
+        Assert.Same(single1, single2);
+        Assert.Same(multi1, multi2);
+        Assert.Same(a, single1.Usages[0]);
+        Assert.Equal([a, b], multi1.Usages);
+    }
+
+    [Fact]
+    public void DeferUsageSet_Should_PopulateWideDeferMask_When_ConditionIndexExceeds63()
+    {
+        // arrange
+        var registry = new DeferUsageRegistry();
+        var usage = registry.GetOrCreateUsage("Wide", null, 65);
+        var set = registry.Intern([usage]);
+        var document = Utf8GraphQLParser.Parse("{ a }");
+        var selection = new Selection(
+            1,
+            "a",
+            SelectionPath.Root.AppendField("a"),
+            CreateSchema().QueryType.Fields["a"],
+            [new FieldSelectionNode((FieldNode)document.Definitions.Cast<OperationDefinitionNode>().Single().SelectionSet.Selections[0], new ConditionFlags(0))],
+            [],
+            isProjectionRequirement: false,
+            deferUsageSet: set);
+
+        // act
+        var enabled = selection.IsDeferred(new ConditionFlags(0ul, [2ul]));
+        var disabled = selection.IsDeferred(new ConditionFlags(ulong.MaxValue, [0ul]));
+
+        // assert
+        Assert.Equal(0ul, set.DeferMask);
+        Assert.Equal([2ul], set.WideDeferMask!);
+        Assert.True(enabled);
+        Assert.False(disabled);
+    }
+
     private static Selection GetSelection(SelectionSet selectionSet, string responseName)
     {
         Assert.True(selectionSet.TryGetSelection(responseName, out var selection));

@@ -106,7 +106,7 @@ public struct SelectionEnumerator : IEnumerable<Selection>, IEnumerator<Selectio
             }
 
             var selection = _selectionSet.Selections[_position];
-            if (selection.IsIncluded(_includeFlags))
+            if (selection.IsIncludedWide(_includeFlags))
             {
                 Current = selection;
                 return true;

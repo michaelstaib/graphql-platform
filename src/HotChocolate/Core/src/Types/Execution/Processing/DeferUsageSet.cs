@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace HotChocolate.Execution.Processing;
 
 /// <summary>
@@ -20,14 +22,33 @@ internal sealed class DeferUsageSet : IEquatable<DeferUsageSet>
         Usages = usages;
         Index = index;
 
+        var word0 = 0ul;
+        var maxIndex = -1;
         var hashCode = new HashCode();
 
-        foreach (var usage in usages)
+        for (var i = 0; i < usages.Length; i++)
         {
-            hashCode.Add(usage);
+            var usage = usages[i];
+            hashCode.Add(RuntimeHelpers.GetHashCode(usage));
+
+            for (var chain = usage; chain is not null; chain = chain.Parent)
+            {
+                var conditionIndex = chain.DeferConditionIndex;
+
+                if ((uint)conditionIndex < 64u)
+                {
+                    word0 |= 1ul << conditionIndex;
+                }
+                else if (conditionIndex > maxIndex)
+                {
+                    maxIndex = conditionIndex;
+                }
+            }
         }
 
         _hashCode = hashCode.ToHashCode();
+        DeferMask = word0;
+        WideDeferMask = maxIndex >= 64 ? BuildWideDeferMask(usages, maxIndex) : null;
     }
 
     /// <summary>
@@ -40,6 +61,16 @@ internal sealed class DeferUsageSet : IEquatable<DeferUsageSet>
     /// </summary>
     public int Index { get; }
 
+    /// <summary>
+    /// Gets the bitmask of condition indexes 0 through 63 across every usage in this set and its parents.
+    /// </summary>
+    internal ulong DeferMask { get; }
+
+    /// <summary>
+    /// Gets the overflow bitmask words for condition indexes 64 and above, or <c>null</c> when narrow.
+    /// </summary>
+    internal ulong[]? WideDeferMask { get; }
+
     /// <inheritdoc />
     public bool Equals(DeferUsageSet? other)
     {
@@ -50,7 +81,7 @@ internal sealed class DeferUsageSet : IEquatable<DeferUsageSet>
 
         return other is not null
             && other._hashCode == _hashCode
-            && Usages.AsSpan().SequenceEqual(other.Usages);
+            && SequenceReferenceEqual(Usages, other.Usages);
     }
 
     /// <inheritdoc />
@@ -60,4 +91,57 @@ internal sealed class DeferUsageSet : IEquatable<DeferUsageSet>
     /// <inheritdoc />
     public override int GetHashCode()
         => _hashCode;
+
+    internal static int ComputeHashCode(ReadOnlySpan<DeferUsage> usages)
+    {
+        var hashCode = new HashCode();
+
+        for (var i = 0; i < usages.Length; i++)
+        {
+            hashCode.Add(RuntimeHelpers.GetHashCode(usages[i]));
+        }
+
+        return hashCode.ToHashCode();
+    }
+
+    internal static bool SequenceReferenceEqual(
+        ReadOnlySpan<DeferUsage> left,
+        ReadOnlySpan<DeferUsage> right)
+    {
+        if (left.Length != right.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Length; i++)
+        {
+            if (!ReferenceEquals(left[i], right[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong[] BuildWideDeferMask(DeferUsage[] usages, int maxIndex)
+    {
+        var overflow = new ulong[maxIndex >> 6];
+
+        for (var i = 0; i < usages.Length; i++)
+        {
+            for (var chain = usages[i]; chain is not null; chain = chain.Parent)
+            {
+                var conditionIndex = chain.DeferConditionIndex;
+
+                if (conditionIndex >= 64)
+                {
+                    overflow[(conditionIndex >> 6) - 1] |= 1ul << (conditionIndex & 63);
+                }
+            }
+        }
+
+        return overflow;
+    }
 }

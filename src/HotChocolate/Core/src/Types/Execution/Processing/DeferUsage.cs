@@ -44,6 +44,7 @@ public sealed record DeferUsage(
     /// Gets the nearest defer usage in the parent chain of <paramref name="usage"/>, starting with
     /// <paramref name="usage"/> itself, whose condition is enabled, or <c>null</c> if none is enabled.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static DeferUsage? FindActive(DeferUsage? usage, ConditionFlags deferFlags)
     {
         while (usage is not null && !deferFlags.IsSet(usage.DeferConditionIndex))
