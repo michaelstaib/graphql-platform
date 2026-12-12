@@ -111,13 +111,15 @@ internal sealed class BatchResolverTask : IResolverTask
     /// Called during value completion when a batch field is encountered.
     /// </summary>
     internal bool AddEntry(
+        OperationContext owner,
         object? parent,
         Selection selection,
         ResultElement resultValue,
         IImmutableDictionary<string, object?> scopedContextData,
         int branchId)
     {
-        _entries.Add(new BatchEntry(parent, selection, resultValue, scopedContextData, branchId));
+        owner.TaskCreated();
+        _entries.Add(new BatchEntry(owner, parent, selection, resultValue, scopedContextData, branchId));
         return _branchIds.Add(branchId);
     }
 
@@ -165,20 +167,28 @@ internal sealed class BatchResolverTask : IResolverTask
         }
         finally
         {
-            _operationContext.Scheduler.Complete(this);
-
-            for (var i = 0; i < contexts.Length; i++)
+            try
             {
-                var context = Unsafe.As<MiddlewareContext>(contexts[i]);
-                if (context.HasCleanupTasks)
+                for (var i = 0; i < contexts.Length; i++)
                 {
-                    await context.ExecuteCleanupTasksAsync().ConfigureAwait(false);
+                    var context = Unsafe.As<MiddlewareContext>(contexts[i]);
+                    if (context.HasCleanupTasks)
+                    {
+                        await context.ExecuteCleanupTasksAsync().ConfigureAwait(false);
+                    }
                 }
             }
+            finally
+            {
+                // the context can be reused as soon as it is released, so the scheduler is read first.
+                var scheduler = _operationContext.Scheduler;
+                ReleaseOperationContext();
+                scheduler.Complete(this);
 
-            ReturnResolverTasks();
+                ReturnResolverTasks();
 
-            _objectPool.Return(this);
+                _objectPool.Return(this);
+            }
         }
     }
 
@@ -343,6 +353,8 @@ internal sealed class BatchResolverTask : IResolverTask
             var context = Unsafe.As<MiddlewareContext>(contexts[i]);
             var resultValue = context.ResultValue;
             var result = context.Result;
+            var entryContext = _entries[i].OperationContext;
+            var taskBufferStart = _taskBuffer.Count;
 
             try
             {
@@ -351,7 +363,7 @@ internal sealed class BatchResolverTask : IResolverTask
                 {
                     var completionContext =
                         new ValueCompletionContext(
-                            _operationContext,
+                            entryContext,
                             context,
                             _taskBuffer,
                             groupScope: null);
@@ -378,7 +390,7 @@ internal sealed class BatchResolverTask : IResolverTask
 
             if (resultValue is { IsNullable: false, IsNullOrInvalidated: true })
             {
-                if (_operationContext.PropagateNullValues)
+                if (entryContext.PropagateNullValues)
                 {
                     PropagateNullValues(resultValue);
                 }
@@ -388,8 +400,8 @@ internal sealed class BatchResolverTask : IResolverTask
                 }
 
                 _completionStatus = ExecutionTaskStatus.Faulted;
-                _operationContext.Result.AddNonNullViolation(context.Path);
-                _taskBuffer.Clear();
+                entryContext.Result.AddNonNullViolation(context.Path);
+                _taskBuffer.RemoveRange(taskBufferStart, _taskBuffer.Count - taskBufferStart);
             }
         }
     }
@@ -402,7 +414,7 @@ internal sealed class BatchResolverTask : IResolverTask
         {
             var entry = _entries[i];
             var resolverTask =
-                _operationContext.CreateResolverTask(
+                entry.OperationContext.CreateResolverTask(
                     entry.Parent,
                     entry.Selection,
                     entry.ResultValue,
@@ -453,6 +465,7 @@ internal sealed class BatchResolverTask : IResolverTask
     /// </summary>
     internal bool Reset()
     {
+        ReleaseOperationContext();
         _completionStatus = ExecutionTaskStatus.Completed;
         _resolverTasks.Clear();
         _entries.Clear();
@@ -465,7 +478,6 @@ internal sealed class BatchResolverTask : IResolverTask
 
         _rentedArgs.Clear();
         _branchIds.Clear();
-        ReleaseOperationContext();
         _operationContext = null!;
         _field = null!;
         _selectionPath = null!;
@@ -499,6 +511,12 @@ internal sealed class BatchResolverTask : IResolverTask
         }
 
         _isContextReleased = true;
+
+        for (var i = 0; i < _entries.Count; i++)
+        {
+            _entries[i].OperationContext.TaskReturned();
+        }
+
         _operationContext.TaskReturned();
     }
 
@@ -506,6 +524,7 @@ internal sealed class BatchResolverTask : IResolverTask
     /// Represents a single entry in the batch — one parent object and its result location.
     /// </summary>
     private readonly record struct BatchEntry(
+        OperationContext OperationContext,
         object? Parent,
         Selection Selection,
         ResultElement ResultValue,

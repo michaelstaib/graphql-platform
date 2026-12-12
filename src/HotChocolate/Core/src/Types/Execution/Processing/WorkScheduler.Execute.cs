@@ -54,6 +54,40 @@ internal sealed partial class WorkScheduler : IObserver<BatchDispatchEventArgs>
             : ValueTask.CompletedTask;
     }
 
+    /// <summary>
+    /// Marks the calling running task as waiting, so queued serial work and pending batches can run while it waits.
+    /// </summary>
+    public void ParkRunningTask()
+    {
+        AssertNotPooled();
+
+        bool canMakeProgress;
+
+        lock (_sync)
+        {
+            _work.Park();
+            canMakeProgress = !_serial.IsEmpty || _pendingBatches.Count > 0;
+        }
+
+        if (canMakeProgress)
+        {
+            _signal.Set();
+        }
+    }
+
+    /// <summary>
+    /// Marks the calling running task as no longer waiting, after <see cref="ParkRunningTask"/>.
+    /// </summary>
+    public void UnparkRunningTask()
+    {
+        AssertNotPooled();
+
+        lock (_sync)
+        {
+            _work.Unpark();
+        }
+    }
+
     private async Task ExecuteInternalAsync(IExecutionTask?[] buffer)
     {
 RESTART:
@@ -148,7 +182,7 @@ RESTART:
 
         lock (_sync)
         {
-            var isParallel = !_work.IsEmpty || _work.HasRunningTasks;
+            var isParallel = !_work.IsEmpty || _work.HasBlockingTasks;
             var work = isParallel ? _work : _serial;
 
             if (isParallel)
@@ -228,9 +262,19 @@ RESTART:
             return;
         }
 
+        if (_pendingBatches.Count > 0
+            && _work.IsEmpty
+            && _serial.IsEmpty
+            && !_work.HasBlockingTasks
+            && !_serial.HasRunningTasks)
+        {
+            DispatchIdlePendingBatchesUnsafe();
+        }
+
         if (!isWaitingForTaskCompletion)
         {
-            isWaitingForTaskCompletion = _work is { HasRunningTasks: true, IsEmpty: true };
+            isWaitingForTaskCompletion = _work is { HasRunningTasks: true, IsEmpty: true }
+                && (_serial.IsEmpty || _work.HasBlockingTasks);
         }
 
         var hasWork = !_work.IsEmpty || !_serial.IsEmpty;
