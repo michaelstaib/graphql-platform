@@ -22,7 +22,7 @@ public sealed class Operation : IOperation
     private readonly OperationCompiler _compiler;
     private readonly IncludeConditionCollection _includeConditions;
     private readonly DeferConditionCollection _deferConditions;
-    private readonly DeferUsageRegistry _deferUsageRegistry;
+    private readonly DeferUsageRegistry? _deferUsageRegistry;
     private readonly OperationFeatureCollection _features;
     private object[] _elementsById;
     private int _lastId;
@@ -38,7 +38,7 @@ public sealed class Operation : IOperation
         OperationCompiler compiler,
         IncludeConditionCollection includeConditions,
         DeferConditionCollection deferConditions,
-        DeferUsageRegistry deferUsageRegistry,
+        DeferUsageRegistry? deferUsageRegistry,
         OperationFeatureCollection features,
         int lastId,
         object[] elementsById,
@@ -54,7 +54,6 @@ public sealed class Operation : IOperation
         ArgumentNullException.ThrowIfNull(compiler);
         ArgumentNullException.ThrowIfNull(includeConditions);
         ArgumentNullException.ThrowIfNull(deferConditions);
-        ArgumentNullException.ThrowIfNull(deferUsageRegistry);
         ArgumentNullException.ThrowIfNull(elementsById);
 
         Id = id;
@@ -162,12 +161,12 @@ public sealed class Operation : IOperation
     /// <summary>
     /// Gets a snapshot of the defer usage sets compiled so far, ordered by <see cref="DeferUsageSet.Index"/>.
     /// </summary>
-    internal ImmutableArray<DeferUsageSet> DeferUsageSets => _deferUsageRegistry.Sets;
+    internal ImmutableArray<DeferUsageSet> DeferUsageSets => _deferUsageRegistry?.Sets ?? [];
 
     /// <summary>
     /// Gets the defer usages and defer usage sets of this operation.
     /// </summary>
-    internal DeferUsageRegistry DeferUsageRegistry => _deferUsageRegistry;
+    internal DeferUsageRegistry? DeferUsageRegistry => _deferUsageRegistry;
 
     /// <summary>
     /// Gets the process-unique cache identifier for this operation.

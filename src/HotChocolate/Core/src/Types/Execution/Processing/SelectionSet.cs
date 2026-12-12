@@ -41,7 +41,7 @@ public sealed class SelectionSet : ISelectionSet
         }
 
         _selections = selections;
-        DeferUsageSetCount = CountDeferUsageSets(selections);
+        DeferUsageSetCount = hasDeferredSelections ? CountDeferUsageSets(selections) : 0;
         _responseNameLookup = _selections.ToFrozenDictionary(t => t.ResponseName);
         _utf8ResponseNameLookup = SelectionLookup.Create(this);
     }

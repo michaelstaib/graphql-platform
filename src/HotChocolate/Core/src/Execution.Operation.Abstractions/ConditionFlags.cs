@@ -43,10 +43,11 @@ public readonly struct ConditionFlags
     /// <param name="index">The condition index.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsSet(int index)
-        => index < 64
+        => (uint)index < 64u
             ? (Word0 & (1ul << index)) != 0
             : IsOverflowSet(index);
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private bool IsOverflowSet(int index)
     {
         var overflow = Overflow;

@@ -23,7 +23,6 @@ public sealed class Selection : ISelection, IFeatureProvider
     // the usages of the set in the order of the field nodes they were collected from.
     private readonly DeferUsage[] _deferUsages;
     private readonly ulong _deferMask;
-    private readonly ulong[]? _wideDeferMask;
     private Flags _flags;
     private SelectionSet? _declaringSelectionSet;
 
@@ -39,8 +38,6 @@ public sealed class Selection : ISelection, IFeatureProvider
         int wideIncludeFlagsStride = 0,
         DeferUsageSet? deferUsageSet = null,
         DeferUsage[]? deferUsages = null,
-        ulong deferMask = 0,
-        ulong[]? wideDeferMask = null,
         bool isInternal = false,
         ArgumentMap? arguments = null,
         FieldDelegate? resolverPipeline = null,
@@ -75,8 +72,7 @@ public sealed class Selection : ISelection, IFeatureProvider
         _wideIncludeFlagsStride = wideIncludeFlagsStride;
         _deferUsageSet = deferUsageSet;
         _deferUsages = deferUsages ?? deferUsageSet?.Usages ?? [];
-        _deferMask = deferMask;
-        _wideDeferMask = wideDeferMask;
+        _deferMask = deferUsageSet?.DeferMask ?? 0;
         _flags = isInternal ? Flags.Internal : Flags.None;
 
         if (isProjectionRequirement)
@@ -121,7 +117,6 @@ public sealed class Selection : ISelection, IFeatureProvider
         DeferUsageSet? deferUsageSet,
         DeferUsage[] deferUsages,
         ulong deferMask,
-        ulong[]? wideDeferMask,
         Flags flags,
         ArgumentMap? arguments,
         SelectionExecutionStrategy strategy,
@@ -146,7 +141,6 @@ public sealed class Selection : ISelection, IFeatureProvider
         _deferUsageSet = deferUsageSet;
         _deferUsages = deferUsages;
         _deferMask = deferMask;
-        _wideDeferMask = wideDeferMask;
         _flags = flags;
         _utf8ResponseName = utf8ResponseName;
     }
@@ -427,7 +421,7 @@ public sealed class Selection : ISelection, IFeatureProvider
     /// A path is satisfied when every word of its mask is fully covered by the
     /// corresponding request word; the selection is included when any path is satisfied.
     /// </summary>
-    private bool IsIncludedWide(ConditionFlags includeFlags)
+    internal bool IsIncludedWide(ConditionFlags includeFlags)
     {
         if (_includeFlags.Length == 0)
         {
@@ -496,7 +490,7 @@ public sealed class Selection : ISelection, IFeatureProvider
         => _includeFlags.AsSpan().SequenceEqual(other._includeFlags)
             && _wideIncludeFlags.AsSpan().SequenceEqual(other._wideIncludeFlags)
             && ReferenceEquals(_deferUsageSet, other._deferUsageSet)
-            && _deferUsages.AsSpan().SequenceEqual(other._deferUsages);
+            && DeferUsageSet.SequenceReferenceEqual(_deferUsages, other._deferUsages);
 
     /// <inheritdoc />
     [Obsolete("Use IsDeferred(ConditionFlags) instead. This overload throws for operations with more than 64 conditions.")]
@@ -520,9 +514,9 @@ public sealed class Selection : ISelection, IFeatureProvider
     /// This is the narrow fast path; callers must ensure the operation has at most
     /// 64 defer conditions.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IsDeferredUnchecked(ulong deferFlags)
-        => _deferMask != 0
-            && (_deferMask & deferFlags) != 0
+        => (_deferMask & deferFlags) != 0
             && (_deferUsages.Length == 1 || IsEveryOccurrenceDeferred(new ConditionFlags(deferFlags)));
 
     /// <summary>
@@ -540,7 +534,7 @@ public sealed class Selection : ISelection, IFeatureProvider
             return _deferUsages.Length == 1 || IsEveryOccurrenceDeferred(deferFlags);
         }
 
-        var wide = _wideDeferMask;
+        var wide = _deferUsageSet?.WideDeferMask;
 
         if (wide is null)
         {
@@ -891,6 +885,11 @@ nextItem:
             return false;
         }
 
+        if (deferUsages.Length == 1)
+        {
+            return ReferenceEquals(DeferUsage.FindActive(deferUsages[0], deferFlags), target);
+        }
+
         // Resolve each defer usage to its nearest active ancestor and check
         // if any resolves to the target. We also need to check that no
         // occurrence is non-deferred (which would make the whole field non-deferred).
@@ -907,7 +906,7 @@ nextItem:
                 break;
             }
 
-            if (effective == target)
+            if (ReferenceEquals(effective, target))
             {
                 found = true;
             }
@@ -954,7 +953,6 @@ nextItem:
             _deferUsageSet,
             _deferUsages,
             _deferMask,
-            _wideDeferMask,
             field.IsExecutionGroupRoot
                 ? _flags | Flags.ExecutionGroupRoot
                 : _flags & ~Flags.ExecutionGroupRoot,
@@ -987,7 +985,6 @@ nextItem:
             _deferUsageSet,
             _deferUsages,
             _deferMask,
-            _wideDeferMask,
             _flags,
             Arguments,
             Strategy,
