@@ -493,7 +493,7 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
 
         foreach (var index in order)
         {
-            metaDb.AppendEmptyPropertyWithNullValue(
+            metaDb.AppendEmptyProperty(
                 start.Value,
                 selections[index].Id,
                 index == 2
@@ -502,11 +502,10 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
         }
 
         metaDb.AppendEndObject();
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             item.Cursor,
             ElementTokenType.Reference,
-            location: start.Value,
-            parentRow: (item.Cursor - 1).Value);
+            location: start.Value);
 
         // act
         var nameTables = Write(document, WriteMode.NameTables);
@@ -547,18 +546,17 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
 
         for (var i = 0; i < 3; i++)
         {
-            metaDb.AppendEmptyPropertyWithNullValue(
+            metaDb.AppendEmptyProperty(
                 start.Value,
                 selectionSet.Selections[0].Id,
                 CompositeResultDocument.ElementFlags.None);
         }
 
         metaDb.AppendEndObject();
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             item.Cursor,
             ElementTokenType.Reference,
-            location: start.Value,
-            parentRow: (item.Cursor - 1).Value);
+            location: start.Value);
 
         // act
         var nameTables = Write(document, WriteMode.NameTables);
@@ -595,13 +593,12 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
             """);
         var name = document.Data.GetProperty("item").GetProperty("name");
         var row = document._metaDb.Get(name.Cursor);
-        document._metaDb.Replace(
+        document._metaDb.ReplaceValue(
             name.Cursor,
             ElementTokenType.String,
             location: row.Location,
             sizeOrLength: row.SizeOrLength,
             sourceDocumentId: row.SourceDocumentId,
-            parentRow: row.Parent,
             flags: row.Flags);
 
         // act

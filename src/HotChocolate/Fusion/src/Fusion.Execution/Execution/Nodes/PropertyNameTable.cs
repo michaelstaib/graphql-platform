@@ -43,13 +43,13 @@ internal static class PropertyNameTable
     public static byte[] Create(ReadOnlySpan<Selection> selections, ReadOnlySpan<byte> templateRows)
     {
         var table = new byte[HeaderSize + (selections.Length * EntrySize) + Padding];
-        var rowCount = (selections.Length * 2) + 1;
+        var rowCount = selections.Length + 1;
         MemoryMarshal.Write(table, in rowCount);
 
         for (var i = 0; i < selections.Length; i++)
         {
             var entry = table.AsSpan(HeaderSize + (i * EntrySize), EntrySize);
-            var propertyRow = templateRows.Slice(((i * 2) + 1) * DbRow.Size, DbRow.Size);
+            var propertyRow = templateRows.Slice((i + 1) * DbRow.Size, DbRow.Size);
             var selectionAndFlags = MemoryMarshal.Read<int>(propertyRow[DbRow.SelectionAndFlagsOffset..]);
             MemoryMarshal.Write(entry, in selectionAndFlags);
 

@@ -661,13 +661,13 @@ public class CompositeResultDocumentTests : FusionTestBase
         {
             element.SetObjectValue(nodesSelectionSet);
             var name = element.GetProperty("name");
-            var propertyRow = compositeResult._metaDb.Get(name.Cursor - 1);
+            var propertyRow = compositeResult._metaDb.Get(name.Cursor);
             Assert.Equal(name.AssertSelection().Id, propertyRow.OperationReferenceId);
 
             name.SetLeafValue(sourceResult.Root.GetProperty("name" + ++i));
 
             var valueRow = compositeResult._metaDb.Get(name.Cursor);
-            Assert.Equal(0, valueRow.OperationReferenceId);
+            Assert.Equal(name.AssertSelection().Id, valueRow.OperationReferenceId);
             Assert.Equal(ElementTokenType.String, valueRow.TokenType);
         }
 
@@ -921,11 +921,10 @@ public class CompositeResultDocumentTests : FusionTestBase
             childSelectionSet.Id,
             propertyCount: 1,
             flags: CompositeResultDocument.ElementFlags.None);
-        var childProperty = metaDb.AppendEmptyPropertyWithNullValue(
+        var childValue = metaDb.AppendEmptyProperty(
             objectStart.Value,
             childSelection.Id,
             flags: CompositeResultDocument.ElementFlags.None);
-        var childValue = childProperty + 1;
         metaDb.AppendEndObject();
 
         var arrayBoundaryChunk = metaDb.NextCursor.Chunk;
@@ -948,16 +947,14 @@ public class CompositeResultDocumentTests : FusionTestBase
         metaDb.Append(ElementTokenType.False, parentRow: arrayStart.Value);
         metaDb.AppendEndArray();
 
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             childValue,
             ElementTokenType.Reference,
-            location: arrayStart.Value,
-            parentRow: childProperty.Value);
-        metaDb.Replace(
+            location: arrayStart.Value);
+        metaDb.ReplaceValue(
             rootValue.Cursor,
             ElementTokenType.Reference,
-            location: objectStart.Value,
-            parentRow: (rootValue.Cursor - 1).Value);
+            location: objectStart.Value);
 
         using var buffer = new PooledArrayWriter();
         var writer = new JsonWriter(
@@ -1010,18 +1007,17 @@ public class CompositeResultDocumentTests : FusionTestBase
                 _ => CompositeResultDocument.ElementFlags.None
             };
 
-            metaDb.AppendEmptyPropertyWithNullValue(
+            metaDb.AppendEmptyProperty(
                 objectStart.Value,
                 childSelection.Id,
                 flags);
         }
 
         metaDb.AppendEndObject();
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             rootValue.Cursor,
             ElementTokenType.Reference,
-            location: objectStart.Value,
-            parentRow: (rootValue.Cursor - 1).Value);
+            location: objectStart.Value);
 
         using var buffer = new PooledArrayWriter();
         var writer = new JsonWriter(
@@ -1050,11 +1046,11 @@ public class CompositeResultDocumentTests : FusionTestBase
     public void SetObjectValue_Should_MaterializeIdenticalSiblings_When_ManyObjectsShareSelectionSet()
     {
         // arrange
-        // Each sibling object appends a 4-row template block (StartObject, name property row,
-        // value row, EndObject) while the early MetaDb chunks hold far fewer rows than the 400
-        // rows the siblings need, so some blocks must be applied through the chunk-spanning
-        // copy. The act loop records the first block that spans a chunk boundary.
-        const int nodeCount = 100;
+        // Each sibling object appends a 3-row template block (StartObject, name property row,
+        // EndObject) while the early MetaDb chunks hold far fewer rows than the 303 rows the
+        // siblings need, so some blocks must be applied through the chunk-spanning copy.
+        // The act loop records the first block that spans a chunk boundary.
+        const int nodeCount = 101;
         var schema = ComposeShoppingSchema();
 
         var plan = PlanOperation(
@@ -1141,7 +1137,7 @@ public class CompositeResultDocumentTests : FusionTestBase
         Assert.True(
             firstSplitIndex >= 0,
             $"With {CompositeResultDocument.Cursor.RowsPerChunkFor(0)} rows in the first chunk "
-            + $"and 4 rows per sibling, at least one of the {nodeCount} sibling blocks must "
+            + $"and 3 rows per sibling, at least one of the {nodeCount} sibling blocks must "
             + "span a chunk boundary.");
         Assert.Equal(
             $"users.nodes[{firstSplitIndex}].name",
@@ -1304,22 +1300,24 @@ public class CompositeResultDocumentTests : FusionTestBase
 
             if (selection.Field.Name == "__typename")
             {
-                var propertyCursor = metaDb.AppendEmptyProperty(manualStart.Value, selection.Id, flags);
                 metaDb.Append(
                     ElementTokenType.String,
                     location: selectionSet.Id,
-                    parentRow: propertyCursor.Value);
+                    parentRow: manualStart.Value,
+                    operationReferenceId: selection.Id,
+                    operationReferenceType: CompositeResultDocument.OperationReferenceType.Selection,
+                    flags: flags);
             }
             else
             {
-                metaDb.AppendEmptyPropertyWithNullValue(manualStart.Value, selection.Id, flags);
+                metaDb.AppendEmptyProperty(manualStart.Value, selection.Id, flags);
             }
         }
 
         metaDb.AppendEndObject();
 
         // assert
-        var rowCount = (selectionSet.Selections.Length * 2) + 2;
+        var rowCount = selectionSet.Selections.Length + 2;
         var templateRows = new List<string>();
         var manualRows = new List<string>();
 
@@ -1374,16 +1372,16 @@ public class CompositeResultDocumentTests : FusionTestBase
 
         // act
         var (includedJson, includedGeometry) =
-            MaterializeSteeredProductResult(plan.Operation, ulong.MaxValue, 4);
+            MaterializeSteeredProductResult(plan.Operation, ulong.MaxValue, 3);
         var (excludedJson, excludedGeometry) =
-            MaterializeSteeredProductResult(plan.Operation, 0, 4);
+            MaterializeSteeredProductResult(plan.Operation, 0, 3);
 
         // assert
         // The document rewriter orders the conditional selection last, so its property row is
-        // block row 7 of 10, in the spanning segment past the split.
+        // block row 4 of 6, in the spanning segment past the split.
         Assert.Equal(
-            "start=chunk0 end=chunk1 splitRows=4 segment2BeginsWithValueRow=True "
-            + "conditionalPropertyRow=7 pastSplit=True namePath=productBySlug.name",
+            "start=chunk0 end=chunk1 splitRows=3 "
+            + "conditionalPropertyRow=4 pastSplit=True namePath=productBySlug.name",
             includedGeometry);
         Assert.Equal(includedGeometry, excludedGeometry);
         Assert.Equal("""{"productBySlug":{"id":1,"name":"Abc","d":"Abc","c":"Abc"}}""", includedJson);
@@ -1463,11 +1461,11 @@ public class CompositeResultDocumentTests : FusionTestBase
         expected.Append("}}");
 
         var conditionalIndex = selectionSet.Selections.Length - 1;
-        var conditionalPropertyCursor = blockStart + ((conditionalIndex * 2) + 1);
+        var conditionalPropertyCursor = blockStart + (conditionalIndex + 1);
 
         Assert.True(
             blockStart.Chunk == 0 && blockEnd.Chunk >= 2,
-            $"A block of {(selectionSet.Selections.Length * 2) + 2} rows starting at row index "
+            $"A block of {selectionSet.Selections.Length + 2} rows starting at row index "
             + $"{blockStart.Index} must reach chunk 2: the first two chunks hold only "
             + $"{CompositeResultDocument.Cursor.RowsPerChunkFor(0)} and "
             + $"{CompositeResultDocument.Cursor.RowsPerChunkFor(1)} rows.");
@@ -1512,7 +1510,7 @@ public class CompositeResultDocumentTests : FusionTestBase
         {
             if (selectionSet.Selections[i].IsConditional)
             {
-                conditionalPropertyRow = (i * 2) + 1;
+                conditionalPropertyRow = i + 1;
             }
         }
 
@@ -1537,7 +1535,6 @@ public class CompositeResultDocumentTests : FusionTestBase
         var geometry =
             $"start=chunk{blockStart.Chunk} end=chunk{blockEnd.Chunk} "
             + $"splitRows={actualSplitRows} "
-            + $"segment2BeginsWithValueRow={actualSplitRows >= 2 && actualSplitRows % 2 == 0} "
             + $"conditionalPropertyRow={conditionalPropertyRow} "
             + $"pastSplit={conditionalPropertyRow >= actualSplitRows} "
             + $"namePath={productBySlug.GetProperty("name").Path}";

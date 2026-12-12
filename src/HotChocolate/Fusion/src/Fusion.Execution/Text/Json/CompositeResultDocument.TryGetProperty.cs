@@ -32,12 +32,10 @@ public sealed partial class CompositeResultDocument
             var selectionSet = _operation.GetSelectionSetById(row.OperationReferenceId);
             if (selectionSet.TryGetSelection(propertyName, out var selection))
             {
-                var propertyIndex = selection.Id - selectionSet.Id - 1;
-                var propertyRowIndex = (propertyIndex * 2) + 1;
-                var propertyCursor = startCursor + propertyRowIndex;
-                Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+                var propertyCursor = startCursor + (selection.Id - selectionSet.Id);
+                Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceType is OperationReferenceType.Selection);
                 Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selection.Id);
-                value = new CompositeResultElement(this, propertyCursor + 1);
+                value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
 
@@ -73,16 +71,11 @@ public sealed partial class CompositeResultDocument
 
         while (candidate > startCursor)
         {
-            var passed = candidate;
-
             row = _metaDb.Get(candidate);
-            Debug.Assert(row.TokenType != ElementTokenType.PropertyName);
+            Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
+            var currentPropertyName = _operation.GetSelectionById(row.OperationReferenceId).Utf8ResponseName;
 
-            candidate--;
-            row = _metaDb.Get(candidate);
-            Debug.Assert(row.TokenType == ElementTokenType.PropertyName);
-
-            if (row.SizeOrLength >= minBytes)
+            if (currentPropertyName.Length >= minBytes)
             {
                 var tmpUtf8 = ArrayPool<byte>.Shared.Rent(maxBytes);
                 Span<byte> utf8Name = default;
@@ -93,23 +86,18 @@ public sealed partial class CompositeResultDocument
                     utf8Name = tmpUtf8.AsSpan(0, len);
 
                     return TryGetNamedPropertyValue(
-                        startCursor,
-                        passed + 1,
+                        startCursor + 1,
+                        candidate,
                         utf8Name,
                         out value);
                 }
                 finally
                 {
-                    // While property names aren't usually a secret, they also usually
-                    // aren't long enough to end up in the rented buffer transcode path.
-                    //
-                    // On the basis that this is user data, go ahead and clear it.
                     utf8Name.Clear();
                     ArrayPool<byte>.Shared.Return(tmpUtf8);
                 }
             }
 
-            // Move to the previous value
             candidate--;
         }
 
@@ -152,12 +140,12 @@ public sealed partial class CompositeResultDocument
 
                 var memoizedPropertyCursor = startCursor + memo.PropertyRowIndex;
                 Debug.Assert(
-                    _metaDb.GetElementTokenType(memoizedPropertyCursor)
-                        is ElementTokenType.PropertyName);
+                    _metaDb.Get(memoizedPropertyCursor).OperationReferenceType
+                        is OperationReferenceType.Selection);
                 Debug.Assert(
                     _metaDb.Get(memoizedPropertyCursor).OperationReferenceId
-                        == selectionSetId + ((memo.PropertyRowIndex + 1) / 2));
-                value = new CompositeResultElement(this, memoizedPropertyCursor + 1);
+                        == selectionSetId + memo.PropertyRowIndex);
+                value = new CompositeResultElement(this, memoizedPropertyCursor);
                 return true;
             }
 
@@ -167,16 +155,15 @@ public sealed partial class CompositeResultDocument
 
             if (selectionSet.TryGetSelection(propertyName, out var selection))
             {
-                var propertyIndex = selection.Id - selectionSet.Id - 1;
-                var propertyRowIndex = (propertyIndex * 2) + 1;
+                var propertyRowIndex = selection.Id - selectionSet.Id;
                 var propertyCursor = startCursor + propertyRowIndex;
 
                 memo.PropertyRowIndex = propertyRowIndex;
                 memo.Hit = true;
 
-                Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+                Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceType is OperationReferenceType.Selection);
                 Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selection.Id);
-                value = new CompositeResultElement(this, propertyCursor + 1);
+                value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
 
@@ -214,12 +201,10 @@ public sealed partial class CompositeResultDocument
             var selectionSet = _operation.GetSelectionSetById(row.OperationReferenceId);
             if (selectionSet.TryGetSelection(propertyName, out var selection))
             {
-                var propertyIndex = selection.Id - selectionSet.Id - 1;
-                var propertyRowIndex = (propertyIndex * 2) + 1;
-                var propertyCursor = startCursor + propertyRowIndex;
-                Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+                var propertyCursor = startCursor + (selection.Id - selectionSet.Id);
+                Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceType is OperationReferenceType.Selection);
                 Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selection.Id);
-                value = new CompositeResultElement(this, propertyCursor + 1);
+                value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
 
@@ -263,12 +248,10 @@ public sealed partial class CompositeResultDocument
             if (selectionSet.TryGetSelection(propertyName, out var found))
             {
                 selection = found;
-                var propertyIndex = found.Id - selectionSet.Id - 1;
-                var propertyRowIndex = (propertyIndex * 2) + 1;
-                var propertyCursor = startCursor + propertyRowIndex;
-                Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+                var propertyCursor = startCursor + (found.Id - selectionSet.Id);
+                Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceType is OperationReferenceType.Selection);
                 Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == found.Id);
-                value = new CompositeResultElement(this, propertyCursor + 1);
+                value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
 
@@ -295,72 +278,20 @@ public sealed partial class CompositeResultDocument
         ReadOnlySpan<byte> propertyName,
         out CompositeResultElement value)
     {
-        Span<byte> utf8UnescapedStack = stackalloc byte[JsonConstants.StackallocByteThreshold];
         var cursor = endCursor;
 
-        while (cursor > startCursor)
+        while (cursor >= startCursor)
         {
             var row = _metaDb.Get(cursor);
-            Debug.Assert(row.TokenType != ElementTokenType.PropertyName);
-            cursor--;
+            Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
+            var currentPropertyName = _operation.GetSelectionById(row.OperationReferenceId).Utf8ResponseName;
 
-            row = _metaDb.Get(cursor);
-            Debug.Assert(row.TokenType == ElementTokenType.PropertyName);
-            var currentPropertyName = ReadRawValue(row);
-
-            if (row.HasComplexChildren)
+            if (currentPropertyName.SequenceEqual(propertyName))
             {
-                // An escaped property name will be longer than an unescaped candidate, so only unescape
-                // when the lengths are compatible.
-                if (currentPropertyName.Length > propertyName.Length)
-                {
-                    var idx = currentPropertyName.IndexOf(JsonConstants.BackSlash);
-                    Debug.Assert(idx >= 0);
-
-                    // If everything up to where the property name has a backslash matches, keep going.
-                    if (propertyName.Length > idx
-                        && currentPropertyName[..idx].SequenceEqual(propertyName[..idx]))
-                    {
-                        var remaining = currentPropertyName.Length - idx;
-                        var written = 0;
-                        byte[]? rented = null;
-
-                        try
-                        {
-                            var utf8Unescaped = remaining <= utf8UnescapedStack.Length
-                                ? utf8UnescapedStack
-                                : (rented = ArrayPool<byte>.Shared.Rent(remaining));
-
-                            // Only unescape the part we haven't processed.
-                            JsonReaderHelper.Unescape(currentPropertyName[idx..], utf8Unescaped, 0, out written);
-
-                            // If the unescaped remainder matches the input remainder, it's a match.
-                            if (utf8Unescaped[..written].SequenceEqual(propertyName[idx..]))
-                            {
-                                // If the property name is a match, the answer is the next element.
-                                value = new CompositeResultElement(this, cursor + 1);
-                                return true;
-                            }
-                        }
-                        finally
-                        {
-                            if (rented != null)
-                            {
-                                rented.AsSpan(0, written).Clear();
-                                ArrayPool<byte>.Shared.Return(rented);
-                            }
-                        }
-                    }
-                }
-            }
-            else if (currentPropertyName.SequenceEqual(propertyName))
-            {
-                // If the property name is a match, the answer is the next element.
-                value = new CompositeResultElement(this, cursor + 1);
+                value = new CompositeResultElement(this, cursor);
                 return true;
             }
 
-            // Move to the previous value
             cursor--;
         }
 
@@ -456,13 +387,11 @@ public sealed partial class CompositeResultDocument
         Debug.Assert(row.OperationReferenceType is OperationReferenceType.SelectionSet);
 
         var selectionSetId = row.OperationReferenceId;
-        var propertyIndex = selectionId - selectionSetId - 1;
-        var propertyRowIndex = (propertyIndex * 2) + 1;
-        var propertyCursor = startCursor + propertyRowIndex;
-        Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+        var propertyCursor = startCursor + (selectionId - selectionSetId);
+        Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceType is OperationReferenceType.Selection);
         Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selectionId);
 
-        return new CompositeResultElement(this, propertyCursor + 1);
+        return new CompositeResultElement(this, propertyCursor);
     }
 
     internal Cursor GetStartCursor(Cursor cursor)
