@@ -26,6 +26,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
     private readonly IAsyncEnumerator<object?> _enumerator;
     private readonly CancellationTokenSource _cancellation;
     private readonly CancellationToken _cancellationToken;
+    private readonly ObjectPool<ResolverTask> _resolverTaskPool;
+    private readonly IFactory<OperationContextOwner> _operationContextFactory;
     private readonly int _maxItemsPerPayload;
     private readonly Channel<object?> _buffer;
     private readonly MiddlewareContext _resolverContext = new();
@@ -43,7 +45,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
         int firstStreamedIndex,
         int maxItemsPerPayload,
         IAsyncEnumerator<object?> enumerator,
-        CancellationTokenSource cancellation)
+        CancellationTokenSource cancellation,
+        ObjectPool<ResolverTask> resolverTaskPool)
     {
         _parentContext = parentContext;
         _selection = selection;
@@ -64,6 +67,8 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
         _enumerator = enumerator;
         _cancellation = cancellation;
         _cancellationToken = cancellation.Token;
+        _resolverTaskPool = resolverTaskPool;
+        _operationContextFactory = parentContext.Services.GetRequiredService<IFactory<OperationContextOwner>>();
     }
 
     // the stream task runs in the system branch as it's just an orchestration task.
@@ -216,8 +221,7 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
                 return false;
             }
 
-            var contextFactory = _parentContext.Services.GetRequiredService<IFactory<OperationContextOwner>>();
-            contextOwner = contextFactory.Create();
+            contextOwner = _operationContextFactory.Create();
             var context = contextOwner.OperationContext;
 
             context.InitializeStreamContext(_parentContext, _selection, _path.Parent, _nextItemIndex, itemsBranchId);
@@ -304,7 +308,7 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
                 ResolverTaskFactory.ReleaseUnregisteredTasks(
                     tasks,
                     start: 0,
-                    _parentContext.Services.GetRequiredService<ObjectPool<ResolverTask>>());
+                    _resolverTaskPool);
             }
 
             contextOwner?.Dispose();
@@ -370,7 +374,7 @@ internal sealed class StreamTask : ExecutionTask, IAsyncDisposable
                 ResolverTaskFactory.ReleaseUnregisteredTasks(
                     tasks,
                     start: 0,
-                    _parentContext.Services.GetRequiredService<ObjectPool<ResolverTask>>());
+                    _resolverTaskPool);
             }
         }
 

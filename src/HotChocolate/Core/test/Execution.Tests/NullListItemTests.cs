@@ -927,6 +927,131 @@ public sealed class NullListItemTests
             """);
     }
 
+    [Fact]
+    public async Task ExecuteAsync_Should_AbortOuterList_When_NestedNonNullListHasNullBeforeThirdElement()
+    {
+        // arrange
+        var executor = await CreateExecutorAsync();
+
+        // act
+        var result = await ExecuteAsync(executor, "{ matrixWithThird }");
+
+        // assert
+        result.MatchInlineSnapshot(
+            """
+            {
+              "errors": [
+                {
+                  "message": "Cannot return null for non-nullable field.",
+                  "path": [
+                    "matrixWithThird",
+                    1,
+                    1
+                  ],
+                  "extensions": {
+                    "code": "HC0018"
+                  }
+                }
+              ],
+              "data": null
+            }
+            """);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_NotCompleteSubsequentInnerLists_When_NestedNonNullObjectListFails()
+    {
+        // arrange
+        var thirdListResolved = 0;
+        var executor = await new ServiceCollection()
+            .AddGraphQL()
+            .AddQueryType(d =>
+            {
+                d.Name("Query");
+                d.Field("matrix")
+                    .Type<NonNullType<ListType<NonNullType<ListType<NonNullType<ObjectType<Item>>>>>>>()
+                    .Resolve(_ => new List<List<Item?>>
+                    {
+                        new() { new(1) },
+                        new() { new(2), null },
+                        new() { new(3), null }
+                    });
+            })
+            .AddObjectType<Item>(d =>
+            {
+                d.Field(t => t.Id).Resolve(ctx =>
+                {
+                    var id = ctx.Parent<Item>().Id;
+
+                    if (id == 3)
+                    {
+                        Interlocked.Increment(ref thirdListResolved);
+                    }
+
+                    return id;
+                });
+            })
+            .BuildRequestExecutorAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        // act
+        var result = await ExecuteAsync(executor, "{ matrix { id } }");
+
+        // assert
+        Assert.Equal(0, Volatile.Read(ref thirdListResolved));
+        result.MatchInlineSnapshot(
+            """
+            {
+              "errors": [
+                {
+                  "message": "Cannot return null for non-nullable field.",
+                  "path": [
+                    "matrix",
+                    1,
+                    1
+                  ],
+                  "extensions": {
+                    "code": "HC0018"
+                  }
+                }
+              ],
+              "data": null
+            }
+            """);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_AbortOuterNullableList_When_NestedNonNullInnerListHasNullBeforeThirdElement()
+    {
+        // arrange
+        var executor = await CreateExecutorAsync();
+
+        // act
+        var result = await ExecuteAsync(executor, "{ nullableOuterMatrix }");
+
+        // assert
+        result.MatchInlineSnapshot(
+            """
+            {
+              "errors": [
+                {
+                  "message": "Cannot return null for non-nullable field.",
+                  "path": [
+                    "nullableOuterMatrix",
+                    1,
+                    1
+                  ],
+                  "extensions": {
+                    "code": "HC0018"
+                  }
+                }
+              ],
+              "data": {
+                "nullableOuterMatrix": null
+              }
+            }
+            """);
+    }
+
     private static async Task<string> ExecuteAsync(IRequestExecutor executor, string query)
     {
         await using var result = await executor
@@ -1018,6 +1143,12 @@ public sealed class NullListItemTests
                 d.Field("matrix")
                     .Type<NonNullType<ListType<NonNullType<ListType<NonNullType<StringType>>>>>>()
                     .Resolve(_ => new List<List<string?>> { new() { "a" }, new() { "b", null } });
+                d.Field("matrixWithThird")
+                    .Type<NonNullType<ListType<NonNullType<ListType<NonNullType<StringType>>>>>>()
+                    .Resolve(_ => new List<List<string?>> { new() { "a" }, new() { "b", null }, new() { "c", null } });
+                d.Field("nullableOuterMatrix")
+                    .Type<ListType<NonNullType<ListType<NonNullType<StringType>>>>>()
+                    .Resolve(_ => new List<List<string?>> { new() { "a" }, new() { "b", null }, new() { "c", null } });
                 d.Field("lenientMatrix")
                     .Type<NonNullType<ListType<ListType<NonNullType<StringType>>>>>()
                     .Resolve(_ => new List<List<string?>> { new() { "a" }, new() { "b", null }, new() { "c" } });
