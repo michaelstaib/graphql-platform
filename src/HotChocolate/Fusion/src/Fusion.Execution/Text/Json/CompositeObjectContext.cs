@@ -52,8 +52,10 @@ internal readonly struct CompositeObjectContext
         Debug.Assert(HasSelectionProperties);
 
         var valueCursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(_selectionSet!, selection);
-        Debug.Assert(_document._metaDb.GetElementTokenType(valueCursor - 1) is ElementTokenType.PropertyName);
-        Debug.Assert(_document._metaDb.Get(valueCursor - 1).OperationReferenceId == selection.Id);
+        Debug.Assert(
+            _document._metaDb.Get(valueCursor).OperationReferenceType
+                is CompositeResultDocument.OperationReferenceType.Selection);
+        Debug.Assert(_document._metaDb.Get(valueCursor).OperationReferenceId == selection.Id);
         return new CompositeResultElement(_document, valueCursor);
     }
 
@@ -71,8 +73,10 @@ internal readonly struct CompositeObjectContext
             {
                 selection = found;
                 var valueCursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(selectionSet, found);
-                Debug.Assert(_document._metaDb.GetElementTokenType(valueCursor - 1) is ElementTokenType.PropertyName);
-                Debug.Assert(_document._metaDb.Get(valueCursor - 1).OperationReferenceId == found.Id);
+                Debug.Assert(
+                    _document._metaDb.Get(valueCursor).OperationReferenceType
+                        is CompositeResultDocument.OperationReferenceType.Selection);
+                Debug.Assert(_document._metaDb.Get(valueCursor).OperationReferenceId == found.Id);
                 value = new CompositeResultElement(_document, valueCursor);
                 return true;
             }
@@ -93,7 +97,7 @@ internal readonly struct CompositeObjectContext
         if (_selectionSet is not null && _selectionSet.TryGetSelection(responseName, out selection))
         {
             var cursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(_selectionSet, selection);
-            var flags = _document._metaDb.GetFlags(cursor - 1);
+            var flags = _document._metaDb.GetFlags(cursor);
             if ((flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
             {
                 value = new CompositeResultElement(_document, cursor);

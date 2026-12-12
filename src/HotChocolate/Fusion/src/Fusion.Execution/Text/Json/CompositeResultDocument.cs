@@ -119,19 +119,7 @@ public sealed partial class CompositeResultDocument : IDisposable
             return null;
         }
 
-        // If the cursor points at a value, step back to the PropertyName row.
         var row = _metaDb.Get(cursor);
-
-        if (row.TokenType is not ElementTokenType.PropertyName)
-        {
-            cursor = cursor.AddRows(-1);
-            row = _metaDb.Get(cursor);
-
-            if (row.TokenType is not ElementTokenType.PropertyName)
-            {
-                return null;
-            }
-        }
 
         if (row.OperationReferenceType is not OperationReferenceType.Selection)
         {
@@ -224,13 +212,12 @@ public sealed partial class CompositeResultDocument : IDisposable
         for (var i = written - 1; i >= 0; i--)
         {
             var cursor = chain[i];
-            var tokenType = rows[i].TokenType;
+            var row = rows[i];
+            var tokenType = row.TokenType;
 
-            if (tokenType == ElementTokenType.PropertyName)
+            if (row.OperationReferenceType is OperationReferenceType.Selection)
             {
-                Debug.Assert(rows[i].OperationReferenceType is OperationReferenceType.Selection);
-                path.AppendField(rows[i].OperationReferenceId);
-                i--; // skip over the actual value
+                path.AppendField(row.OperationReferenceId);
             }
             else if (written - 1 > i)
             {
@@ -264,14 +251,6 @@ public sealed partial class CompositeResultDocument : IDisposable
 
         var parent = _metaDb.GetParentCursor(current);
         var parentRow = _metaDb.Get(parent);
-
-        // if the parent element is a property name then we must get the parent of that,
-        // as property name and value represent the same element.
-        if (parentRow.TokenType is ElementTokenType.PropertyName)
-        {
-            parent = new Cursor(parentRow.Parent);
-            parentRow = _metaDb.Get(parent);
-        }
 
         // if we have not yet reached the root and the element type of the parent is an object or an array
         // then we need to get still the parent of this row as we want to get the logical parent
@@ -391,9 +370,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        // The flag sits on the property row (one before value)
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsInternal) == ElementFlags.IsInternal;
     }
 
@@ -401,8 +378,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsExcluded) == ElementFlags.IsExcluded;
     }
 
@@ -410,9 +386,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        // The flag sits on the property row (one before value)
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsEnumValue) == ElementFlags.IsEnumValue;
     }
 
@@ -504,7 +478,7 @@ public sealed partial class CompositeResultDocument : IDisposable
             this,
             startObjectCursor,
             selectionSet,
-            (selections.Length * 2) + 1);
+            selections.Length + 1);
 
         return new CompositeResultElement(this, startObjectCursor);
     }
@@ -531,8 +505,8 @@ public sealed partial class CompositeResultDocument : IDisposable
             {
                 if (IsExcluded(selections[index]))
                 {
-                    // The property row of selection index i is row (i * 2) + 1 of the object block.
-                    excludedRowOffsets[excludedCount++] = (index * 2) + 1;
+                    // The property row of selection index i is row i + 1 of the object block.
+                    excludedRowOffsets[excludedCount++] = index + 1;
                 }
             }
         }
@@ -542,8 +516,8 @@ public sealed partial class CompositeResultDocument : IDisposable
             {
                 if (IsExcludedWide(selections[index]))
                 {
-                    // The property row of selection index i is row (i * 2) + 1 of the object block.
-                    excludedRowOffsets[excludedCount++] = (index * 2) + 1;
+                    // The property row of selection index i is row i + 1 of the object block.
+                    excludedRowOffsets[excludedCount++] = index + 1;
                 }
             }
         }
@@ -623,7 +597,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var obj = CreateObject(target, selectionSet, out objectContext);
         _shapeVersion++;
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: ElementTokenType.Reference,
             location: obj.Cursor.Value);
@@ -645,7 +619,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var array = CreateArray(target, length);
         _shapeVersion++;
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: ElementTokenType.Reference,
             location: array.Cursor.Value);
@@ -658,7 +632,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         TrackValueReplacement(target.Cursor);
         _shapeVersion++;
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: ElementTokenType.Reference,
             location: value.Cursor.Value);
@@ -691,7 +665,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         if (tokenType is ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _shapeVersion++;
-            _metaDb.ReplacePreserveParent(
+            _metaDb.ReplaceValue(
                 cursor: target.Cursor,
                 tokenType: tokenType,
                 location: sourceCursor.Chunk,
@@ -701,7 +675,7 @@ public sealed partial class CompositeResultDocument : IDisposable
             return;
         }
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: tokenType,
             location: sourceRow.Location,
@@ -714,7 +688,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     internal void AssignNullValue(CompositeResultElement target)
     {
         TrackValueReplacement(target.Cursor);
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: ElementTokenType.Null);
     }
@@ -763,7 +737,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         Debug.Assert(IsAssignableLeafValue(source), "The source row must hold an assignable leaf value.");
 
         TrackValueReplacement(target);
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: source.TokenType,
             location: source.Location,
@@ -898,7 +872,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     internal static int GetValueRowOffset(SelectionSet selectionSet, Selection selection)
     {
         Debug.Assert(selection.Id > selectionSet.Id);
-        return ((selection.Id - selectionSet.Id - 1) * 2) + 2;
+        return selection.Id - selectionSet.Id;
     }
 
     private void RegisterSource(SourceResultDocument source)

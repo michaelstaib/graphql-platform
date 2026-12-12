@@ -159,28 +159,19 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             while (remainingRows > 0)
             {
-                var property = reader.ReadProperty();
+                var row = reader.PeekRow();
 
-                if ((ElementFlags.IsInternal & property.Flags) == ElementFlags.IsInternal
-                    || (ElementFlags.IsExcluded & property.Flags) == ElementFlags.IsExcluded)
+                if ((row.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
                 {
-                    remainingRows -= 2;
+                    writer.WritePropertyName(
+                        operation
+                            .GetSelectionById(row.OperationReferenceId)
+                            .Utf8ResponseName);
 
-                    if (remainingRows > 0)
-                    {
-                        reader.Advance(1);
-                    }
-
-                    continue;
+                    WriteValue(reader.Cursor, row);
                 }
 
-                writer.WritePropertyName(
-                    operation
-                        .GetSelectionById(property.SelectionId)
-                        .Utf8ResponseName);
-
-                WriteValue(reader.Cursor, reader.PeekRow());
-                remainingRows -= 2;
+                remainingRows--;
 
                 if (remainingRows > 0)
                 {
@@ -437,25 +428,24 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             // The rows of the object lie in one chunk, so the packed cursor value advances by
             // plain increments.
-            var valueCursor = start.Value + 2;
+            var valueCursor = start.Value + 1;
 
             for (;
                 Unsafe.IsAddressLessThan(ref propertyRow, ref end);
-                propertyRow = ref Unsafe.Add(ref propertyRow, 2 * DbRow.Size),
+                propertyRow = ref Unsafe.Add(ref propertyRow, DbRow.Size),
                 entry = ref Unsafe.Add(ref entry, PropertyNameTable.EntrySize),
-                valueCursor += 2)
+                valueCursor++)
             {
-                ref var valueRow = ref Unsafe.Add(ref propertyRow, DbRow.Size);
                 var selectionAndFlags = ReadInt32(ref propertyRow, DbRow.SelectionAndFlagsOffset);
                 var nameLength = ReadInt32(ref entry, PropertyNameTable.LengthOffset);
 
-                // A property row that still holds what the object template wrote names the
-                // selection of its table entry, and an entry only has a name token when that
-                // selection is neither internal nor excluded.
-                if (selectionAndFlags == ReadInt32(ref entry, 0) && nameLength != 0)
+                // A property row whose slot metadata still matches what the object template wrote
+                // names the selection of its table entry, and an entry only has a name token when
+                // that selection is neither internal nor excluded.
+                if ((selectionAndFlags & DbRow.PreserveSlotMask) == ReadInt32(ref entry, 0) && nameLength != 0)
                 {
                     ref var token = ref Unsafe.Add(ref entry, PropertyNameTable.TokenOffset);
-                    ref var value = ref GetValueBlock(ref valueRow, out var valueLength);
+                    ref var value = ref GetValueBlock(ref propertyRow, selectionAndFlags, out var valueLength);
 
                     if (!Unsafe.IsNullRef(ref value))
                     {
@@ -470,7 +460,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
                     continue;
                 }
 
-                WriteElementValue(ref emitter, Unsafe.ReadUnaligned<DbRow>(ref valueRow), new Cursor(valueCursor));
+                WriteElementValue(ref emitter, Unsafe.ReadUnaligned<DbRow>(ref propertyRow), new Cursor(valueCursor));
             }
 
             emitter.WriteEndObject();
@@ -507,7 +497,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         /// has that many readable bytes; otherwise, a null reference.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private ref byte GetValueBlock(ref byte valueRow, out int length)
+        private ref byte GetValueBlock(ref byte valueRow, int selectionAndFlags, out int length)
         {
             var sourceAndType = ReadInt32(ref valueRow, DbRow.SourceAndTypeOffset);
             var tokenType = DbRow.ReadTokenType(sourceAndType);
@@ -516,7 +506,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             {
                 var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
 
-                if ((ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) != 0
+                if ((selectionAndFlags & SourceResultFlag) != 0
                     && (uint)size <= MinimizedJsonEmitter.BlockSize)
                 {
                     var location = DbRow.ReadLocationOrRows(ReadInt32(ref valueRow, DbRow.LocationOrRowsOffset));
@@ -574,21 +564,19 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
                 while (true)
                 {
-                    var property = reader.ReadProperty();
+                    var row = reader.PeekRow();
 
-                    if ((property.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
+                    if ((row.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
                     {
-                        var selection = operation.GetSelectionById(property.SelectionId);
+                        var selection = operation.GetSelectionById(row.OperationReferenceId);
                         emitter.WritePropertyName(
                             selection.PaddedUtf8JsonPropertyName,
                             selection.Utf8JsonPropertyNameLength);
 
-                        WriteElementValue(ref emitter, reader.PeekRow(), reader.Cursor);
+                        WriteElementValue(ref emitter, row, reader.Cursor);
                     }
 
-                    remainingRows -= 2;
-
-                    if (remainingRows <= 0)
+                    if (--remainingRows == 0)
                     {
                         break;
                     }
@@ -956,21 +944,21 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             while (current < end)
             {
                 var row = document._metaDb.Get(current);
-                Debug.Assert(row.TokenType is ElementTokenType.PropertyName);
+                Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
 
                 if ((ElementFlags.IsInternal & row.Flags) is ElementFlags.IsInternal
                     || (ElementFlags.IsExcluded & row.Flags) is ElementFlags.IsExcluded)
                 {
-                    current += 2;
+                    current++;
                     continue;
                 }
 
-                writer.WritePropertyName(document.ReadRawValue(row));
+                writer.WritePropertyName(
+                    document._operation
+                        .GetSelectionById(row.OperationReferenceId)
+                        .Utf8ResponseName);
 
-                current++;
-                row = document._metaDb.Get(current);
                 WriteValue(current, row);
-
                 current++;
             }
 
