@@ -13,6 +13,7 @@ internal sealed class DeferTask : ExecutionTask
     private ExecutionGroupScope? _groupScope;
     private int _executionBranchId;
     private DeferUsage _deferUsage = null!;
+    private Path _selectionPath = null!;
 
     // the defer tasks runs in the system branch as it's just an orchestration task.
     public override int BranchId => BranchTracker.SystemBranchId;
@@ -34,13 +35,19 @@ internal sealed class DeferTask : ExecutionTask
             {
                 var selection = field.AssertSelection();
                 var task =
-                    deferContext.CreateResolverTask(
+                    ResolverTaskFactory.CreateOrRegisterTopLevelTask(
+                        deferContext,
                         _parent,
                         selection,
                         field.Value,
                         _scopedContext,
                         _executionBranchId,
                         _deferUsage);
+
+                if (task is null)
+                {
+                    continue;
+                }
 
                 task.JoinExecutionGroup(_groupScope);
 
@@ -60,6 +67,8 @@ internal sealed class DeferTask : ExecutionTask
             s_pool.Return(bufferedTasks);
         }
 
+        deferContext.Scheduler.ParkRunningTask();
+
         try
         {
             // ... and then wait for the scheduler to complete the deferred tasks.
@@ -70,8 +79,22 @@ internal sealed class DeferTask : ExecutionTask
             var result = deferContext.BuildResult();
             await deferContext.DeferExecutionCoordinator.EnqueueResult(result, _executionBranchId);
         }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // a failure after the branch settled completes the branch with an error result.
+            var resultBuilder = deferContext.Result;
+            var failedResult = new OperationResult(CreateErrors(deferContext, ex))
+            {
+                RequestIndex = resultBuilder.RequestIndex > -1 ? resultBuilder.RequestIndex : null,
+                VariableIndex = resultBuilder.VariableIndex > -1 ? resultBuilder.VariableIndex : null,
+                Document = deferContext.Operation.Document
+            };
+            await deferContext.DeferExecutionCoordinator.EnqueueResult(failedResult, _executionBranchId);
+        }
         finally
         {
+            deferContext.Scheduler.UnparkRunningTask();
+
             // the request cleanup registered by the deferred resolvers is handed to the collector of
             // the response stream, also when the branch faults or is cancelled, before the context is reset.
             var requestCleanup = deferContext.RequestCleanup!;
@@ -117,6 +140,7 @@ internal sealed class DeferTask : ExecutionTask
         _groupScope = groupScope;
         _executionBranchId = executionBranchId;
         _deferUsage = deferUsage;
+        _selectionPath = selectionPath;
     }
 
     public new void Reset()
@@ -128,7 +152,31 @@ internal sealed class DeferTask : ExecutionTask
         _groupScope = null;
         _executionBranchId = 0;
         _deferUsage = null!;
+        _selectionPath = null!;
 
         base.Reset();
+    }
+
+    private ImmutableList<IError> CreateErrors(OperationContext deferContext, Exception exception)
+    {
+        var errors = ImmutableList.CreateBuilder<IError>();
+        var error = ErrorHelper.DeferredFragmentFailed(exception, _selectionPath);
+        var handled = deferContext.ErrorHandler.Handle(error);
+
+        if (handled is AggregateError aggregateError)
+        {
+            errors.AddRange(aggregateError.Errors);
+        }
+        else
+        {
+            errors.Add(handled);
+        }
+
+        foreach (var handledError in errors)
+        {
+            deferContext.DiagnosticEvents.TaskError(this, handledError);
+        }
+
+        return errors.ToImmutable();
     }
 }
