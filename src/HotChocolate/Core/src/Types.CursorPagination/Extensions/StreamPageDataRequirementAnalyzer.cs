@@ -42,7 +42,7 @@ internal static class StreamPageDataRequirementAnalyzer
 
             requirements |= child.Field.Name.Equals(ConnectionType.Names.PageInfo, StringComparison.Ordinal)
                 ? AnalyzePageInfo(context, child, deferFlags, connectionDeferUsage)
-                : StreamPageConnectionExecutionGroup.GetConnectionRequirements(child.Field.Name);
+                : StreamPageConnectionFields.GetConnectionRequirements(child.Field.Name);
         }
 
         return requirements;
@@ -68,7 +68,7 @@ internal static class StreamPageDataRequirementAnalyzer
                 continue;
             }
 
-            requirements |= StreamPageConnectionExecutionGroup.GetPageInfoRequirements(child.Field.Name);
+            requirements |= StreamPageConnectionFields.GetPageInfoRequirements(child.Field.Name);
         }
 
         return requirements;

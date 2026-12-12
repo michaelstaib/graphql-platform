@@ -164,7 +164,7 @@ public class StreamPageConnectionExecutionGroupTests
         string expected)
     {
         // act
-        var requirements = StreamPageConnectionExecutionGroup.GetConnectionRequirements(fieldName);
+        var requirements = StreamPageConnectionFields.GetConnectionRequirements(fieldName);
 
         // assert
         Assert.Equal(expected, requirements.ToString());
@@ -183,7 +183,7 @@ public class StreamPageConnectionExecutionGroupTests
         string expected)
     {
         // act
-        var requirements = StreamPageConnectionExecutionGroup.GetPageInfoRequirements(fieldName);
+        var requirements = StreamPageConnectionFields.GetPageInfoRequirements(fieldName);
 
         // assert
         Assert.Equal(expected, requirements.ToString());
@@ -218,8 +218,8 @@ public class StreamPageConnectionExecutionGroupTests
             var separator = path.IndexOf('.');
 
             return (separator < 0
-                ? StreamPageConnectionExecutionGroup.GetConnectionRequirements(path)
-                : StreamPageConnectionExecutionGroup.GetPageInfoRequirements(path[(separator + 1)..]))
+                ? StreamPageConnectionFields.GetConnectionRequirements(path)
+                : StreamPageConnectionFields.GetPageInfoRequirements(path[(separator + 1)..]))
                 .ToString();
         }
     }

@@ -7,7 +7,7 @@ namespace HotChocolate.Types.Pagination;
 /// Defines the field paths of a stream page connection, the members of its execution group and the
 /// data requirements each path has on the page.
 /// </summary>
-internal static class StreamPageConnectionExecutionGroup
+internal static class StreamPageConnectionFields
 {
     private const string PageInfoField = ConnectionType.Names.PageInfo;
     private const string ForwardCursors = "forwardCursors";
