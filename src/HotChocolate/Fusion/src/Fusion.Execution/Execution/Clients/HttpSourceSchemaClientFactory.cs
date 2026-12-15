@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -23,6 +24,7 @@ internal sealed class HttpSourceSchemaClientFactory
 #endif
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, SharedClientEntry> _sharedClients = [];
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, AliasBatchQueryCache> _aliasBatchQueryCaches = [];
+    private readonly ConcurrentDictionary<DirectHttp11PoolKey, DirectHttp11Pool> _directPools = new();
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptionsMonitor<HttpClientFactoryOptions>? _httpClientFactoryOptions;
     private readonly IDisposable? _optionsChangeRegistration;
@@ -143,13 +145,23 @@ internal sealed class HttpSourceSchemaClientFactory
         // IHttpClientFactory creates.
         var handler = handlerFactory.CreateHandler(configuration.HttpClientName);
         var httpClient = new HttpClient(handler, disposeHandler: false) { BaseAddress = configuration.BaseAddress };
+        var directClient = DirectHttp11Client.TryCreate(
+            handler,
+            configuration.BaseAddress,
+            configuration.DefaultAcceptHeaderValue,
+            configuration.BatchingAcceptHeaderValue,
+            GetOrCreateDirectPool);
 
         return new HttpSourceSchemaClient(
             new DefaultGraphQLHttpClient(httpClient, handler),
             configuration,
             schema.GetRequestOptions().AnnotateOperationKind,
-            GetAliasBatchQueryCache(configuration));
+            GetAliasBatchQueryCache(configuration),
+            directClient);
     }
+
+    private DirectHttp11Pool GetOrCreateDirectPool(DirectHttp11PoolKey key)
+        => _directPools.GetOrAdd(key, static k => new DirectHttp11Pool(k));
 
     private void InvalidateSharedClients()
     {
@@ -164,6 +176,18 @@ internal sealed class HttpSourceSchemaClientFactory
             }
 
             _sharedClients.Clear();
+            DisposeDirectPools();
+        }
+    }
+
+    private void DisposeDirectPools()
+    {
+        foreach (var pair in _directPools)
+        {
+            if (_directPools.TryRemove(pair.Key, out var pool))
+            {
+                pool.Dispose();
+            }
         }
     }
 
@@ -188,7 +212,11 @@ internal sealed class HttpSourceSchemaClientFactory
         return handlerLifetime;
     }
 
-    public void Dispose() => _optionsChangeRegistration?.Dispose();
+    public void Dispose()
+    {
+        _optionsChangeRegistration?.Dispose();
+        DisposeDirectPools();
+    }
 
     private sealed record SharedClientEntry(SharedSourceSchemaClient? Client, bool AnnotateOperationKind)
     {
