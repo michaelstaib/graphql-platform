@@ -173,7 +173,7 @@ internal static class ResolverTaskFactory
         var groupScope = context.GroupScope;
         var parentDeferUsage = resolverContext.DeferUsage;
 
-        resultValue.SetObjectValue(selectionSet);
+        var fields = resultValue.SetObjectValue(selectionSet);
 
         if (selectionSet.HasIncrementalParts)
         {
@@ -184,16 +184,17 @@ internal static class ResolverTaskFactory
 
             var parentBranchId = resolverContext.BranchId;
 
-            foreach (var field in resultValue.EnumerateObject())
+            while (fields.MoveNext())
             {
-                var selection = field.AssertSelection();
+                var selection = fields.Selection;
+                var fieldValue = fields.Value;
 
                 if (selection.IsDeferred(deferFlags, parentDeferUsage))
                 {
                     var deferUsages = selection.GetActiveDeferUsages(deferFlags);
                     Debug.Assert(deferUsages is not null);
 
-                    field.Value.MarkAsDeferred();
+                    fieldValue.MarkAsDeferred();
 
                     // Only create branches for defer usages that are descendants
                     // of the parent defer usage. Sibling defers are handled by
@@ -228,7 +229,7 @@ internal static class ResolverTaskFactory
                         context,
                         selection,
                         selectionSetType,
-                        field.Value,
+                        fieldValue,
                         parent);
                 }
                 else if (selection.Strategy is SelectionExecutionStrategy.Batch)
@@ -236,7 +237,7 @@ internal static class ResolverTaskFactory
                     operationContext.Scheduler.RegisterBatchEntry(
                         selection,
                         parent,
-                        field.Value,
+                        fieldValue,
                         resolverContext.ScopedContextData,
                         parentBranchId,
                         parentDeferUsage);
@@ -247,7 +248,7 @@ internal static class ResolverTaskFactory
                         operationContext.CreateResolverTask(
                             parent,
                             selection,
-                            field.Value,
+                            fieldValue,
                             resolverContext.ScopedContextData,
                             parentBranchId,
                             parentDeferUsage);
@@ -263,9 +264,10 @@ internal static class ResolverTaskFactory
         }
         else
         {
-            foreach (var field in resultValue.EnumerateObject())
+            while (fields.MoveNext())
             {
-                var selection = field.AssertSelection();
+                var selection = fields.Selection;
+                var fieldValue = fields.Value;
 
                 if (IsInline(selection, groupScope))
                 {
@@ -273,7 +275,7 @@ internal static class ResolverTaskFactory
                         context,
                         selection,
                         selectionSetType,
-                        field.Value,
+                        fieldValue,
                         parent);
                 }
                 else if (selection.Strategy is SelectionExecutionStrategy.Batch)
@@ -281,7 +283,7 @@ internal static class ResolverTaskFactory
                     operationContext.Scheduler.RegisterBatchEntry(
                         selection,
                         parent,
-                        field.Value,
+                        fieldValue,
                         resolverContext.ScopedContextData,
                         resolverContext.BranchId);
                 }
@@ -291,7 +293,7 @@ internal static class ResolverTaskFactory
                         operationContext.CreateResolverTask(
                             parent,
                             selection,
-                            field.Value,
+                            fieldValue,
                             resolverContext.ScopedContextData,
                             resolverContext.BranchId);
 
@@ -388,7 +390,7 @@ internal static class ResolverTaskFactory
             ReleaseWhenNoChildTasks(context.Tasks, groupScope, selection, taskCount);
         }
 
-        if (fieldValue is { IsNullable: false, IsNullOrInvalidated: true })
+        if (!selection.IsResultNullable && fieldValue.IsNullOrInvalidated)
         {
             if (operationContext.PropagateNullValues)
             {

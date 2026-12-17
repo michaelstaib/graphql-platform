@@ -6,17 +6,17 @@ namespace HotChocolate.Execution.Processing;
 
 internal sealed class QueryExecutor
 {
-    public Task<IExecutionResult> ExecuteAsync(
+    public ValueTask<IExecutionResult> ExecuteAsync(
         OperationContext operationContext)
         => ExecuteAsync(operationContext, ImmutableDictionary<string, object?>.Empty);
 
-    public Task<IExecutionResult> ExecuteAsync(
+    public ValueTask<IExecutionResult> ExecuteAsync(
         OperationContext operationContext,
         IImmutableDictionary<string, object?> scopedContext)
     {
         if (operationContext.Operation.HasIncrementalParts)
         {
-            return ExecuteIncrementalAsync(operationContext, scopedContext);
+            return new ValueTask<IExecutionResult>(ExecuteIncrementalAsync(operationContext, scopedContext));
         }
 
         return ExecuteNoIncrementalAsync(operationContext, scopedContext);
@@ -86,7 +86,9 @@ internal sealed class QueryExecutor
         {
             var requestAborted = operationContext.RequestAborted;
 
-            await foreach (var result in coordinator.ReadResultsAsync(requestAborted))
+            await foreach (var result in coordinator
+                .ReadResultsAsync(requestAborted)
+                .ConfigureAwait(false))
             {
                 yield return result;
             }
@@ -102,7 +104,7 @@ internal sealed class QueryExecutor
         }
     }
 
-    private static async Task<IExecutionResult> ExecuteNoIncrementalAsync(
+    private static async ValueTask<IExecutionResult> ExecuteNoIncrementalAsync(
         OperationContext operationContext,
         IImmutableDictionary<string, object?> scopedContext)
     {
@@ -219,7 +221,9 @@ internal sealed class QueryExecutor
         {
             var requestAborted = parentContext.RequestAborted;
 
-            await foreach (var result in parentContext.DeferExecutionCoordinator.ReadResultsAsync(requestAborted))
+            await foreach (var result in parentContext.DeferExecutionCoordinator
+                .ReadResultsAsync(requestAborted)
+                .ConfigureAwait(false))
             {
                 yield return result;
             }

@@ -1145,7 +1145,7 @@ internal sealed class DeferSelectionLookup
 
 internal sealed class DeferSelectionTree
 {
-    private readonly Dictionary<string, DeferSelectionTree> _fieldsByName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DeferSelectionTree> _fieldsByName = [with(StringComparer.Ordinal)];
     private readonly List<DeferSelectionField> _fields = [];
 
     public IReadOnlyList<DeferSelectionField> Fields => _fields;

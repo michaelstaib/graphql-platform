@@ -319,7 +319,7 @@ public class DataLoaderTests(ITestOutputHelper output)
         ValueTask Fetch(
             IReadOnlyList<string> keys,
             Memory<Result<string?>> results,
-            CancellationToken cancellationToken)
+            CancellationToken _)
         {
             var span = results.Span;
 
@@ -364,7 +364,7 @@ public class DataLoaderTests(ITestOutputHelper output)
         ValueTask Fetch(
             IReadOnlyList<string> keys,
             Memory<Result<string?>> results,
-            CancellationToken cancellationToken)
+            CancellationToken _)
         {
             var span = results.Span;
 
@@ -407,9 +407,9 @@ public class DataLoaderTests(ITestOutputHelper output)
         var requestKeys = new[] { "Foo", "Bar", "Baz", "Qux" };
 
         ValueTask Fetch(
-            IReadOnlyList<string> keys,
-            Memory<Result<string?>> results,
-            CancellationToken cancellationToken)
+            IReadOnlyList<string> _,
+            Memory<Result<string?>> __,
+            CancellationToken ___)
             => throw expectedException;
 
         // act

@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Mocha.Features;
 using Mocha.Middlewares;
 using Mocha.Scheduling;
 
@@ -35,7 +34,7 @@ internal sealed class ReceiveRedeliveryMiddleware(
 
         try
         {
-            await next(context);
+            await next(context).ConfigureAwait(false);
         }
         catch (Exception ex) when (!context.CancellationToken.IsCancellationRequested)
         {
@@ -57,7 +56,11 @@ internal sealed class ReceiveRedeliveryMiddleware(
                 case RedeliveryAction.Redeliver:
                     var scheduledTime = timeProvider.GetUtcNow().Add(decision.Delay);
                     logger.RedeliveringMessage(ex, context.MessageId, delayedRetryCount + 1, decision.Delay);
-                    var isScheduled = await DispatchRedeliveryAsync(context, delayedRetryCount, scheduledTime);
+                    var isScheduled = await DispatchRedeliveryAsync(
+                            context,
+                            delayedRetryCount,
+                            scheduledTime)
+                        .ConfigureAwait(false);
                     logger.MessageRedelivered(
                         context.MessageId,
                         delayedRetryCount + 1,
@@ -113,13 +116,8 @@ internal sealed class ReceiveRedeliveryMiddleware(
             {
                 dispatchContext.ScheduledTime = scheduledTime;
             }
-            else
-            {
-                // No scheduling store available for this transport, fall back to immediate redelivery.
-                dispatchContext.Features.Configure<SchedulingMiddlewareFeature>(f => f.SkipScheduler = true);
-            }
 
-            await dispatchEndpoint.ExecuteAsync(dispatchContext);
+            await dispatchEndpoint.ExecuteAsync(dispatchContext).ConfigureAwait(false);
             return isScheduled;
         }
         finally

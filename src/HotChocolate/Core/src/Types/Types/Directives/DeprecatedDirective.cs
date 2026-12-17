@@ -4,21 +4,26 @@ using HotChocolate.Utilities;
 namespace HotChocolate.Types;
 
 /// <summary>
+/// <para>
 /// The @deprecated directive is used within the type system definition
 /// language to indicate deprecated portions of a GraphQL service’s schema,
 /// such as deprecated fields on a type or deprecated enum values.
-///
+/// </para>
+/// <para>
 /// Deprecations include a reason for why it is deprecated,
 /// which is formatted using Markdown syntax (as specified by CommonMark).
+/// </para>
 /// </summary>
 [Serializable]
 public sealed class DeprecatedDirective
 {
     /// <summary>
     /// Initializes a new instance of <see cref="DeprecatedDirective"/>
+    /// with the default reason, <c>No longer supported</c>.
     /// </summary>
     public DeprecatedDirective()
     {
+        Reason = DirectiveNames.Deprecated.Arguments.DefaultReason;
     }
 
     /// <summary>
@@ -27,15 +32,20 @@ public sealed class DeprecatedDirective
     /// <param name="reason">
     /// The deprecation reason.
     /// </param>
-    public DeprecatedDirective(string? reason)
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="reason"/> is <c>null</c>.
+    /// </exception>
+    public DeprecatedDirective(string reason)
     {
+        ArgumentNullException.ThrowIfNull(reason);
+
         Reason = reason;
     }
 
     /// <summary>
     /// Gets the deprecation reason.
     /// </summary>
-    public string? Reason { get; }
+    public string Reason { get; }
 
     /// <summary>
     /// Returns a deprecation directive syntax node representation.

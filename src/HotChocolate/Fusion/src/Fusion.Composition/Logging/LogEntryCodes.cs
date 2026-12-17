@@ -3,6 +3,11 @@ namespace HotChocolate.Fusion.Logging;
 public static class LogEntryCodes
 {
     public const string AuthenticatedMismatch = "AUTHENTICATED_MISMATCH";
+    public const string BatchArgumentNotList = "BATCH_ARGUMENT_NOT_LIST";
+    public const string BatchLookupMissing = "BATCH_LOOKUP_MISSING";
+    public const string BatchMaxSizeInvalid = "BATCH_MAX_SIZE_INVALID";
+    public const string BatchNotInConnectorSchema = "BATCH_NOT_IN_CONNECTOR_SCHEMA";
+    public const string BatchResultNotList = "BATCH_RESULT_NOT_LIST";
     public const string PolicyDirectiveArgumentInvalid =
         "INVALID_POLICY_DIRECTIVE_ARGUMENT";
     public const string PolicyGroupCountExceeded = "POLICY_GROUP_COUNT_EXCEEDED";
@@ -13,6 +18,27 @@ public static class LogEntryCodes
     public const string ConflictingApolloFederationVersion =
         "CONFLICTING_APOLLO_FEDERATION_VERSION";
     public const string ConflictingSourceSchemaName = "CONFLICTING_SOURCE_SCHEMA_NAME";
+    public const string ConnectInvalidArgument = "CONNECT_INVALID_ARGUMENT";
+    public const string ConnectInvalidHttpMethod = "CONNECT_INVALID_HTTP_METHOD";
+    public const string ConnectUnknownArgument = "CONNECT_UNKNOWN_ARGUMENT";
+    public const string ConnectVersionNotSupported = "CONNECT_VERSION_NOT_SUPPORTED";
+    public const string ConnectorBatchArgumentsInvalid = "CONNECTOR_BATCH_ARGUMENTS_INVALID";
+    public const string ConnectorBatchKeyMissing = "CONNECTOR_BATCH_KEY_MISSING";
+    public const string ConnectorDirectiveRedefined = "CONNECTOR_DIRECTIVE_REDEFINED";
+    public const string ConnectorTypeNameReserved = "CONNECTOR_TYPE_NAME_RESERVED";
+    public const string ConnectorParentKeyMissing = "CONNECTOR_PARENT_KEY_MISSING";
+    public const string ConnectorSourceDuplicated = "CONNECTOR_SOURCE_DUPLICATED";
+    public const string ConnectorSourceUnknown = "CONNECTOR_SOURCE_UNKNOWN";
+    public const string ConnectorRouteNotAbsolute = "CONNECTOR_ROUTE_NOT_ABSOLUTE";
+    public const string ConnectorHeaderInvalid = "CONNECTOR_HEADER_INVALID";
+    public const string ConnectorFieldNotProvided = "CONNECTOR_FIELD_NOT_PROVIDED";
+    public const string ConnectorSubscriptionNotSupported = "CONNECTOR_SUBSCRIPTION_NOT_SUPPORTED";
+    public const string ConnectorSelectionProvidesFieldWithArguments = "CONNECTOR_SELECTION_PROVIDES_FIELD_WITH_ARGUMENTS";
+    public const string ConnectorOverrideFromConnectorSchema = "CONNECTOR_OVERRIDE_FROM_CONNECTOR_SCHEMA";
+    public const string ConnectorDirectiveMisplaced = "CONNECTOR_DIRECTIVE_MISPLACED";
+    public const string ContextNameInvalid = "CONTEXT_NAME_INVALID";
+    public const string ContextNameReserved = "CONTEXT_NAME_RESERVED";
+    public const string ContextOnInterfaceObject = "CONTEXT_ON_INTERFACE_OBJECT";
     public const string CursorArgumentNotString = "CURSOR_ARGUMENT_NOT_STRING";
     public const string CursorArgumentRequiresCursorField = "CURSOR_ARGUMENT_REQUIRES_CURSOR_FIELD";
     public const string CursorFieldNotString = "CURSOR_FIELD_NOT_STRING";
@@ -36,6 +62,7 @@ public static class LogEntryCodes
     public const string ExternalTypeMismatch = "EXTERNAL_TYPE_MISMATCH";
     public const string ExternalUnused = "EXTERNAL_UNUSED";
     public const string FederationDirectiveNotSupported = "FEDERATION_DIRECTIVE_NOT_SUPPORTED";
+    public const string FederationFromContextInvalid = "FEDERATION_FROM_CONTEXT_INVALID";
     public const string FederationV1NotSupported = "FEDERATION_V1_NOT_SUPPORTED";
     public const string FederationV1DirectiveNotSupported =
         "FEDERATION_V1_DIRECTIVE_NOT_SUPPORTED";
@@ -64,11 +91,13 @@ public static class LogEntryCodes
     public const string InvalidMaxFieldCostSetting = "INVALID_MAX_FIELD_COST_SETTING";
     public const string InvalidMaxResponseSizeSetting = "INVALID_MAX_RESPONSE_SIZE_SETTING";
     public const string InvalidMaxTypeCostSetting = "INVALID_MAX_TYPE_COST_SETTING";
+    public const string InvalidMergedGraphQL = "INVALID_MERGED_GRAPHQL";
     public const string InvalidNodeResolution = "INVALID_NODE_RESOLUTION";
     public const string InvalidProjectedFieldSharing = "INVALID_PROJECTED_FIELD_SHARING";
     public const string InvalidShareableUsage = "INVALID_SHAREABLE_USAGE";
     public const string InvalidShareableFieldRuntimeTypeRouting =
         "INVALID_SHAREABLE_FIELD_RUNTIME_TYPE_ROUTING";
+    public const string IsFieldsHasContextPath = "IS_FIELDS_HAS_CONTEXT_PATH";
     public const string IsInvalidFields = "IS_INVALID_FIELDS";
     public const string IsInvalidFieldType = "IS_INVALID_FIELD_TYPE";
     public const string IsInvalidSyntax = "IS_INVALID_SYNTAX";
@@ -102,12 +131,22 @@ public static class LogEntryCodes
     public const string ReferenceToDeprecatedType = "REFERENCE_TO_DEPRECATED_TYPE";
     public const string ReferenceToInaccessibleType = "REFERENCE_TO_INACCESSIBLE_TYPE";
     public const string ReferenceToInternalType = "REFERENCE_TO_INTERNAL_TYPE";
+    public const string RequireContextDefaultValue = "REQUIRE_CONTEXT_DEFAULT_VALUE";
+    public const string RequireContextNotSet = "REQUIRE_CONTEXT_NOT_SET";
+    public const string RequireContextOnInterface = "REQUIRE_CONTEXT_ON_INTERFACE";
     public const string RequireInvalidFields = "REQUIRE_INVALID_FIELDS";
     public const string RequireInvalidFieldType = "REQUIRE_INVALID_FIELD_TYPE";
     public const string RequireInvalidSyntax = "REQUIRE_INVALID_SYNTAX";
     public const string RootMutationUsed = "ROOT_MUTATION_USED";
     public const string RootQueryUsed = "ROOT_QUERY_USED";
     public const string RootSubscriptionUsed = "ROOT_SUBSCRIPTION_USED";
+    public const string RouterContextFieldDeclaredTwice = "ROUTER_CONTEXT_FIELD_DECLARED_TWICE";
+    public const string RouterContextFieldMultipleBindings = "ROUTER_CONTEXT_FIELD_MULTIPLE_BINDINGS";
+    public const string RouterContextFieldUnbound = "ROUTER_CONTEXT_FIELD_UNBOUND";
+    public const string RouterContextInvalidGraphQL = "ROUTER_CONTEXT_INVALID_GRAPHQL";
+    public const string RouterContextPathInvalid = "ROUTER_CONTEXT_PATH_INVALID";
+    public const string RouterContextNestedRoot = "ROUTER_CONTEXT_NESTED_ROOT";
+    public const string RouterContextTypeShared = "ROUTER_CONTEXT_TYPE_SHARED";
     public const string SourceSchemaDevUrlMissing = "SOURCE_SCHEMA_DEV_URL_MISSING";
     public const string SourceSchemaUrlVariableUnresolved = "SOURCE_SCHEMA_URL_VARIABLE_UNRESOLVED";
     public const string SpecifiedByUrlMismatch = "SPECIFIED_BY_URL_MISMATCH";

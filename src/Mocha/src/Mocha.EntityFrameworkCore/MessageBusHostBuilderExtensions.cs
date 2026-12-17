@@ -1,7 +1,11 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Mocha.Outbox;
+using Mocha.Scheduling;
 using System.Runtime.ExceptionServices;
 
 namespace Mocha.EntityFrameworkCore;
@@ -35,18 +39,21 @@ public static class MessageBusHostBuilderExtensions
 
         configure(persistenceBuilder);
 
-        builder
-            .Services.AddOptions<MessagingDbContextOptions>(persistenceBuilder.Name)
-            .Configure<IServiceProvider>((options, serviceProvider) => options.ServiceProvider = serviceProvider);
+        builder.Services.AddOptions<MessagingDbContextOptions>(persistenceBuilder.Name);
 
-        builder.Services.AddSingleton<
+        builder.Services.TryAddKeyedSingleton(
+            typeof(TContext),
+            static (services, contextType) => new MessagingDbContextServices(
+                services.GetKeyedService<IOutboxSignal>(contextType),
+                services.GetService<ISchedulerSignal>(),
+                services.GetTimeProvider()));
+
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<
             IDbContextOptionsConfiguration<TContext>,
             MessagingDbContextOptionsConfiguration<TContext>
-        >();
-
-        builder.ConfigureMessageBus(x =>
-            x.ConfigureFeature(f => f.Set(new EntityFrameworkConfigurationFeature { ContextType = typeof(TContext) }))
-        );
+        >(static services => new MessagingDbContextOptionsConfiguration<TContext>(
+            services.GetRequiredService<IOptionsMonitor<MessagingDbContextOptions>>(),
+            services.GetRequiredKeyedService<MessagingDbContextServices>(typeof(TContext)))));
 
         return builder;
     }
@@ -85,80 +92,89 @@ public static class EntityFrameworkCoreBuilderExtensions
     public static IEntityFrameworkCoreBuilder UseTransaction(this IEntityFrameworkCoreBuilder builder)
     {
         builder.HostBuilder.ConfigureMessageBus(x =>
-            x.UseConsume(EntityFrameworkTransactionConsumeMiddleware.Create())
+            x.UseConsume(EntityFrameworkTransactionConsumeMiddleware.Create(builder.ContextType))
         );
         return builder;
     }
-}
-
-internal sealed class EntityFrameworkConfigurationFeature
-{
-    public Type? ContextType { get; set; }
 }
 
 internal sealed class EntityFrameworkConsumerExecutionStrategy(Type contextType) : IConsumerExecutionStrategy
 {
     public async ValueTask ExecuteAsync(IConsumeContext context, Func<CancellationToken, ValueTask> executeAttempt)
     {
-        await using var scope = context.Services.CreateAsyncScope();
-        var dbContext = (DbContext)scope.ServiceProvider.GetRequiredService(contextType);
-        var strategy = dbContext.Database.CreateExecutionStrategy();
-
-        if (!strategy.RetriesOnFailure)
-        {
-            await executeAttempt(context.CancellationToken);
-            return;
-        }
+        var scope = context.Services.CreateAsyncScope();
 
         try
         {
-            await strategy.ExecuteAsync(
-                executeAttemptToken => executeAttempt(executeAttemptToken).AsTask(),
-                context.CancellationToken);
+            var dbContext = (DbContext)scope.ServiceProvider.GetRequiredService(contextType);
+            var strategy = dbContext.Database.CreateExecutionStrategy();
+
+            if (!strategy.RetriesOnFailure)
+            {
+                await executeAttempt(context.CancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                await strategy
+                    .ExecuteAsync(
+                        executeAttemptToken => executeAttempt(executeAttemptToken).AsTask(),
+                        context.CancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (RetryLimitExceededException exception)
+                when (exception.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
+                throw;
+            }
         }
-        catch (RetryLimitExceededException exception) when (exception.InnerException is not null)
+        finally
         {
-            ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
-            throw;
+            await scope.DisposeAsync().ConfigureAwait(false);
         }
     }
 }
 
 internal sealed class EntityFrameworkTransactionConsumeMiddleware(Type contextType)
 {
+    private readonly OutboxSendAfterCommit _sendAfterCommit = new(contextType);
+
     public async ValueTask InvokeAsync(IConsumeContext context, ConsumerDelegate next)
     {
         var dbContext = (DbContext)context.Services.GetRequiredService(contextType);
 
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(context.CancellationToken);
+        var transaction = await dbContext.Database
+            .BeginTransactionAsync(context.CancellationToken)
+            .ConfigureAwait(false);
+        await using var transactionDisposal = transaction.ConfigureAwait(false);
 
+        await _sendAfterCommit.CommitAsync(context, next, dbContext, transaction, CommitAsync).ConfigureAwait(false);
+    }
+
+    private static async ValueTask CommitAsync(
+        IConsumeContext context,
+        ConsumerDelegate next,
+        IDbContextTransaction transaction)
+    {
         try
         {
-            await next(context);
+            await next(context).ConfigureAwait(false);
 
-            await transaction.CommitAsync(context.CancellationToken);
+            await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            await transaction.RollbackAsync(context.CancellationToken);
+            await transaction.RollbackAsync(context.CancellationToken).ConfigureAwait(false);
             throw;
         }
     }
 
-    public static ConsumerMiddlewareConfiguration Create()
+    public static ConsumerMiddlewareConfiguration Create(Type contextType)
         => new(
-            static (context, next) =>
+            (_, next) =>
             {
-                var contextType =
-                    context
-                        .Services.GetRequiredService<IFeatureCollection>()
-                        .Get<EntityFrameworkConfigurationFeature>()
-                        ?.ContextType
-                    ?? throw new InvalidOperationException(
-                        "No Entity Framework Core DbContext type has been configured. "
-                        + "Call AddEntityFramework<TContext>() on the message bus host builder "
-                        + "before using UseTransaction().");
-
                 var middleware = new EntityFrameworkTransactionConsumeMiddleware(contextType);
                 return ctx => middleware.InvokeAsync(ctx, next);
             },

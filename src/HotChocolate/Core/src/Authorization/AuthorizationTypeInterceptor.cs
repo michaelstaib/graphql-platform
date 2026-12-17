@@ -195,7 +195,11 @@ internal sealed partial class AuthorizationTypeInterceptor : TypeInterceptor
                 pipeline = ApplyAuthMiddleware(pipeline, queryType.Directives);
             }
 
-            objectType.SetNodeResolver(new NodeResolverInfo(nodeResolverInfo.QueryField, pipeline));
+            objectType.SetNodeResolver(
+                new NodeResolverInfo(
+                    nodeResolverInfo.QueryField,
+                    pipeline,
+                    nodeResolverInfo.Directives));
         }
     }
 
@@ -569,7 +573,7 @@ internal sealed partial class AuthorizationTypeInterceptor : TypeInterceptor
                     next,
                     directive);
 
-                return async context => await auth.InvokeAsync(context);
+                return async context => await auth.InvokeAsync(context).ConfigureAwait(false);
             },
             isRepeatable: true,
             key: WellKnownMiddleware.Authorization);

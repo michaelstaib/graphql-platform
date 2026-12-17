@@ -119,13 +119,14 @@ internal sealed partial class RequestExecutorManager
                 while (reader.TryRead(out var schemaName))
                 {
                     var semaphore = GetSemaphoreForSchema(schemaName);
-                    await semaphore.WaitAsync(cancellationToken);
+                    await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
                     try
                     {
                         if (_executors.TryGetValue(schemaName, out var previousExecutor))
                         {
-                            await UpdateRequestExecutorAsync(schemaName, previousExecutor);
+                            await UpdateRequestExecutorAsync(schemaName, previousExecutor)
+                                .ConfigureAwait(false);
                         }
                     }
                     catch
@@ -253,7 +254,7 @@ internal sealed partial class RequestExecutorManager
     {
         try
         {
-            await OnRequestExecutorEvictedAsync(registeredExecutor);
+            await OnRequestExecutorEvictedAsync(registeredExecutor).ConfigureAwait(false);
         }
         finally
         {
@@ -309,7 +310,8 @@ internal sealed partial class RequestExecutorManager
                     sp.GetRequiredService<ObjectPool<OrderedDictionary<string, List<FieldSelectionNode>>>>(),
                     sp.GetRequiredService<OperationCompilerOptimizers>(),
                     options.MaxAllowedIncludeConditions,
-                    options.MaxAllowedDeferConditions);
+                    options.MaxAllowedDeferConditions,
+                    options.MaxAllowedRepeatedVariableNodes);
             });
 
         serviceCollection.AddSingleton<ObjectPoolProvider>(
@@ -343,6 +345,13 @@ internal sealed partial class RequestExecutorManager
             {
                 var options = sp.GetRequiredService<ISchemaDefinition>().GetOptions();
                 return new NormalizedDocumentCache(options.PreparedOperationCacheSize);
+            });
+
+        serviceCollection.AddSingleton(
+            static sp =>
+            {
+                var options = sp.GetRequiredService<ISchemaDefinition>().GetOptions();
+                return new VariableCoercionPlanCache(options.PreparedOperationCacheSize);
             });
 
         serviceCollection.AddSingleton<IOperationDocumentNormalizer>(
@@ -515,7 +524,8 @@ internal sealed partial class RequestExecutorManager
             }
         }
 
-        await OnConfigureSchemaBuilderAsync(context, schemaServices, setup, cancellationToken);
+        await OnConfigureSchemaBuilderAsync(context, schemaServices, setup, cancellationToken)
+            .ConfigureAwait(false);
 
         context
             .SchemaBuilder
@@ -584,11 +594,11 @@ internal sealed partial class RequestExecutorManager
         if (!_disposed)
         {
             // this will stop the eviction processor.
-            await _cts.CancelAsync();
+            await _cts.CancelAsync().ConfigureAwait(false);
 
             foreach (var executor in _executors.Values)
             {
-                await executor.DisposeAsync();
+                await executor.DisposeAsync().ConfigureAwait(false);
             }
 
             foreach (var semaphore in _semaphoreBySchema.Values)
@@ -631,7 +641,7 @@ internal sealed partial class RequestExecutorManager
         {
             if (!_disposed)
             {
-                await Services.DisposeAsync();
+                await Services.DisposeAsync().ConfigureAwait(false);
                 TypeModuleChangeMonitor.Dispose();
                 _disposed = true;
             }

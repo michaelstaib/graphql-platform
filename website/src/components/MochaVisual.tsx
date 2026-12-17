@@ -65,7 +65,48 @@ const VISUALS: Record<string, ComponentType> = {
       (m) => m.PlaceOrderVisual,
     ),
   ),
+  // The exactly-once article's interactive diagrams. They play step by step
+  // with their own controls instead of looping.
+  "ack-order": dynamic(() =>
+    import("@/src/components/mocha/AckOrderVisual").then(
+      (m) => m.AckOrderVisual,
+    ),
+  ),
+  "order-inventory": dynamic(() =>
+    import("@/src/components/mocha/OrderInventoryVisual").then(
+      (m) => m.OrderInventoryVisual,
+    ),
+  ),
+  "payment-timeout": dynamic(() =>
+    import("@/src/components/mocha/PaymentTimeoutVisual").then(
+      (m) => m.PaymentTimeoutVisual,
+    ),
+  ),
+  // The transactional outbox and inbox article's interactive diagrams.
+  "dual-write": dynamic(() =>
+    import("@/src/components/mocha/DualWriteVisual").then(
+      (m) => m.DualWriteVisual,
+    ),
+  ),
+  inbox: dynamic(() =>
+    import("@/src/components/mocha/InboxVisual").then((m) => m.InboxVisual),
+  ),
+  "outbox-inbox": dynamic(() =>
+    import("@/src/components/mocha/OutboxInboxVisual").then(
+      (m) => m.OutboxInboxVisual,
+    ),
+  ),
 };
+
+/** Visuals with their own playback controls and sideways scrolling. */
+const INTERACTIVE = new Set([
+  "ack-order",
+  "order-inventory",
+  "payment-timeout",
+  "dual-write",
+  "inbox",
+  "outbox-inbox",
+]);
 
 interface MochaVisualProps {
   /** Key of the visual, e.g. "mediator" or "retry". */
@@ -88,6 +129,17 @@ export function MochaVisual({ name, caption }: MochaVisualProps) {
   if (!Visual) {
     throw new Error(
       `Unknown Mocha visual "${name}". Use one of: ${Object.keys(VISUALS).join(", ")}.`,
+    );
+  }
+
+  if (INTERACTIVE.has(name)) {
+    return (
+      <figure className="my-8">
+        <Visual />
+        <figcaption className="text-cc-ink-dim mt-3 text-center text-sm text-pretty">
+          {caption}
+        </figcaption>
+      </figure>
     );
   }
 

@@ -8,7 +8,6 @@ using GreenDonut.Data.Internal;
 using Microsoft.EntityFrameworkCore;
 using static GreenDonut.Data.Expressions.ExpressionHelpers;
 
-// ReSharper disable once CheckNamespace
 namespace GreenDonut.Data;
 
 /// <summary>
@@ -46,7 +45,12 @@ public static class PagingQueryableExtensions
         this IQueryable<T> source,
         PagingArguments arguments,
         CancellationToken cancellationToken = default)
-        => await source.ToPageAsync(arguments, includeTotalCount: arguments.IncludeTotalCount, cancellationToken);
+        => await source
+            .ToPageAsync(
+                arguments,
+                includeTotalCount: arguments.IncludeTotalCount,
+                cancellationToken)
+            .ConfigureAwait(false);
 
     /// <summary>
     /// Executes a query with paging and returns the selected page.
@@ -692,7 +696,9 @@ public static class PagingQueryableExtensions
 
         TryGetQueryInterceptor()?.OnBeforeExecute(query);
 
-        return await query.ToDictionaryAsync(t => t.Key, t => t.Count, cancellationToken);
+        return await query
+            .ToDictionaryAsync(t => t.Key, t => t.Count, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private static Expression<Func<IGrouping<TKey, TElement>, CountResult<TKey>>> GetOrCreateCountSelector<TElement, TKey>()

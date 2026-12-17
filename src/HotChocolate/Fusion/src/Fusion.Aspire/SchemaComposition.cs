@@ -56,9 +56,8 @@ internal class SchemaComposition(
             var compositionResources = @event.Model.GetGraphQLCompositionResources().ToList();
 
             ReportNitroConfigurationDiagnostics(@event.Model, compositionResources);
-            await AddNitroPortalUrlsAsync(
-                compositionResources,
-                beforeStartCancellationToken);
+            await AddNitroPortalUrlsAsync(compositionResources, beforeStartCancellationToken)
+                .ConfigureAwait(false);
 
             if (compositionResources.Count == 0)
             {
@@ -135,7 +134,9 @@ internal class SchemaComposition(
         {
             try
             {
-                var connection = await coordinator.ResolveConnectionAsync(logger, cancellationToken);
+                var connection = await coordinator
+                    .ResolveConnectionAsync(logger, cancellationToken)
+                    .ConfigureAwait(false);
                 portalUrl = NitroDefaults.CreatePortalUrl(connection.ApiUrl).OriginalString;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -232,7 +233,7 @@ internal class SchemaComposition(
         CancellationToken cancellationToken)
     {
         var outcome = SchemaCompositionOutcome.Failed;
-        await compositionGate.WaitAsync(cancellationToken);
+        await compositionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -245,15 +246,17 @@ internal class SchemaComposition(
             try
             {
                 var seed = await PrepareCompositionAsync(
-                    compositionResource,
-                    appModel,
-                    cancellationToken);
+                        compositionResource,
+                        appModel,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
                 outcome = await ComposeSchemaAsync(
-                    compositionResource,
-                    appModel,
-                    seed,
-                    cancellationToken);
+                        compositionResource,
+                        appModel,
+                        seed,
+                        cancellationToken)
+                    .ConfigureAwait(false);
                 if (outcome.Success)
                 {
                     failure = null;
@@ -319,9 +322,10 @@ internal class SchemaComposition(
         if (coordinator is null || apiId is null)
         {
             await WaitForSourceSchemaResourcesReadyAsync(
-                compositionResource,
-                appModel,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    cancellationToken)
+                .ConfigureAwait(false);
 
             return null;
         }
@@ -337,22 +341,23 @@ internal class SchemaComposition(
         try
         {
             await WaitForSourceSchemaResourcesReadyAsync(
-                compositionResource,
-                appModel,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch
         {
             // The gateway will not start, so its fusion configuration is not needed anymore.
             // The acquisition reports every failure as a result, so awaiting it here cannot
             // replace the failure of the wait.
-            await seedCancellation.CancelAsync();
-            await seedTask;
+            await seedCancellation.CancelAsync().ConfigureAwait(false);
+            await seedTask.ConfigureAwait(false);
 
             throw;
         }
 
-        var acquisition = await seedTask;
+        var acquisition = await seedTask.ConfigureAwait(false);
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -378,11 +383,9 @@ internal class SchemaComposition(
 
         try
         {
-            return await coordinator.AcquireSeedAsync(
-                compositionResource.Name,
-                apiId,
-                gatewayLogger,
-                cancellationToken);
+            return await coordinator
+                .AcquireSeedAsync(compositionResource.Name, apiId, gatewayLogger, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -426,7 +429,8 @@ internal class SchemaComposition(
 
             try
             {
-                await WaitForResourceHealthyAsync(referencedResource.Name, cancellationToken);
+                await WaitForResourceHealthyAsync(referencedResource.Name, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (DistributedApplicationException exception)
             {
@@ -520,15 +524,16 @@ internal class SchemaComposition(
         CancellationToken cancellationToken)
     {
         SchemaCompositionOutcome outcome;
-        await compositionGate.WaitAsync(cancellationToken);
+        await compositionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
             outcome = await RecomposeSchemaAsync(
-                compositionResource,
-                appModel,
-                downloadFreshSeed: false,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    downloadFreshSeed: false,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -559,7 +564,9 @@ internal class SchemaComposition(
         bool enteredCompositionGate;
         try
         {
-            enteredCompositionGate = await compositionGate.WaitAsync(0, cancellationToken);
+            enteredCompositionGate = await compositionGate
+                .WaitAsync(0, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -575,10 +582,11 @@ internal class SchemaComposition(
         try
         {
             outcome = await RecomposeSchemaAsync(
-                compositionResource,
-                appModel,
-                downloadFreshSeed: true,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    downloadFreshSeed: true,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -663,10 +671,11 @@ internal class SchemaComposition(
             if (downloadFreshSeed)
             {
                 adoption = await TryPrepareManualSeedAdoptionAsync(
-                    coordinator,
-                    compositionResource,
-                    apiId,
-                    cancellationToken);
+                        coordinator,
+                        compositionResource,
+                        apiId,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
             else
             {
@@ -694,10 +703,11 @@ internal class SchemaComposition(
         try
         {
             outcome = await ComposeSchemaAsync(
-                compositionResource,
-                appModel,
-                seed,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    seed,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch
         {
@@ -763,13 +773,15 @@ internal class SchemaComposition(
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(30));
 
-            var refresh = await coordinator.DownloadFreshSeedAsync(
-                compositionResource.Name,
-                apiId,
-                versionIdentity: "manual",
-                gatewayLogger,
-                suppressProviderLogs: false,
-                deadline.Token);
+            var refresh = await coordinator
+                .DownloadFreshSeedAsync(
+                    compositionResource.Name,
+                    apiId,
+                    versionIdentity: "manual",
+                    gatewayLogger,
+                    suppressProviderLogs: false,
+                    deadline.Token)
+                .ConfigureAwait(false);
 
             if (refresh.Candidate is { } downloaded
                 && coordinator.GetSeedSnapshot(compositionResource.Name) is { } current)
@@ -853,10 +865,11 @@ internal class SchemaComposition(
         try
         {
             outcome = await ComposeSchemaAsync(
-                compositionResource,
-                appModel,
-                adoption.Current.Seed,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    adoption.Current.Seed,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -929,9 +942,10 @@ internal class SchemaComposition(
         try
         {
             var sourceSchemas = await DiscoverReferencedSourceSchemasAsync(
-                compositionResource,
-                appModel,
-                cancellationToken);
+                    compositionResource,
+                    appModel,
+                    cancellationToken)
+                .ConfigureAwait(false);
 
             if (sourceSchemas.Count == 0)
             {
@@ -949,19 +963,28 @@ internal class SchemaComposition(
 
             try
             {
-                var gatewayDirectory = GetProjectPath(compositionResource)!;
-                var archivePath = IOPath.Combine(IOPath.GetDirectoryName(gatewayDirectory)!, settings.OutputFileName);
+                var gatewayDirectory = GetProjectDirectory(compositionResource);
+                if (string.IsNullOrEmpty(gatewayDirectory))
+                {
+                    compositionLogger.LogError(
+                        "Could not determine the project directory for gateway {ResourceName}.",
+                        compositionResource.Name);
+                    return SchemaCompositionOutcome.Failed;
+                }
+
+                var archivePath = IOPath.Combine(gatewayDirectory, settings.OutputFileName);
                 return await ComposeSchemaAsync(
-                    compositionResource.Name,
-                    archivePath,
-                    seed,
-                    sourceSchemas,
-                    settings,
-                    compositionLogger,
-                    nitroOptions.Coordinator is not null
-                        && compositionResource.GetNitroApiId() is not null
-                        && !settings.Settings.DisableSchemaValidation,
-                    cancellationToken);
+                        compositionResource.Name,
+                        archivePath,
+                        seed,
+                        sourceSchemas,
+                        settings,
+                        compositionLogger,
+                        nitroOptions.Coordinator is not null
+                            && compositionResource.GetNitroApiId() is not null
+                            && !settings.Settings.DisableSchemaValidation,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -1013,7 +1036,10 @@ internal class SchemaComposition(
                     continue;
                 }
 
-                var schemaInfo = await GetSourceSchemaInfoAsync(referencedResource, cancellationToken);
+                var schemaInfo = await GetSourceSchemaInfoAsync(
+                        referencedResource,
+                        cancellationToken)
+                    .ConfigureAwait(false);
                 if (schemaInfo is null)
                 {
                     // Composing without this source would either drop it from the composed
@@ -1046,10 +1072,6 @@ internal class SchemaComposition(
         return sourceSchemas;
     }
 
-    [SuppressMessage(
-        "Trimming",
-        "IL2075:\'this\' argument does not satisfy \'DynamicallyAccessedMembersAttribute\' "
-        + "in call to target method. The return value of the source method does not have matching annotations.")]
     [SuppressMessage("ReSharper", "UnusedVariable")]
     internal static List<IResourceWithEndpoints> GetReferencedResources(
         IResourceWithEndpoints compositionResource,
@@ -1094,10 +1116,18 @@ internal class SchemaComposition(
         switch (sourceSchemaSettings.Location)
         {
             case SourceSchemaLocationType.SchemaEndpoint:
-                return await GetSourceSchemaFromEndpointAsync(resource, sourceSchemaSettings, cancellationToken);
+                return await GetSourceSchemaFromEndpointAsync(
+                        resource,
+                        sourceSchemaSettings,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             case SourceSchemaLocationType.ProjectDirectory:
-                return await GetSourceSchemaFromFileAsync(resource, sourceSchemaSettings, cancellationToken);
+                return await GetSourceSchemaFromFileAsync(
+                        resource,
+                        sourceSchemaSettings,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             default:
                 logger.LogWarning(
@@ -1115,9 +1145,10 @@ internal class SchemaComposition(
     {
         // For endpoint schemas, look for "schema-settings.json" in the project directory.
         var schemaSettings = await GetSourceSchemaSettingsAsync(
-            resource,
-            "schema-settings.json",
-            cancellationToken);
+                resource,
+                "schema-settings.json",
+                cancellationToken)
+            .ConfigureAwait(false);
         if (schemaSettings == null)
         {
             logger.LogWarning("Could not find schema-settings.json for {ResourceName}", resource.Name);
@@ -1151,10 +1182,11 @@ internal class SchemaComposition(
             }
 
             var schemaText = await FetchSchemaFromEndpointAsync(
-                endpointConfiguration.SourceSchemaName,
-                schemaUrl,
-                endpointConfiguration.Protocol,
-                cancellationToken);
+                    endpointConfiguration.SourceSchemaName,
+                    schemaUrl,
+                    endpointConfiguration.Protocol,
+                    cancellationToken)
+                .ConfigureAwait(false);
             if (schemaText == null)
             {
                 return null;
@@ -1289,7 +1321,11 @@ internal class SchemaComposition(
             return null;
         }
 
-        var schemaFromFile = await ReadSchemaFromProjectDirectoryAsync(resource, schemaPath, cancellationToken);
+        var schemaFromFile = await ReadSchemaFromProjectDirectoryAsync(
+                resource,
+                schemaPath,
+                cancellationToken)
+            .ConfigureAwait(false);
         if (schemaFromFile is not { } schemaFiles)
         {
             return null;
@@ -1299,7 +1335,11 @@ internal class SchemaComposition(
         // e.g., "foo.graphql" -> "foo-settings.json"
         var settingsFileName = $"{IOPath.GetFileNameWithoutExtension(schemaPath)}-settings.json";
 
-        var schemaSettings = await GetSourceSchemaSettingsAsync(resource, settingsFileName, cancellationToken);
+        var schemaSettings = await GetSourceSchemaSettingsAsync(
+                resource,
+                settingsFileName,
+                cancellationToken)
+            .ConfigureAwait(false);
         if (schemaSettings == null)
         {
             return null;
@@ -1341,7 +1381,9 @@ internal class SchemaComposition(
                 return null;
             }
 
-            var settingsJson = await File.ReadAllTextAsync(settingsFile, cancellationToken);
+            var settingsJson = await File
+                .ReadAllTextAsync(settingsFile, cancellationToken)
+                .ConfigureAwait(false);
             return JsonDocument.Parse(settingsJson);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1373,13 +1415,14 @@ internal class SchemaComposition(
         };
 
         return await FetchSchemaFromEndpointAsync(
-            sourceSchemaName,
-            endpoint,
-            protocol,
-            httpClient,
-            FetchMaxRetries,
-            s_fetchRetryDelay,
-            cancellationToken);
+                sourceSchemaName,
+                endpoint,
+                protocol,
+                httpClient,
+                FetchMaxRetries,
+                s_fetchRetryDelay,
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     internal async Task<string?> FetchSchemaFromEndpointAsync(
@@ -1405,18 +1448,14 @@ internal class SchemaComposition(
             {
                 if (protocol is SchemaEndpointProtocol.ApolloFederation)
                 {
-                    return await ApolloFederationSchemaFetcher.FetchAsync(
-                        httpClient,
-                        sourceSchemaName,
-                        endpoint,
-                        cancellationToken);
+                    return await ApolloFederationSchemaFetcher
+                        .FetchAsync(httpClient, sourceSchemaName, endpoint, cancellationToken)
+                        .ConfigureAwait(false);
                 }
 
-                return await DefaultSchemaFetcher.FetchAsync(
-                    httpClient,
-                    sourceSchemaName,
-                    endpoint,
-                    cancellationToken);
+                return await DefaultSchemaFetcher
+                    .FetchAsync(httpClient, sourceSchemaName, endpoint, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -1467,7 +1506,7 @@ internal class SchemaComposition(
 
             if (i + 1 < maxRetries)
             {
-                await Task.Delay(retryDelay, cancellationToken);
+                await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -1502,7 +1541,9 @@ internal class SchemaComposition(
                 return null;
             }
 
-            var schemaText = await File.ReadAllTextAsync(schemaFile, cancellationToken);
+            var schemaText = await File
+                .ReadAllTextAsync(schemaFile, cancellationToken)
+                .ConfigureAwait(false);
 
             var extensionsFile = IOPath.Combine(
                 IOPath.GetDirectoryName(schemaFile)!,
@@ -1513,7 +1554,9 @@ internal class SchemaComposition(
             string? extensionsText = null;
             if (File.Exists(extensionsFile))
             {
-                extensionsText = await File.ReadAllTextAsync(extensionsFile, cancellationToken);
+                extensionsText = await File
+                    .ReadAllTextAsync(extensionsFile, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             return (schemaText, extensionsText);
@@ -1541,48 +1584,13 @@ internal class SchemaComposition(
             return directoryAnnotation.Directory;
         }
 
-        return GetProjectPath(resource) is { } projectPath
+        return GetProjectDirectory(resource);
+    }
+
+    private static string? GetProjectDirectory(IResource resource)
+        => resource.Annotations.OfType<IProjectMetadata>().FirstOrDefault()?.ProjectPath is { } projectPath
             ? IOPath.GetDirectoryName(projectPath)
             : null;
-    }
-
-    [SuppressMessage(
-        "Trimming",
-        "IL2075:\'this\' argument does not satisfy \'DynamicallyAccessedMembersAttribute\' "
-        + "in call to target method. The return value of the source method does not have matching annotations.")]
-    private string? GetProjectPath(IResourceWithEndpoints resource)
-    {
-        // Check if this is a ProjectResource
-        if (resource is not ProjectResource projectResource)
-        {
-            return null;
-        }
-
-        // Get the project metadata from the ProjectResource
-        // The metadata is typically stored as an annotation or property
-        var metadataAnnotation = projectResource.Annotations
-            .FirstOrDefault(a => a.GetType().GetInterfaces().Contains(typeof(IProjectMetadata)));
-
-        if (metadataAnnotation is IProjectMetadata projectMetadata)
-        {
-            return projectMetadata.ProjectPath;
-        }
-
-        // Alternative approach: look for the metadata in the resource's type or properties
-        // Sometimes the metadata might be accessible through reflection on the resource itself
-        var metadataProperty = projectResource.GetType()
-            .GetProperties()
-            .FirstOrDefault(p => p.PropertyType.GetInterfaces().Contains(typeof(IProjectMetadata)));
-
-        if (metadataProperty != null)
-        {
-            var metadata = metadataProperty.GetValue(projectResource) as IProjectMetadata;
-            return metadata?.ProjectPath;
-        }
-
-        logger.LogWarning("Could not find project metadata for resource {ResourceName}", resource.Name);
-        return null;
-    }
 
     private async Task<SchemaCompositionOutcome> ComposeSchemaAsync(
         string gatewayName,
@@ -1606,34 +1614,38 @@ internal class SchemaComposition(
                 File.Copy(archivePath, tempArchivePath);
             }
 
-            if (await AspireCompositionHelper.TryComposeAsync(
-                tempArchivePath,
-                seed?.FilePath,
-                [.. sourceSchemas],
-                settings.Settings,
-                seed?.Stage,
-                compositionLogger,
-                cancellationToken))
+            if (await AspireCompositionHelper
+                .TryComposeAsync(
+                    tempArchivePath,
+                    seed?.FilePath,
+                    [.. sourceSchemas],
+                    settings.Settings,
+                    seed?.Stage,
+                    compositionLogger,
+                    cancellationToken)
+                .ConfigureAwait(false))
             {
                 if (seed is not null)
                 {
                     await LogSeedVintageAsync(
-                        gatewayName,
-                        tempArchivePath,
-                        seed,
-                        sourceSchemas,
-                        compositionLogger,
-                        cancellationToken);
+                            gatewayName,
+                            tempArchivePath,
+                            seed,
+                            sourceSchemas,
+                            compositionLogger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
                 }
 
                 // The gateway keeps read handles on the archive while it is running, which can
                 // surface as a transient IOException when the archive is replaced.
                 await CopyArchiveWithRetryAsync(
-                    () => File.Copy(tempArchivePath, archivePath, true),
-                    archivePath,
-                    ArchiveCopyMaxAttempts,
-                    s_archiveCopyRetryDelay,
-                    cancellationToken);
+                        () => File.Copy(tempArchivePath, archivePath, true),
+                        archivePath,
+                        ArchiveCopyMaxAttempts,
+                        s_archiveCopyRetryDelay,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
                 byte[]? gatewaySchema = null;
                 if (captureGatewaySchema)
@@ -1641,8 +1653,9 @@ internal class SchemaComposition(
                     try
                     {
                         gatewaySchema = await ReadGatewaySchemaAsync(
-                            tempArchivePath,
-                            cancellationToken);
+                                tempArchivePath,
+                                cancellationToken)
+                            .ConfigureAwait(false);
                     }
                     catch (Exception exception)
                     {
@@ -1673,9 +1686,11 @@ internal class SchemaComposition(
         CancellationToken cancellationToken)
     {
         using var archive = FusionArchive.Open(archivePath);
-        using var configuration = await archive.TryGetGatewayConfigurationAsync(
-            WellKnownVersions.LatestGatewayFormatVersion,
-            cancellationToken);
+        using var configuration = await archive
+            .TryGetGatewayConfigurationAsync(
+                WellKnownVersions.LatestGatewayFormatVersion,
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (configuration is null)
         {
@@ -1683,9 +1698,12 @@ internal class SchemaComposition(
                 "The composed archive does not contain a supported gateway schema.");
         }
 
-        await using var schema = await configuration.OpenReadSchemaAsync(cancellationToken);
+        var schema = await configuration
+            .OpenReadSchemaAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using var schemaDisposal = schema.ConfigureAwait(false);
         var buffer = GC.AllocateUninitializedArray<byte>(checked((int)schema.Length));
-        await schema.ReadExactlyAsync(buffer, cancellationToken);
+        await schema.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
         return buffer;
     }
 
@@ -1703,9 +1721,10 @@ internal class SchemaComposition(
         CancellationToken cancellationToken)
     {
         var externalSourceSchemas = await DescribeExternalSourceSchemasAsync(
-            archivePath,
-            [.. localSourceSchemas.Select(sourceSchema => sourceSchema.Name)],
-            cancellationToken);
+                archivePath,
+                [.. localSourceSchemas.Select(sourceSchema => sourceSchema.Name)],
+                cancellationToken)
+            .ConfigureAwait(false);
         var downloadedAt = seed.DownloadedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss") + "Z";
 
         if (seed.IsFresh)
@@ -1744,9 +1763,11 @@ internal class SchemaComposition(
         CancellationToken cancellationToken)
     {
         using var archive = FusionArchive.Open(archivePath);
-        using var configuration = await archive.TryGetGatewayConfigurationAsync(
-            WellKnownVersions.LatestGatewayFormatVersion,
-            cancellationToken);
+        using var configuration = await archive
+            .TryGetGatewayConfigurationAsync(
+                WellKnownVersions.LatestGatewayFormatVersion,
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (configuration is null
             || !configuration.Settings.RootElement.TryGetProperty(
@@ -1821,7 +1842,7 @@ internal class SchemaComposition(
                     maxAttempts);
             }
 
-            await Task.Delay(retryDelay, cancellationToken);
+            await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
         }
     }
 

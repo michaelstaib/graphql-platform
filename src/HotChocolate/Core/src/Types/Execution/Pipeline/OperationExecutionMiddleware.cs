@@ -125,24 +125,31 @@ internal sealed class OperationExecutionMiddleware
 
         try
         {
-            for (var variableIndex = 0; variableIndex < variableSets.Length; variableIndex++)
+            var firstOwner = _contextFactory.Create();
+            operationContextBuffer[0] = firstOwner;
+            var first = firstOwner.OperationContext;
+
+            first.Initialize(
+                context,
+                context.RequestServices,
+                batchDispatcher,
+                operation,
+                variableSets[0],
+                rootValue,
+                () => queryRoot,
+                0);
+
+            // the further variable sets share the request state of the first one.
+            for (var variableIndex = 1; variableIndex < variableSets.Length; variableIndex++)
             {
-                Initialize(
-                    context,
-                    batchDispatcher,
-                    operation,
-                    rootValue,
-                    queryRoot,
-                    operationContextBuffer.AsSpan(0, variableSets.Length),
-                    variableSets[variableIndex],
-                    variableIndex,
-                    _contextFactory);
+                var contextOwner = _contextFactory.Create();
+                operationContextBuffer[variableIndex] = contextOwner;
+                contextOwner.OperationContext.InitializeFrom(first, variableSets[variableIndex], variableIndex);
             }
 
-            await _queryExecutor.ExecuteBatchAsync(
-                operationContextBuffer,
-                resultBuffer,
-                variableSets.Length);
+            await _queryExecutor
+                .ExecuteBatchAsync(operationContextBuffer, resultBuffer, variableSets.Length)
+                .ConfigureAwait(false);
 
             // Incremental batch items return response streams that are consumed after the request
             // pipeline has completed. We transfer ownership of each streamed item's operation
@@ -182,33 +189,6 @@ internal sealed class OperationExecutionMiddleware
         finally
         {
             ReleaseResources(ref operationContextBuffer, resultBuffer, variableSets.Length);
-        }
-
-        static void Initialize(
-            RequestContext context,
-            IBatchDispatcher batchDispatcher,
-            Operation operation,
-            object? rootValue,
-            object? queryRoot,
-            Span<OperationContextOwner> operationContexts,
-            IVariableValueCollection variables,
-            int variableIndex,
-            IFactory<OperationContextOwner> operationContextFactory)
-        {
-            var operationContextOwner = operationContextFactory.Create();
-            var operationContext = operationContextOwner.OperationContext;
-
-            operationContext.Initialize(
-                context,
-                context.RequestServices,
-                batchDispatcher,
-                operation,
-                variables,
-                rootValue,
-                () => queryRoot,
-                variableIndex);
-
-            operationContexts[variableIndex] = operationContextOwner;
         }
 
         static void TransferStreamedContextOwnership(
@@ -269,7 +249,7 @@ internal sealed class OperationExecutionMiddleware
         }
     }
 
-    private async Task<IExecutionResult> ExecuteQueryOrMutationAsync(
+    private async ValueTask<IExecutionResult> ExecuteQueryOrMutationAsync(
         RequestContext context,
         IBatchDispatcher batchDispatcher,
         Operation operation,

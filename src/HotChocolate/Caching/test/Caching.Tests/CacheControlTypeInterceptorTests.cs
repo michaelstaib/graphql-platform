@@ -33,12 +33,13 @@ public class CacheControlTypeInterceptorTests
     {
         await new ServiceCollection()
             .AddGraphQL()
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field1: String
                     field2: String @cacheControl(maxAge: 200)
                 }
-            ")
+                """)
             .UseField(_ => _)
             .AddCacheControl()
             .ModifyCacheControlOptions(o => o.DefaultMaxAge = 100)
@@ -51,12 +52,13 @@ public class CacheControlTypeInterceptorTests
     {
         await new ServiceCollection()
             .AddGraphQL()
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field1: String
                     field2: String @cacheControl(maxAge: 200, scope: PUBLIC)
                 }
-            ")
+                """)
             .UseField(_ => _)
             .AddCacheControl()
             .ModifyCacheControlOptions(o => o.DefaultScope = CacheControlScope.Private)
@@ -69,12 +71,13 @@ public class CacheControlTypeInterceptorTests
     {
         await new ServiceCollection()
             .AddGraphQL()
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field1: String
                     field2: String @cacheControl(maxAge: 200)
                 }
-            ")
+                """)
             .UseField(_ => _)
             .AddCacheControl()
             .ModifyCacheControlOptions(o => o.ApplyDefaults = false)
@@ -87,12 +90,13 @@ public class CacheControlTypeInterceptorTests
     {
         await new ServiceCollection()
             .AddGraphQL()
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field1: String
                     field2: String @cacheControl(maxAge: 200)
                 }
-            ")
+                """)
             .UseField(_ => _)
             .AddCacheControl()
             .ModifyCacheControlOptions(o => o.Enable = false)
@@ -216,11 +220,12 @@ public class CacheControlTypeInterceptorTests
     public void NegativeMaxAge()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: String @cacheControl(maxAge: -10)
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -229,7 +234,8 @@ public class CacheControlTypeInterceptorTests
     public void MaxAgeAndInheritMaxAgeOnSameField()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: NestedType
                 }
@@ -237,7 +243,7 @@ public class CacheControlTypeInterceptorTests
                 type NestedType {
                     field: String @cacheControl(maxAge: 10 inheritMaxAge: true)
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -246,7 +252,8 @@ public class CacheControlTypeInterceptorTests
     public void SharedMaxAgeAndInheritMaxAgeOnSameField()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: NestedType
                 }
@@ -254,7 +261,7 @@ public class CacheControlTypeInterceptorTests
                 type NestedType {
                     field: String @cacheControl(sharedMaxAge: 10 inheritMaxAge: true)
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -263,7 +270,8 @@ public class CacheControlTypeInterceptorTests
     public void CacheControlOnInterfaceField()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: Interface!
                 }
@@ -275,7 +283,7 @@ public class CacheControlTypeInterceptorTests
                 type Object implements Interface {
                     field: String
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -284,7 +292,8 @@ public class CacheControlTypeInterceptorTests
     public void InheritMaxAgeOnObjectType()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: ObjectType
                 }
@@ -292,7 +301,7 @@ public class CacheControlTypeInterceptorTests
                 type ObjectType @cacheControl(inheritMaxAge: true) {
                     field: String
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -301,7 +310,8 @@ public class CacheControlTypeInterceptorTests
     public void InheritMaxAgeOnInterfaceType()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: InterfaceType
                 }
@@ -313,7 +323,7 @@ public class CacheControlTypeInterceptorTests
                 type ObjectType {
                     field: String
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -322,7 +332,8 @@ public class CacheControlTypeInterceptorTests
     public void InheritMaxAgeOnUnionType()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: UnionType
                 }
@@ -332,7 +343,7 @@ public class CacheControlTypeInterceptorTests
                 type ObjectType {
                     field: String
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }
@@ -341,11 +352,12 @@ public class CacheControlTypeInterceptorTests
     public void InheritMaxAgeOnQueryTypeField()
     {
         ExpectErrors(builder => builder
-            .AddDocumentFromString(@"
+            .AddDocumentFromString(
+                """
                 type Query {
                     field: String @cacheControl(inheritMaxAge: true)
                 }
-            ")
+                """)
             .Use(_ => _ => default)
             .AddCacheControl());
     }

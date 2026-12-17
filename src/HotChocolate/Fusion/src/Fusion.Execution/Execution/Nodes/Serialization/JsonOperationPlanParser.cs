@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.Execution;
+using HotChocolate.Fusion.Execution.ApolloFederation;
 using HotChocolate.Fusion.Language;
 using HotChocolate.Fusion.Planning;
 using HotChocolate.Fusion.Policies;
@@ -19,7 +20,11 @@ namespace HotChocolate.Fusion.Execution.Nodes.Serialization;
 /// object, including the original GraphQL operation, every execution node, the
 /// dependency graph that connects them, and the policy plan.
 /// </summary>
+#if NITRO
+public sealed partial class JsonOperationPlanParser : OperationPlanParser
+#else
 public sealed class JsonOperationPlanParser : OperationPlanParser
+#endif
 {
     private readonly OperationCompiler _operationCompiler;
     private readonly IPolicyResolver _policyResolver;
@@ -261,6 +266,40 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
         return selection;
     }
 
+    private static ImmutableArray<RequirementContextRoot> ParseContextRoots(JsonElement requirementElement)
+    {
+        if (!requirementElement.TryGetProperty("contextRoots", out var contextRootsElement))
+        {
+            return [];
+        }
+
+        var builder = ImmutableArray.CreateBuilder<RequirementContextRoot>();
+
+        foreach (var contextRootElement in contextRootsElement.EnumerateArray())
+        {
+            var typeNames = ImmutableArray<string>.Empty;
+
+            if (contextRootElement.TryGetProperty("types", out var typesElement))
+            {
+                var typeNamesBuilder = ImmutableArray.CreateBuilder<string>();
+
+                foreach (var typeElement in typesElement.EnumerateArray())
+                {
+                    typeNamesBuilder.Add(typeElement.GetString()!);
+                }
+
+                typeNames = typeNamesBuilder.ToImmutable();
+            }
+
+            builder.Add(new RequirementContextRoot(
+                contextRootElement.GetProperty("name").GetString()!,
+                SelectionPath.Parse(contextRootElement.GetProperty("path").GetString()!),
+                typeNames));
+        }
+
+        return builder.ToImmutable();
+    }
+
     private static ImmutableArray<DeliveryGroup> ParseDeliveryGroups(
         JsonElement deliveryGroupsElement,
         Dictionary<int, DeliveryGroup> deliveryGroupMap)
@@ -374,6 +413,7 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
                         requirementTypeNode,
                         SelectionPath.Parse(requirementPath),
                         FieldSelectionMapParser.Parse(selectionMap),
+                        ParseContextRoots(requirementElement),
                         internalAlias));
                 }
 
@@ -430,41 +470,7 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
 
         foreach (var nodeElement in nodesElement.EnumerateArray())
         {
-            var nodeType = nodeElement.GetProperty("type").GetString();
-            var id = nodeElement.GetProperty("id").GetInt32();
-
-            var schema = _operationCompiler.Schema;
-
-            switch (nodeType)
-            {
-                case "Operation":
-                    parsedNodes.Add(ParseOperationNodeInfo(nodeElement, id, schema));
-                    break;
-
-                case "OperationBatch":
-                    parsedNodes.Add(ParseOperationBatchNodeInfo(nodeElement, id, schema));
-                    break;
-
-                case "ApolloOperation":
-                case "ApolloOperationBatch":
-                    parsedNodes.Add(ParseApolloOperationNodeInfo(nodeElement, id, schema));
-                    break;
-
-                case "EventStream":
-                    parsedNodes.Add(ParseEventStreamNodeInfo(nodeElement, id, schema));
-                    break;
-
-                case "Introspection":
-                    parsedNodes.Add(ParseIntrospectionNodeInfo(nodeElement, id, operation));
-                    break;
-
-                case "Node":
-                    parsedNodes.Add(ParseNodeFieldNodeInfo(nodeElement, id, operation));
-                    break;
-
-                default:
-                    throw new NotSupportedException($"Unsupported node type: {nodeType}");
-            }
+            parsedNodes.Add(ParseNodeInfo(nodeElement, operation));
         }
 
         // Phase 2: Separate operations that share a batching group identifier
@@ -763,6 +769,26 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
 
         return [.. nodeMap.Values.OrderBy(t => t.Id)];
     }
+
+#if !NITRO
+    private ParsedNodeInfo ParseNodeInfo(JsonElement nodeElement, Operation operation)
+    {
+        var nodeType = nodeElement.GetProperty("type").GetString();
+        var id = nodeElement.GetProperty("id").GetInt32();
+        var schema = _operationCompiler.Schema;
+
+        return nodeType switch
+        {
+            "Operation" => ParseOperationNodeInfo(nodeElement, id, schema),
+            "OperationBatch" => ParseOperationBatchNodeInfo(nodeElement, id, schema),
+            "ApolloOperation" or "ApolloOperationBatch" => ParseApolloOperationNodeInfo(nodeElement, id, schema),
+            "EventStream" => ParseEventStreamNodeInfo(nodeElement, id, schema),
+            "Introspection" => ParseIntrospectionNodeInfo(nodeElement, id, operation),
+            "Node" => ParseNodeFieldNodeInfo(nodeElement, id, operation),
+            _ => throw new NotSupportedException($"Unsupported node type: {nodeType}")
+        };
+    }
+#endif
 
     private static ParsedOperationNodeInfo ParseOperationNodeInfo(
         JsonElement nodeElement, int id, FusionSchemaDefinition schema)
@@ -1107,6 +1133,7 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
                     requirementTypeNode,
                     SelectionPath.Parse(requirementPath),
                     FieldSelectionMapParser.Parse(selectionMap),
+                    ParseContextRoots(requirementElement),
                     internalAlias));
             }
         }
@@ -1423,6 +1450,7 @@ public sealed class JsonOperationPlanParser : OperationPlanParser
                 OperationSource,
                 Utf8GraphQLOperationParser.Parse(OperationSource.Value, ParserOptions.Trusted),
                 EntityTypeName,
+                LookupEntityQueryRewriter.GetRepresentationsVariableName(OperationSource),
                 RepresentationShape: default);
 
         public override OperationDefinition ToOperationDefinition()

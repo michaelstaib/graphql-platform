@@ -113,7 +113,8 @@ internal sealed class ExecutionResultSnapshotValueFormatter
             }
         }
 
-        await using var writer = new Utf8JsonWriter(snapshot, IndentedWriterOptions);
+        var writer = new Utf8JsonWriter(snapshot, IndentedWriterOptions);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         WriteEnvelope(writer, accumulator);
         writer.Flush();
         snapshot.AppendLine();

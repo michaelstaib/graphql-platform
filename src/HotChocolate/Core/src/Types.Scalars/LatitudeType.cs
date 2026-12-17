@@ -9,14 +9,14 @@ using static System.Math;
 namespace HotChocolate.Types;
 
 /// <summary>
-/// The `LatitudeType` scalar represents a valid decimal degrees latitude number.
+/// The <c>LatitudeType</c> scalar represents a valid decimal degrees latitude number.
 /// <a href="https://en.wikipedia.org/wiki/Latitude">Read More</a>
 /// </summary>
 public partial class LatitudeType : ScalarType<double, StringValueNode>
 {
     private const string SexagesimalRegex =
         @"^([0-9]{1,3})°\s*([0-9]{1,3}(?:\.(?:[0-9]{1,}))?)['′]\s*(([0-9]{1,3}"
-        + @"(\.([0-9]{1,}))?)[""″]\s*)?([NEOSW]?)\z";
+        + """(\.([0-9]{1,}))?)["″]\s*)?([NEOSW]?)\z""";
 
     internal static Regex ValidationPattern { get; } = ValidationPatternRegex();
 

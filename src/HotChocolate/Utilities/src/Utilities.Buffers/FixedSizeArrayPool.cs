@@ -173,9 +173,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
             try
             {
-#pragma warning disable IDE0370 // Remove unnecessary suppression -- Required for netstandard2.0.
                 return new Timer(static b => ((Bucket)b!).Trim(), bucket, trimInterval, trimInterval);
-#pragma warning restore IDE0370 // Remove unnecessary suppression
             }
             finally
             {
