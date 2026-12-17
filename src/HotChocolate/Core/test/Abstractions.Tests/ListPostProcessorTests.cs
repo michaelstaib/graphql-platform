@@ -46,7 +46,7 @@ public static class ListPostProcessorTests
             TestContext.Current.CancellationToken);
 
         // assert
-        Assert.Equal(new List<int> { 1, 2, 3 }, Assert.IsType<List<int>>(completed));
+        Assert.Equal([1, 2, 3], Assert.IsType<List<int>>(completed));
     }
 
     [Fact]

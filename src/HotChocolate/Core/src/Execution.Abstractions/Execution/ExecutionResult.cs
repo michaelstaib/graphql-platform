@@ -133,6 +133,8 @@ public abstract class ExecutionResult : IExecutionResult
             {
                 entries.AsSpan(0, length).Clear();
                 s_cleanUpTaskPool.Return(entries);
+                _cleanUpTasks = [];
+                _cleanupTasksLength = 0;
             }
 
             _cleanUpTasks = [];

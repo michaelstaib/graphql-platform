@@ -1,12 +1,15 @@
 #nullable disable
 
+using System.Buffers;
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using HotChocolate.Execution.Relay;
 using HotChocolate.Language;
 using HotChocolate.Properties;
 using HotChocolate.Types;
 using HotChocolate.Types.Descriptors;
+using HotChocolate.Types.Relay;
 using static HotChocolate.Properties.TypeResources;
 
 namespace HotChocolate.Utilities;
@@ -542,6 +545,27 @@ internal static class ThrowHelper
 
     public static InvalidOperationException FieldBase_Sealed()
         => new(ThrowHelper_FieldBase_Sealed);
+
+    public static IdSerializationException LegacyNodeIdSerializer_IdTooLong(string formattedId)
+        => new(IdSerializer_UnableToDecode, OperationStatus.InvalidData, formattedId);
+
+    public static GraphQLException GlobalIdInputValueFormatter_TypeNameMismatch(
+        string typeName,
+        string expectedTypeName)
+    {
+        var shortenedTypeName = NodeIdErrorHelper.ShortenReportedValue(typeName);
+
+        return new GraphQLException(
+            ErrorBuilder.New()
+                .SetMessage(
+                    "The node id type name `{0}` does not match the expected type name `{1}`.",
+                    shortenedTypeName,
+                    expectedTypeName)
+                .SetCode(ErrorCodes.Execution.NodeIdTypeMismatch)
+                .SetExtension(nameof(typeName), shortenedTypeName)
+                .SetExtension(nameof(expectedTypeName), expectedTypeName)
+                .Build());
+    }
 
     public static InvalidOperationException NodeResolver_ArgumentTypeMissing()
         => new(ThrowHelper_NodeResolver_ArgumentTypeMissing);

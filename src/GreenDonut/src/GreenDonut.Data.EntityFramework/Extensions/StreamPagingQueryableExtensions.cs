@@ -893,7 +893,7 @@ public static class StreamPagingQueryableExtensions
         {
             await DisposeLifetimeAsync(lifetime).ConfigureAwait(false);
 
-            return new Dictionary<TKey, StreamPage<TValue>>();
+            return [];
         }
 
         Dictionary<TKey, int>? counts = null;
@@ -994,7 +994,7 @@ public static class StreamPagingQueryableExtensions
 
         if (pump is null)
         {
-            return new Dictionary<TKey, StreamPage<TValue>>();
+            return [];
         }
 
         // Decides a relative or end-cursor key's empty status up front from the fetched counts,

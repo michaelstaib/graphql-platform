@@ -117,7 +117,7 @@ internal sealed class DeferUsageRegistry
         }
 
         var set = AddSet(sorted.ToArray());
-        (_setLookup ??= new(DeferUsageSetComparer.Instance)).Add(set, set);
+        (_setLookup ??= [with(DeferUsageSetComparer.Instance)]).Add(set, set);
         return set;
 #else
         var candidate = new DeferUsageSet(sorted.ToArray(), _sets.Length);

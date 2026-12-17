@@ -55,7 +55,7 @@ public static class ArgumentCoercionHelper
 
         // if there are arguments that have variables and need variable replacement we will
         // rewrite the arguments that need variable replacement.
-        Dictionary<string, ArgumentValue> args = new(StringComparer.Ordinal);
+        Dictionary<string, ArgumentValue> args = [with(StringComparer.Ordinal)];
         CoerceArguments(arguments, resolverContext.Variables, args);
         coercedArgs = args;
         return true;
@@ -85,7 +85,8 @@ public static class ArgumentCoercionHelper
                     argument.ValueLiteral!,
                     argument.Type,
                     argument.DefaultValue,
-                    variableValues);
+                    variableValues,
+                    arguments.MaxAllowedRepeatedVariableNodes);
                 var isDefaultValue = argument.IsDefaultValue
                     || VariableRewriter.IsUnsetVariable(argument.ValueLiteral!, variableValues);
 

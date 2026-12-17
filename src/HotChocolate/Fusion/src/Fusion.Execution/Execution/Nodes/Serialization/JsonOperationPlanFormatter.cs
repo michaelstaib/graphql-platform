@@ -24,12 +24,16 @@ namespace HotChocolate.Fusion.Execution.Nodes.Serialization;
 /// Optional <see cref="JsonWriterOptions"/> to control JSON formatting.
 /// Defaults to compact (non-indented) output with relaxed encoding.
 /// </param>
+#if NITRO
+public sealed partial class JsonOperationPlanFormatter(JsonWriterOptions? options = null) : OperationPlanFormatter
+#else
 public sealed class JsonOperationPlanFormatter(JsonWriterOptions? options = null) : OperationPlanFormatter
+#endif
 {
     /// <summary>
     /// The version of the operation plan JSON format written by this formatter.
     /// </summary>
-    private const string FormatVersion = "1.4.0";
+    private const string FormatVersion = "1.5.0";
 
     private readonly JsonWriterOptions _writerOptions = options ?? new JsonWriterOptions
     {
@@ -150,6 +154,7 @@ public sealed class JsonOperationPlanFormatter(JsonWriterOptions? options = null
         jsonWriter.WriteEndObject();
     }
 
+#if !NITRO
     private static void WriteNodes(
         JsonWriter jsonWriter,
         Operation operation,
@@ -197,6 +202,7 @@ public sealed class JsonOperationPlanFormatter(JsonWriterOptions? options = null
 
         jsonWriter.WriteEndArray();
     }
+#endif
 
     private static void WriteDeliveryGroups(
         JsonWriter jsonWriter,
@@ -480,7 +486,46 @@ public sealed class JsonOperationPlanFormatter(JsonWriterOptions? options = null
         }
 
         jsonWriter.WritePropertyName("selectionMap");
-        jsonWriter.WriteStringValue(requirement.Map.ToString());
+        jsonWriter.WriteStringValue(FormatSelectionMap(requirement.Map));
+
+        if (!requirement.ContextRoots.IsDefaultOrEmpty)
+        {
+            jsonWriter.WritePropertyName("contextRoots");
+            jsonWriter.WriteStartArray();
+
+            foreach (var contextRoot in requirement.ContextRoots)
+            {
+                WriteContextRoot(jsonWriter, contextRoot);
+            }
+
+            jsonWriter.WriteEndArray();
+        }
+
+        jsonWriter.WriteEndObject();
+    }
+
+    private static void WriteContextRoot(JsonWriter jsonWriter, RequirementContextRoot contextRoot)
+    {
+        jsonWriter.WriteStartObject();
+
+        jsonWriter.WritePropertyName("name");
+        jsonWriter.WriteStringValue(contextRoot.Name);
+
+        jsonWriter.WritePropertyName("path");
+        jsonWriter.WriteStringValue(contextRoot.Path.ToString());
+
+        if (!contextRoot.TypeNames.IsDefaultOrEmpty)
+        {
+            jsonWriter.WritePropertyName("types");
+            jsonWriter.WriteStartArray();
+
+            foreach (var typeName in contextRoot.TypeNames)
+            {
+                jsonWriter.WriteStringValue(typeName);
+            }
+
+            jsonWriter.WriteEndArray();
+        }
 
         jsonWriter.WriteEndObject();
     }

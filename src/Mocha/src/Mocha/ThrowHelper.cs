@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Mocha.Events;
+using Mocha.Sagas;
 using Mocha.Scheduling;
 
 namespace Mocha;
@@ -212,6 +213,9 @@ internal static class ThrowHelper
         => new InvalidOperationException(
             $"No serializer found for content type {contentType} and message type {messageType}");
 
+    public static Exception EnvelopeNotSet()
+        => new InvalidOperationException("Envelope is not set");
+
     public static Exception ScheduledDispatchUnsupported(Type transportType)
         => new NotSupportedException(
             "Scheduled dispatch is not supported for transport "
@@ -271,6 +275,13 @@ internal static class ThrowHelper
 
     public static Exception SagaNotInitialized()
         => new InvalidOperationException("Saga is not initialized.");
+
+    public static Exception SagaInstanceNotFound(Saga saga, Type eventType, Guid correlationId)
+        => new SagaInstanceNotFoundException(
+            saga,
+            correlationId,
+            $"No instance of saga '{saga.Name}' exists for correlation id '{correlationId}', "
+            + $"so the event '{eventType.Name}' cannot be applied.");
 
     public static Exception SagaEventIsRequest(Type eventType)
         => new InvalidOperationException(

@@ -52,7 +52,8 @@ public static class GreenDonutStreamPageExtensions
             return [];
         }
 
-        await using var entries = page.GetEntriesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+        var entries = page.GetEntriesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var entriesDisposal = entries.ConfigureAwait(false);
 
         if (!await entries.MoveNextAsync().ConfigureAwait(false))
         {

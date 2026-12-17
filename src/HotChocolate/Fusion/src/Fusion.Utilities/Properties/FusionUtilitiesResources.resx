@@ -36,6 +36,15 @@
   <data name="ConstantArgumentValidator_ValueIncompatible" xml:space="preserve">
     <value>The value provided for argument '{0}' on field '{1}' is not compatible with the type '{2}'.</value>
   </data>
+  <data name="FieldSelectionMapValidator_ExpectedListInputType" xml:space="preserve">
+    <value>Expected a list input type but found '{0}'.</value>
+  </data>
+  <data name="FieldSelectionMapValidator_ExpectedListOutputType" xml:space="preserve">
+    <value>Expected a list output type but found '{0}'.</value>
+  </data>
+  <data name="FieldSelectionMapValidator_FieldExpectedListType" xml:space="preserve">
+    <value>The field '{0}' must have a list type but has type '{1}'.</value>
+  </data>
   <data name="FieldSelectionMapValidator_ExpectedInputObjectType" xml:space="preserve">
     <value>Expected an input object type but found '{0}'.</value>
   </data>
@@ -104,5 +113,14 @@
   </data>
   <data name="FieldSelectionMapValidator_NullableFieldOnPathToNonNullType" xml:space="preserve">
     <value>The input type '{0}' is non-null, but one of the fields on the path '{1}' returns a nullable type.</value>
+  </data>
+  <data name="FieldSelectionMapValidator_ContextNotSet" xml:space="preserve">
+    <value>The context '{0}' is not set by any type.</value>
+  </data>
+  <data name="FieldSelectionMapValidator_ContextTypeConditionNotObjectType" xml:space="preserve">
+    <value>The type condition '{0}' on context '{1}' must be an object type.</value>
+  </data>
+  <data name="FieldSelectionMapValidator_TypeDoesNotSetContext" xml:space="preserve">
+    <value>The type '{0}' does not set the context '{1}'.</value>
   </data>
 </root>

@@ -63,12 +63,16 @@ internal sealed class DeferTask : ExecutionTask
         try
         {
             // ... and then wait for the scheduler to complete the deferred tasks.
-            await deferContext.Scheduler.WaitForCompletionAsync(_executionBranchId);
+            await deferContext.Scheduler
+                .WaitForCompletionAsync(_executionBranchId)
+                .ConfigureAwait(false);
 
             // once the execution branch has completed we enqueue the completed
             // result with the defer coordinator so it can be delivered.
             var result = deferContext.BuildResult();
-            await deferContext.DeferExecutionCoordinator.EnqueueResult(result, _executionBranchId);
+            await deferContext.DeferExecutionCoordinator
+                .EnqueueResult(result, _executionBranchId)
+                .ConfigureAwait(false);
         }
         finally
         {

@@ -44,7 +44,7 @@ internal sealed class ExecutionGroupTestHarness
         => RootSet.Selections.ToArray().Single(s => s.Field.Name == fieldName);
 
     public static Task<T> RunAsync<T>(string query, Func<ExecutionGroupTestHarness, T> test)
-        => RunAsync(query, new Dictionary<string, object?>(), test);
+        => RunAsync(query, [], test);
 
     public static async Task<T> RunAsync<T>(
         string query,

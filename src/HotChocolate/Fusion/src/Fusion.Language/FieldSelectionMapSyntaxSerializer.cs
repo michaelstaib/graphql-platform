@@ -6,6 +6,8 @@ namespace HotChocolate.Fusion.Language;
 internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options)
     : FieldSelectionMapSyntaxVisitor<ISyntaxWriter>
 {
+    private const string HexDigits = "0123456789ABCDEF";
+
     public void Serialize(IFieldSelectionMapSyntaxNode node, ISyntaxWriter writer)
     {
         Visit(node, writer);
@@ -24,11 +26,21 @@ internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options
         PathNode node,
         ISyntaxWriter writer)
     {
+        if (node.ContextName is not null)
+        {
+            writer.Write(Dollar);
+            writer.Write(node.ContextName.Value);
+        }
+
         if (node.TypeName is not null)
         {
             writer.Write(LeftAngleBracket);
             writer.Write(node.TypeName.Value);
             writer.Write(RightAngleBracket);
+        }
+
+        if (node.ContextName is not null || node.TypeName is not null)
+        {
             writer.Write(Period);
         }
 
@@ -88,6 +100,145 @@ internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options
         Visit(node.Path, writer);
         writer.Write(Period);
         Visit(node.ObjectValueSelection, writer);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionCallNode node,
+        ISyntaxWriter writer)
+    {
+        Visit(node.Receiver, writer);
+        writer.Write("->");
+        writer.Write(node.Name.Value);
+        writer.Write(LeftParenthesis);
+
+        if (node.Arguments.Length > 0)
+        {
+            Visit(node.Arguments[0], writer);
+
+            for (var i = 1; i < node.Arguments.Length; i++)
+            {
+                writer.Write(", ");
+                Visit(node.Arguments[i], writer);
+            }
+        }
+
+        writer.Write(RightParenthesis);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionCallPathNode node,
+        ISyntaxWriter writer)
+    {
+        Visit(node.Receiver, writer);
+        writer.Write(Period);
+        Visit(node.PathSegment, writer);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionCallObjectValueSelectionNode node,
+        ISyntaxWriter writer)
+    {
+        Visit(node.Receiver, writer);
+        writer.Write(Period);
+        Visit(node.ObjectValueSelection, writer);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionCallListValueSelectionNode node,
+        ISyntaxWriter writer)
+    {
+        Visit(node.Receiver, writer);
+        Visit(node.ListValueSelection, writer);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        LiteralValueSelectionNode node,
+        ISyntaxWriter writer)
+    {
+        writer.Write(Dollar);
+        writer.Write(LeftParenthesis);
+        Visit(node.Value, writer);
+        writer.Write(RightParenthesis);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        LambdaNode node,
+        ISyntaxWriter writer)
+    {
+        writer.Write(node.Parameter.Value);
+        writer.Write(" => ");
+        Visit(node.Body, writer);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionArgumentListNode node,
+        ISyntaxWriter writer)
+    {
+        writer.Write(LeftSquareBracket);
+
+        if (node.Items.Length > 0)
+        {
+            Visit(node.Items[0], writer);
+
+            for (var i = 1; i < node.Items.Length; i++)
+            {
+                writer.Write(", ");
+                Visit(node.Items[i], writer);
+            }
+        }
+
+        writer.Write(RightSquareBracket);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionArgumentObjectNode node,
+        ISyntaxWriter writer)
+    {
+        writer.Write(LeftBrace);
+
+        if (node.Fields.Length > 0)
+        {
+            writer.WriteSpace();
+
+            Visit(node.Fields[0], writer);
+
+            for (var i = 1; i < node.Fields.Length; i++)
+            {
+                writer.Write(", ");
+                Visit(node.Fields[i], writer);
+            }
+
+            writer.WriteSpace();
+        }
+
+        writer.Write(RightBrace);
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
+        FunctionArgumentObjectFieldNode node,
+        ISyntaxWriter writer)
+    {
+        writer.Write(node.Name.Value);
+        writer.Write($"{Colon} ");
+        Visit(node.Value, writer);
 
         return Skip;
     }
@@ -156,6 +307,21 @@ internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options
     }
 
     protected override ISyntaxVisitorAction Enter(
+        CoalesceValueSelectionNode node,
+        ISyntaxWriter writer)
+    {
+        Visit(node.Branches[0], writer);
+
+        for (var i = 1; i < node.Branches.Length; i++)
+        {
+            writer.Write(" ?? ");
+            Visit(node.Branches[i], writer);
+        }
+
+        return Skip;
+    }
+
+    protected override ISyntaxVisitorAction Enter(
         ArgumentNode node,
         ISyntaxWriter writer)
     {
@@ -199,44 +365,125 @@ internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options
         StringValueNode node,
         ISyntaxWriter writer)
     {
-        if (node.Block)
+        // Mirrors SyntaxWriterExtensions.WriteStringValue in HotChocolate.Language.
+        if (node.Block && CanPrintAsBlockString(node.Value, out var firstLineOnOpeningLine))
         {
-            // Block strings are printed in HotChocolate's multi-line triple-quote layout so the
-            // two serializers stay in sync. The layout uses real newlines even in compact mode.
-            var lines = node.Value
-                .Replace("\"\"\"", "\\\"\"\"")
-                .Replace("\r", string.Empty)
-                .Split('\n');
-
-            if (lines.Length == 1)
-            {
-                lines[0] = lines[0].Trim();
-            }
-
-            writer.Write("\"\"\"");
-
-            foreach (var line in lines)
-            {
-                writer.WriteLine();
-                writer.WriteIndent();
-                writer.Write(line);
-            }
-
-            writer.WriteLine();
-            writer.WriteIndent();
-            writer.Write("\"\"\"");
+            WriteBlockString(node.Value, firstLineOnOpeningLine, writer);
         }
         else
         {
-            // A regular string is printed in its canonical double-quoted form with escape
-            // sequences. The escaping mirrors HotChocolate's WriteEscapeCharacter so both stay
-            // in sync.
             writer.Write(Quote);
             WriteEscapedString(node.Value, writer);
             writer.Write(Quote);
         }
 
         return Skip;
+    }
+
+    private static bool CanPrintAsBlockString(string value, out bool firstLineOnOpeningLine)
+    {
+        firstLineOnOpeningLine = false;
+
+        if (value.Length == 0)
+        {
+            return true;
+        }
+
+        var isSingleLine = true;
+        var isBlankLine = true;
+        var hasIndent = false;
+        var hasUnindentedLine = false;
+
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case LineFeed:
+                    if (isSingleLine && isBlankLine)
+                    {
+                        return false;
+                    }
+
+                    isSingleLine = false;
+                    isBlankLine = true;
+                    hasIndent = false;
+                    break;
+
+                case Space:
+                case HorizontalTab:
+                    hasIndent |= isBlankLine;
+                    break;
+
+                default:
+                    if (c.IsControlCharacter())
+                    {
+                        return false;
+                    }
+
+                    hasUnindentedLine |= isBlankLine && !hasIndent;
+                    isBlankLine = false;
+                    break;
+            }
+        }
+
+        if (isBlankLine)
+        {
+            return false;
+        }
+
+        if (hasUnindentedLine)
+        {
+            return true;
+        }
+
+        firstLineOnOpeningLine = isSingleLine;
+        return isSingleLine;
+    }
+
+    private static void WriteBlockString(
+        string value,
+        bool firstLineOnOpeningLine,
+        ISyntaxWriter writer)
+    {
+        writer.Write("\"\"\"");
+
+        if (!firstLineOnOpeningLine)
+        {
+            writer.WriteLine();
+            writer.WriteIndent();
+        }
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+
+            if (c == LineFeed)
+            {
+                writer.WriteLine();
+                writer.WriteIndent();
+            }
+            else if (c == Quote
+                && i + 2 < value.Length
+                && value[i + 1] == Quote
+                && value[i + 2] == Quote)
+            {
+                writer.Write("\\\"\"\"");
+                i += 2;
+            }
+            else
+            {
+                writer.Write(c);
+            }
+        }
+
+        // A closing delimiter right after a quote or a backslash would be read as part of the value.
+        if (!firstLineOnOpeningLine || value[^1] is Quote or Backslash)
+        {
+            writer.WriteLine();
+            writer.WriteIndent();
+        }
+
+        writer.Write("\"\"\"");
     }
 
     private static void WriteEscapedString(string value, ISyntaxWriter writer)
@@ -281,7 +528,16 @@ internal class FieldSelectionMapSyntaxSerializer(SyntaxSerializerOptions options
                     break;
 
                 default:
-                    writer.Write(c);
+                    if (c.IsControlCharacter())
+                    {
+                        writer.Write("\\u00");
+                        writer.Write(HexDigits[c >> 4]);
+                        writer.Write(HexDigits[c & 0xF]);
+                    }
+                    else
+                    {
+                        writer.Write(c);
+                    }
                     break;
             }
         }

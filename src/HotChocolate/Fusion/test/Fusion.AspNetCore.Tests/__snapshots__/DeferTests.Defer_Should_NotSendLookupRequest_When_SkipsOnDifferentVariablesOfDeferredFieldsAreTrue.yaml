@@ -154,8 +154,8 @@ operationPlan:
             }
           name: testQuery
           kind: Query
-          id: "c3afe1e9dadb882374e1b6644490432f#defer_0"
-          hash: "58ef9c8adba5c2f201a2f6d34136a311#defer_0"
+          id: c3afe1e9dadb882374e1b6644490432f#defer_0
+          hash: 58ef9c8adba5c2f201a2f6d34136a311#defer_0
           shortHash: 58ef9c8a
       nodes:
         - id: 1

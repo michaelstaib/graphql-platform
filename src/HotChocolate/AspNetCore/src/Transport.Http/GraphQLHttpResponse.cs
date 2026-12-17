@@ -33,12 +33,14 @@ public sealed class GraphQLHttpResponse : IDisposable
     private const string JsonLineUtf8ContentType = $"{ContentType.JsonLine}; charset={Utf8}";
     private const int MaxSingleSpanResponseLength = 16 * 1024;
 
+    // The options for reading a small result that declares its length. Its body is short, so the reader
+    // reads it directly and does not first wait for data with an empty read.
     private static readonly StreamPipeReaderOptions s_options = new(
         pool: MemoryPool<byte>.Shared,
         bufferSize: 4096,
         minimumReadSize: 1,
         leaveOpen: true,
-        useZeroByteReads: true);
+        useZeroByteReads: false);
 #endif
     private readonly HttpResponseMessage _message;
 
@@ -434,7 +436,8 @@ public sealed class GraphQLHttpResponse : IDisposable
     private async ValueTask<OperationResult> ReadAsResultInternalAsync(string? charSet, CancellationToken ct)
 #endif
     {
-        await using var contentStream = await _message.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var contentStream = await _message.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var contentStreamDisposal = contentStream.ConfigureAwait(false);
 
         var stream = contentStream;
 
@@ -451,11 +454,12 @@ public sealed class GraphQLHttpResponse : IDisposable
             || contentLength <= 0
             || contentLength > MaxSingleSpanResponseLength)
         {
+            // Only a body without a declared length is completed at the end of its root value.
             return await ReadIntoArenaAsync(
                 stream,
                 arena,
                 shape,
-                completeAtRootEnd: _message.Version.Major == 1,
+                completeAtRootEnd: _message.Version.Major == 1 && contentLength is null,
                 ct).ConfigureAwait(false);
         }
 
@@ -470,7 +474,7 @@ public sealed class GraphQLHttpResponse : IDisposable
             {
                 while (true)
                 {
-                    var probe = await reader.ReadAsync(ct);
+                    var probe = await reader.ReadAsync(ct).ConfigureAwait(false);
                     var probeBuffer = probe.Buffer;
 
                     if (probe.IsCompleted && probeBuffer.Length == contentLength.Value)
@@ -517,7 +521,7 @@ public sealed class GraphQLHttpResponse : IDisposable
 
             while (true)
             {
-                var result = await reader.ReadAsync(ct);
+                var result = await reader.ReadAsync(ct).ConfigureAwait(false);
                 var buffer = result.Buffer;
 
                 if (buffer.IsEmpty && result.IsCompleted)
@@ -626,10 +630,12 @@ public sealed class GraphQLHttpResponse : IDisposable
         }
         finally
         {
-            await reader.CompleteAsync();
+            await reader.CompleteAsync().ConfigureAwait(false);
         }
 #else
-        var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        var document = await JsonDocument
+            .ParseAsync(stream, cancellationToken: ct)
+            .ConfigureAwait(false);
 
         try
         {
@@ -659,9 +665,9 @@ public sealed class GraphQLHttpResponse : IDisposable
         var scanner = default(JsonRootEndScanner);
         var rootEnded = false;
 
-        // With completeAtRootEnd (HTTP/1.x), the read stops once the root value has ended and only whitespace
-        // followed it in the same read, and disposing the stream drains the rest of the body. Otherwise the
-        // read continues to the end of the body.
+        // With completeAtRootEnd (HTTP/1.x without a declared length), the read stops once the root value has
+        // ended and only whitespace followed it in the same read, and disposing the stream drains the rest of
+        // the body. Otherwise the read continues to the end of the body.
         while (!rootEnded)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -760,6 +766,19 @@ public sealed class GraphQLHttpResponse : IDisposable
         IMemoryArenaSource arenaSource,
         bool requireStreaming,
         TimeSpan readTimeout)
+        => ReadAsResultStreamAsync(arenaSource, requireStreaming, readTimeout, shapes: default);
+
+    /// <summary>
+    /// Reads the GraphQL response like
+    /// <see cref="ReadAsResultStreamAsync(IMemoryArenaSource, bool, TimeSpan)"/> and records for
+    /// each document of a JSON Lines response which of its objects have the shape that
+    /// <paramref name="shapes"/> selects for it.
+    /// </summary>
+    internal IAsyncEnumerable<SourceResultDocument> ReadAsResultStreamAsync(
+        IMemoryArenaSource arenaSource,
+        bool requireStreaming,
+        TimeSpan readTimeout,
+        SourceResultShapeSelector shapes)
     {
         ArgumentNullException.ThrowIfNull(arenaSource);
 
@@ -786,7 +805,7 @@ public sealed class GraphQLHttpResponse : IDisposable
         if (mediaType.Equals(ContentType.GraphQLJsonLine, StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals(ContentType.JsonLine, StringComparison.OrdinalIgnoreCase))
         {
-            return new JsonLinesReader(_message, arenaSource, readTimeout);
+            return new JsonLinesReader(_message, arenaSource, readTimeout, shapes);
         }
 
         if (requireStreaming)
@@ -826,18 +845,45 @@ public sealed class GraphQLHttpResponse : IDisposable
     /// <see cref="HttpResponseMessage"/>.
     /// </returns>
     public IAsyncEnumerable<OperationResult> ReadAsResultStreamAsync()
+        => ReadAsResultStreamAsync(Timeout.InfiniteTimeSpan);
+
+    /// <summary>
+    /// Reads the GraphQL response as a <see cref="IAsyncEnumerable{T}"/> of <see cref="OperationResult"/>.
+    /// </summary>
+    /// <param name="readTimeout">
+    /// The maximum time between two reads of data from a streaming response (Server-Sent Events or
+    /// JSON Lines). Keep-alive messages count as data. <see cref="Timeout.InfiniteTimeSpan"/> disables
+    /// the timeout. A finite value must be between one millisecond and <c>uint.MaxValue - 1</c>
+    /// milliseconds. Non-streaming responses are not affected.
+    /// </param>
+    /// <returns>
+    /// A <see cref="IAsyncEnumerable{T}"/> of <see cref="OperationResult"/> that represents the asynchronous
+    /// read operation to read the stream of <see cref="OperationResult"/>s from the underlying
+    /// <see cref="HttpResponseMessage"/>. When no data arrives within <paramref name="readTimeout"/>,
+    /// the enumeration fails with a <see cref="TimeoutException"/>.
+    /// </returns>
+    public IAsyncEnumerable<OperationResult> ReadAsResultStreamAsync(TimeSpan readTimeout)
     {
+        if (readTimeout != Timeout.InfiniteTimeSpan && !ReadTimeoutStream.IsValidTimeout(readTimeout))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(readTimeout),
+                readTimeout,
+                "The read timeout must be Timeout.InfiniteTimeSpan or between 1 millisecond "
+                + "and uint.MaxValue - 1 milliseconds.");
+        }
+
         var contentType = _message.Content.Headers.ContentType;
 
         if (contentType?.MediaType?.Equals(ContentType.EventStream, StringComparison.Ordinal) ?? false)
         {
-            return new SseReader(_message);
+            return new SseReader(_message, readTimeout);
         }
 
         if ((contentType?.MediaType?.Equals(ContentType.GraphQLJsonLine, StringComparison.Ordinal) ?? false)
             || (contentType?.MediaType?.Equals(ContentType.JsonLine, StringComparison.Ordinal) ?? false))
         {
-            return new JsonLinesReader(_message);
+            return new JsonLinesReader(_message, readTimeout);
         }
 
         // The server supports the newer graphql-response+json media type, and users are free

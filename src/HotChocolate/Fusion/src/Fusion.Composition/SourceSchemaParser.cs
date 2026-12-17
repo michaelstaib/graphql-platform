@@ -1,4 +1,5 @@
 using HotChocolate.Fusion.ApolloFederation;
+using HotChocolate.Fusion.Connectors;
 using HotChocolate.Fusion.Definitions;
 using HotChocolate.Fusion.Errors;
 using HotChocolate.Fusion.Extensions;
@@ -43,6 +44,16 @@ internal sealed class SourceSchemaParser(
         schema.AddBuiltInFusionTypes();
         schema.AddBuiltInFusionDirectives();
 
+        ConnectorTypeInjection.AddTypes(schema, sourceSchemaText);
+
+        // A @map or @batch definition the source schema declares itself replaces the built-in one.
+        var redefinedConnectorDirectives = ConnectorDirectiveRedefinitions.GetRedefinedNames(sourceSchemaText);
+
+        foreach (var directiveName in redefinedConnectorDirectives)
+        {
+            schema.DirectiveDefinitions.Remove(directiveName);
+        }
+
         // Add canonical definitions for cost directives used without a source definition.
         var requiresInjectedDefinitions = GetRequiredDefinitionInjections(sourceSchemaText);
 
@@ -74,6 +85,20 @@ internal sealed class SourceSchemaParser(
             {
                 schema.DirectiveDefinitions.Add(
                     new RequiresMutableDirectiveDefinition(fieldSelectionSetType));
+
+                // @fromContext has no Fusion-native definition either. Preprocessing rewrites it
+                // to @require and removes the definition.
+                schema.DirectiveDefinitions.Add(
+                    new MutableDirectiveDefinition(FederationDirectiveNames.FromContext)
+                    {
+                        Arguments =
+                        {
+                            new MutableInputFieldDefinition(
+                                WellKnownArgumentNames.Field,
+                                fieldSelectionSetType)
+                        },
+                        Locations = DirectiveLocation.ArgumentDefinition
+                    });
             }
 
             // Apollo Federation's @external may also be applied to object types, which the
@@ -130,13 +155,20 @@ internal sealed class SourceSchemaParser(
             }
         }
 
-        // Renamed and namespaced Apollo authorization directives are rewritten before validation
-        // so they bind to the Fusion definitions even when the subgraph does not declare them.
+        // The built-in connector types must not clash with the source schema's own types.
+        if (!_log.HasErrors)
+        {
+            ValidateConnectorNames(schema, redefinedConnectorDirectives);
+        }
+
+        // Renamed and namespaced Apollo authorization and context directives are bound before
+        // validation so they resolve even when the subgraph does not declare them.
         if (!isApolloFederationV1
             && !_log.HasErrors
             && FederationSchemaTransformer.IsFederationSchema(schema))
         {
             TransformAuthDirectivesToFusion.Apply(schema);
+            TransformFromContextToRequire.BindUndeclaredDirectives(schema);
         }
 
         if (isApolloFederationV1
@@ -174,6 +206,27 @@ internal sealed class SourceSchemaParser(
         return _log.HasErrors
             ? ErrorHelper.SourceSchemaParsingFailed()
             : schema;
+    }
+
+    private void ValidateConnectorNames(
+        MutableSchemaDefinition schema,
+        IReadOnlyList<string> redefinedConnectorDirectives)
+    {
+        if (ConnectorSchemaDetector.IsConnectorSchema(schema))
+        {
+            foreach (var typeName in ConnectorTypeInjection.GetDeclaredReservedTypeNames(schema))
+            {
+                _log.Write(LogEntryHelper.ConnectorTypeNameReserved(schema.Types[typeName], schema));
+            }
+        }
+
+        if (ConnectorSchemaDetector.AppliesHttpDirectives(schema))
+        {
+            foreach (var directiveName in redefinedConnectorDirectives)
+            {
+                _log.Write(LogEntryHelper.ConnectorDirectiveRedefined(directiveName, schema));
+            }
+        }
     }
 
     private static bool IsFederationSourceText(SourceSchemaText sourceSchemaText)

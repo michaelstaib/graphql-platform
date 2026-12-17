@@ -1,7 +1,10 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Mocha.EntityFrameworkCore;
@@ -23,7 +26,8 @@ public static class OutboxServiceCollectionExtensions
     /// </summary>
     /// <remarks>
     /// This method also calls <see cref="OutboxEntityFrameworkCorePersistenceBuilderExtensions.UseOutboxCore"/>
-    /// to register the EF Core interceptors that signal the processor on save and commit.
+    /// to register the EF Core interceptor that signals the processor when a transaction that wrote an outbox
+    /// message commits.
     /// </remarks>
     /// <param name="builder">The Entity Framework Core builder to configure.</param>
     /// <returns>The same <paramref name="builder"/> instance for chaining.</returns>
@@ -42,15 +46,27 @@ public static class OutboxServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(configure);
 
-        var contextType = builder.ContextType;
+        builder.UseOutboxCore();
         builder.Services.AddOptions<PostgresOutboxOptions>(builder.Name).Configure(configure);
+
+        var contextType = builder.ContextType;
+
+        if (builder.Services.Any(descriptor =>
+            descriptor.ServiceType == typeof(PostgresOutboxProcessor)
+            && Equals(descriptor.ServiceKey, contextType)))
+        {
+            return builder;
+        }
+
+        builder.Services.AddSingleton<IValidateOptions<PostgresOutboxOptions>>(
+            new PostgresOutboxOptionsValidator(builder.Name));
 
         builder
             .Services.AddOptions<PostgresTableInfo>(builder.Name)
             .Configure<IServiceProvider>((options, sp) =>
             {
                 using var scope = sp.CreateScope();
-                var dbContext = (DbContext)scope.ServiceProvider.GetRequiredService(contextType);
+                var dbContext = scope.ServiceProvider.GetRequiredDbContext(contextType);
                 var model = dbContext.Model;
 
                 ConfigureOutboxTableInfo(options.Outbox, model);
@@ -62,15 +78,21 @@ public static class OutboxServiceCollectionExtensions
             {
                 options.CreateConnection = services =>
                 {
-                    var dbContext = (DbContext)services.GetRequiredService(contextType);
+                    var dbContext = services.GetRequiredDbContext(contextType);
                     return (NpgsqlConnection)((ICloneable)dbContext.Database.GetDbConnection()).Clone();
                 };
 
                 var tableInfo = tableInfoMonitor.Get(builder.Name);
                 options.Queries = PostgresMessageOutboxQueries.From(tableInfo.Outbox);
+            })
+            .Configure<IOptionsMonitor<PostgresOutboxOptions>>((options, outboxOptions) =>
+            {
+                var outbox = outboxOptions.Get(builder.Name);
+                options.PollingInterval = outbox.PollingInterval;
+                options.MaxConcurrency = outbox.MaxConcurrency;
             });
 
-        builder.Services.AddSingleton(sp =>
+        builder.Services.AddKeyedSingleton(contextType, (sp, _) =>
         {
             var optionsMonitor = sp.GetRequiredService<IOptionsMonitor<PostgresMessageOutboxOptions>>();
             var options = optionsMonitor.Get(builder.Name);
@@ -79,19 +101,27 @@ public static class OutboxServiceCollectionExtensions
                 sp,
                 sp.GetRequiredService<IMessagingRuntime>(),
                 sp.GetRequiredService<IMessagingPools>(),
-                sp.GetRequiredService<IOutboxSignal>(),
+                sp.GetRequiredKeyedService<IOutboxSignal>(contextType),
                 options);
         });
 
-        builder.Services.AddSingleton<PostgresMessageBusOutboxWorker>();
+        builder.Services.AddKeyedSingleton<IOutboxTransactionDispatcher>(contextType, (sp, _) =>
+            new PostgresOutboxTransactionDispatcher(sp.GetRequiredKeyedService<PostgresOutboxProcessor>(contextType)));
 
-        builder.Services.AddHostedService(sp => sp.GetRequiredService<PostgresMessageBusOutboxWorker>());
+        builder.Services.AddSingleton<IHostedService>(sp =>
+            new PostgresMessageBusOutboxWorker(sp.GetRequiredKeyedService<PostgresOutboxProcessor>(contextType)));
 
         builder.Services.TryAddScoped<IMessageOutbox>(sp =>
             PostgresMessageOutbox.Create(contextType, builder.Name, sp)
         );
 
-        builder.UseOutboxCore();
+        builder.ConfigureEntityFrameworkServices(static services =>
+        {
+            services.AddScoped(static sp => new PostgresDbContextOutbox(sp.GetRequiredService<ICurrentDbContext>()));
+            services.AddScoped<IDbContextOutboxSink>(static sp => sp.GetRequiredService<PostgresDbContextOutbox>());
+            services.AddScoped<IResettableService>(static sp => sp.GetRequiredService<PostgresDbContextOutbox>());
+            services.AddSingleton<IInterceptor, OutboxAtomicSaveInterceptor>();
+        });
 
         return builder;
     }
@@ -162,5 +192,42 @@ public static class OutboxServiceCollectionExtensions
                 outbox.CreatedAt = columnName;
             }
         }
+
+        var transactionIdProperty = outboxEntity.FindProperty(nameof(OutboxMessage.TransactionId));
+        if (transactionIdProperty is not null)
+        {
+            var columnName = transactionIdProperty.GetColumnName(storeObject.Value);
+            if (columnName is not null)
+            {
+                outbox.TransactionId = columnName;
+            }
+        }
+    }
+}
+
+file sealed class PostgresOutboxOptionsValidator(string? name) : IValidateOptions<PostgresOutboxOptions>
+{
+    public ValidateOptionsResult Validate(string? optionsName, PostgresOutboxOptions options)
+    {
+        if (name is not null && name != optionsName)
+        {
+            return ValidateOptionsResult.Skip;
+        }
+
+        if (options.PollingInterval <= TimeSpan.Zero)
+        {
+            return ValidateOptionsResult.Fail(
+                $"{nameof(PostgresOutboxOptions)}.{nameof(PostgresOutboxOptions.PollingInterval)} "
+                + "must be greater than zero.");
+        }
+
+        if (options.MaxConcurrency <= 0)
+        {
+            return ValidateOptionsResult.Fail(
+                $"{nameof(PostgresOutboxOptions)}.{nameof(PostgresOutboxOptions.MaxConcurrency)} "
+                + "must be greater than zero.");
+        }
+
+        return ValidateOptionsResult.Success;
     }
 }

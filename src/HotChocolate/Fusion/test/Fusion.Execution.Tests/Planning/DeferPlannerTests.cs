@@ -56,9 +56,7 @@ public class DeferPlannerTests : FusionTestBase
             """);
 
         // assert
-        Assert.Single(plan.IncrementalPlans);
-
-        var incrementalPlan = plan.IncrementalPlans[0];
+        var incrementalPlan = Assert.Single(plan.IncrementalPlans);
         var group = incrementalPlan.DeliveryGroups[0];
         Assert.Equal(0, group.Id);
         Assert.Null(group.Label);
@@ -171,8 +169,7 @@ public class DeferPlannerTests : FusionTestBase
             """);
 
         // assert
-        Assert.Single(plan.IncrementalPlans);
-        Assert.Equal("myLabel", plan.IncrementalPlans[0].DeliveryGroups[0].Label);
+        Assert.Equal("myLabel", Assert.Single(plan.IncrementalPlans).DeliveryGroups[0].Label);
     }
 
     [Fact]
@@ -309,8 +306,7 @@ public class DeferPlannerTests : FusionTestBase
             """);
 
         // assert
-        Assert.Single(plan.IncrementalPlans);
-        Assert.Equal("shouldDefer", plan.IncrementalPlans[0].DeliveryGroups[0].IfVariable);
+        Assert.Equal("shouldDefer", Assert.Single(plan.IncrementalPlans).DeliveryGroups[0].IfVariable);
     }
 
     [Fact]
@@ -455,8 +451,7 @@ public class DeferPlannerTests : FusionTestBase
             """);
 
         // assert
-        Assert.Single(plan.IncrementalPlans);
-        Assert.Null(plan.IncrementalPlans[0].DeliveryGroups[0].IfVariable);
+        Assert.Null(Assert.Single(plan.IncrementalPlans).DeliveryGroups[0].IfVariable);
     }
 
     [Fact]
@@ -702,10 +697,9 @@ public class DeferPlannerTests : FusionTestBase
             }
             """);
 
-        Assert.Single(planInnerInactive.IncrementalPlans);
-        var collapsedOuter = planInnerInactive.IncrementalPlans[0];
-        Assert.Single(collapsedOuter.DeliveryGroups);
-        Assert.Equal("outer", collapsedOuter.DeliveryGroups[0].Label);
+        var collapsedOuter = Assert.Single(planInnerInactive.IncrementalPlans);
+        var outerGroup = Assert.Single(collapsedOuter.DeliveryGroups);
+        Assert.Equal("outer", outerGroup.Label);
 
         // act + assert: a=false, b=true (outer inactive, inner is top-level; email in initial)
         var planOuterInactive = PlanOperation(
@@ -724,11 +718,10 @@ public class DeferPlannerTests : FusionTestBase
             }
             """);
 
-        Assert.Single(planOuterInactive.IncrementalPlans);
-        var innerOnly = planOuterInactive.IncrementalPlans[0];
-        Assert.Single(innerOnly.DeliveryGroups);
-        Assert.Equal("inner", innerOnly.DeliveryGroups[0].Label);
-        Assert.Null(innerOnly.DeliveryGroups[0].Parent);
+        var innerOnly = Assert.Single(planOuterInactive.IncrementalPlans);
+        var innerGroup = Assert.Single(innerOnly.DeliveryGroups);
+        Assert.Equal("inner", innerGroup.Label);
+        Assert.Null(innerGroup.Parent);
 
         // act + assert: a=false, b=false (both inactive, no incremental plans)
         var planBothInactive = PlanOperation(
@@ -1472,9 +1465,7 @@ public class DeferPlannerTests : FusionTestBase
         // assert
         MatchSnapshot(plan);
 
-        Assert.Single(plan.IncrementalPlans);
-
-        var incrementalPlan = plan.IncrementalPlans[0];
+        var incrementalPlan = Assert.Single(plan.IncrementalPlans);
         var deferredNode = incrementalPlan.RootNodes[0];
         Assert.Equal(incrementalPlan.ParentNodeId, deferredNode.ParentDependencies[0]);
     }
@@ -3259,7 +3250,8 @@ public class DeferPlannerTests : FusionTestBase
                     "__fusion_1_id",
                     new NonNullTypeNode(new NamedTypeNode("ID")),
                     SelectionPath.Parse("$.other"),
-                    new FieldSelectionMapParser("id").Parse()))
+                    new FieldSelectionMapParser("id").Parse(),
+                    []))
         };
         var descriptor = new IncrementalPlanDescriptor([], definition, anchor, null);
 

@@ -39,7 +39,7 @@ internal sealed class StreamBatchPump<TKey, TElement>
     {
         _source = source;
         _lifetime = lifetime;
-        _keys = new Dictionary<TKey, KeyChannel>(keys.Count);
+        _keys = [with(keys.Count)];
 
         foreach (var key in keys)
         {

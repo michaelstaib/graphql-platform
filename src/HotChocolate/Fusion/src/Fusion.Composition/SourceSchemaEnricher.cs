@@ -253,7 +253,16 @@ internal sealed class SourceSchemaEnricher(
         {
             try
             {
-                new FieldSelectionMapParser(fieldArgument.Value).Parse();
+                var selectedValue = new FieldSelectionMapParser(fieldArgument.Value).Parse();
+                if (FieldSelectionMapBaseSyntaxValidator.Instance.IsBaseSyntax(selectedValue))
+                {
+                    isInfo.ContextNames =
+                        FieldSelectionMapContextNamesExtractor.Instance.Extract(selectedValue);
+                }
+                else
+                {
+                    isInfo.IsInvalidFieldSyntax = true;
+                }
             }
             catch (FieldSelectionMapSyntaxException)
             {
@@ -285,7 +294,16 @@ internal sealed class SourceSchemaEnricher(
         {
             try
             {
-                new FieldSelectionMapParser(fieldArgument.Value).Parse();
+                var selectedValue = new FieldSelectionMapParser(fieldArgument.Value).Parse();
+                if (FieldSelectionMapBaseSyntaxValidator.Instance.IsBaseSyntax(selectedValue))
+                {
+                    requireInfo.ContextNames =
+                        FieldSelectionMapContextNamesExtractor.Instance.Extract(selectedValue);
+                }
+                else
+                {
+                    requireInfo.IsInvalidFieldSyntax = true;
+                }
             }
             catch (FieldSelectionMapSyntaxException)
             {

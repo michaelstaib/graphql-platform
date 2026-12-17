@@ -240,6 +240,7 @@ public sealed partial class OperationPlanner
         return null;
     }
 
+#if !NITRO
     /// <summary>
     /// Finds the execution node in <paramref name="owningNodes"/> that produces the
     /// result object the defer is anchored in. The match is the node with the deepest
@@ -316,6 +317,7 @@ public sealed partial class OperationPlanner
 
         return match ?? fallbackMatch ?? introspectionMatch;
     }
+#endif
 
     /// <summary>
     /// Checks whether the node owning <paramref name="resultSelectionSet"/> resolves
@@ -804,14 +806,12 @@ public sealed partial class OperationPlanner
                 {
                     ctx.ExecutionNodes.Add(
                         step.Id,
-                        operationStep.EventStreamPlan is null
-                            ? CreateOperationExecutionNode(
-                                operationStep,
-                                ctx,
-                                schema,
-                                requiresUpload,
-                                variableBuffer)
-                            : CreateEventStreamExecutionNode(operationStep, schema));
+                        CreateExecutionNode(
+                            operationStep,
+                            ctx,
+                            schema,
+                            requiresUpload,
+                            variableBuffer));
                 }
                 else if (step is NodeFieldPlanStep nodeStep)
                 {
@@ -857,6 +857,18 @@ public sealed partial class OperationPlanner
                 + $"cyclic dependency and cannot be scheduled: {string.Join(", ", unschedulableStepIds)}.");
         }
     }
+
+#if !NITRO
+    private static ExecutionNode CreateExecutionNode(
+        OperationPlanStep operationStep,
+        ExecutionPlanBuildContext ctx,
+        FusionSchemaDefinition schema,
+        bool requiresUpload,
+        List<string>? variableBuffer)
+        => operationStep.EventStreamPlan is null
+            ? CreateOperationExecutionNode(operationStep, ctx, schema, requiresUpload, variableBuffer)
+            : CreateEventStreamExecutionNode(operationStep, schema);
+#endif
 
     private static ExecutionNode CreateOperationExecutionNode(
         OperationPlanStep operationStep,
@@ -2519,6 +2531,7 @@ public sealed partial class OperationPlanner
         => ComputeCanonicalSignature(
             node.SchemaName,
             node.Source,
+            node.Target,
             node.OperationDocument,
             node.Requirements,
             node.Conditions,
@@ -2527,6 +2540,7 @@ public sealed partial class OperationPlanner
     private static string ComputeCanonicalSignature(
         string? schemaName,
         SelectionPath source,
+        SelectionPath target,
         Utf8OperationDocument document,
         ReadOnlySpan<OperationRequirement> requirements,
         ReadOnlySpan<ExecutionNodeCondition> conditions,
@@ -2536,8 +2550,70 @@ public sealed partial class OperationPlanner
         var bodyText = FormatCanonicalSelectionSet(document, replacements);
         var formattedConditions = FormatCanonicalConditions(conditions);
         var formattedAlternatives = FormatCanonicalConditionAlternatives(conditionAlternatives);
+        var contextRoots = FormatCanonicalContextRoots(requirements, target, replacements);
 
-        return $"{schemaName}|{source}|{formattedConditions}|{formattedAlternatives}|{bodyText}";
+        return $"{schemaName}|{source}|{formattedConditions}|{formattedAlternatives}|{bodyText}{contextRoots}";
+    }
+
+    /// <summary>
+    /// Formats the context roots of the requirements together with their distance in field
+    /// segments to <paramref name="target"/>, or returns an empty string when no requirement has
+    /// context roots.
+    /// </summary>
+    private static string FormatCanonicalContextRoots(
+        ReadOnlySpan<OperationRequirement> requirements,
+        SelectionPath target,
+        ReadOnlySpan<(byte[] Original, byte[] Canonical)> replacements)
+    {
+        List<string>? entries = null;
+        var targetDepth = -1;
+
+        foreach (var requirement in requirements)
+        {
+            if (requirement.ContextRoots.IsDefaultOrEmpty)
+            {
+                continue;
+            }
+
+            if (targetDepth < 0)
+            {
+                targetDepth = CountFieldSegments(target);
+            }
+
+            var key = ApplyPrefixReplacements(requirement.Key, replacements);
+
+            foreach (var contextRoot in requirement.ContextRoots)
+            {
+                var distance = targetDepth - CountFieldSegments(contextRoot.Path);
+                var typeNames = string.Join(",", contextRoot.TypeNames.Order(StringComparer.Ordinal));
+
+                (entries ??= []).Add(
+                    $"{key}:{contextRoot.Name}:{contextRoot.Path}:{typeNames}:{distance}");
+            }
+        }
+
+        if (entries is null)
+        {
+            return string.Empty;
+        }
+
+        entries.Sort(StringComparer.Ordinal);
+        return $"|{string.Join(",", entries)}";
+    }
+
+    private static int CountFieldSegments(SelectionPath path)
+    {
+        var count = 0;
+
+        for (var i = 0; i < path.Length; i++)
+        {
+            if (path[i].Kind is SelectionPathSegmentKind.Field)
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     /// <summary>
@@ -2778,6 +2854,12 @@ public sealed partial class OperationPlanner
             OperationDefinition operation => ComputeCanonicalSignature(
                 operation.SchemaName,
                 operation.Source,
+                operation switch
+                {
+                    SingleOperationDefinition single => single.Target,
+                    BatchOperationDefinition batch => batch.Targets[0],
+                    _ => throw new ArgumentOutOfRangeException(nameof(node))
+                },
                 operation.Document,
                 operation.Requirements,
                 operation.Conditions,
@@ -2810,13 +2892,14 @@ public sealed partial class OperationPlanner
                     $"{ApplyPrefixReplacements(r.Key, replacements)}:{r.Type}:"
                     + $"{r.Path.RelativeTo(node.Target)}:{r.InternalAlias}:{r.Map}")
                 .Order(StringComparer.Ordinal));
+        var contextRoots = FormatCanonicalContextRoots(node.Requirements, node.Target, replacements);
         var forwardedVariables = string.Join(
             ",",
             node.ForwardedVariables.ToArray().Order(StringComparer.Ordinal));
         var resultSelectionSet = node.ResultSelectionSet.ToString(indented: false);
 
         return $"{node.SchemaName}|{node.Lookup.EntityTypeName}|{conditions}|{conditionAlternatives}|{forwardedVariables}"
-            + $"|{requirements}|{resultSelectionSet}|{bodyText}";
+            + $"|{requirements}|{resultSelectionSet}|{bodyText}{contextRoots}";
     }
 
     private static string FormatCanonicalSelectionSet(
@@ -2897,7 +2980,7 @@ public sealed partial class OperationPlanner
 
             if (!prefixToArgs.TryGetValue(prefix, out var args))
             {
-                args = new(StringComparer.Ordinal);
+                args = [with(StringComparer.Ordinal)];
                 prefixToArgs[prefix] = args;
             }
 
@@ -3543,7 +3626,7 @@ public sealed partial class OperationPlanner
 
                         if (rewritten is null)
                         {
-                            rewritten = new List<ISelectionNode>(selections.Count - 1);
+                            rewritten = [with(selections.Count - 1)];
                             for (var j = 0; j < i; j++)
                             {
                                 rewritten.Add(selections[j]);
@@ -3628,7 +3711,7 @@ public sealed partial class OperationPlanner
                                 continue;
                             }
 
-                            rewritten = new List<ISelectionNode>(selections.Count);
+                            rewritten = [with(selections.Count)];
                             for (var j = 0; j < i; j++)
                             {
                                 rewritten.Add(selections[j]);

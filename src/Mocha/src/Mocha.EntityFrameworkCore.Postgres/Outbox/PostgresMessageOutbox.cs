@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Transactions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -29,6 +30,7 @@ internal sealed class PostgresMessageOutbox : IMessageOutbox, IDisposable
     private readonly SemaphoreSlim _semaphore = new(1, 1);
     private PooledArrayWriter? _arrayWriter;
     private readonly string? _insertSql;
+    private DbContextOutboxState? _detachedState;
 
     /// <summary>
     /// Creates a new <see cref="PostgresMessageOutbox"/> using the provided DbContext connection,
@@ -60,8 +62,8 @@ internal sealed class PostgresMessageOutbox : IMessageOutbox, IDisposable
     /// <returns>A new <see cref="PostgresMessageOutbox"/> configured for the specified DbContext.</returns>
     public static PostgresMessageOutbox Create(Type contextType, string optionsName, IServiceProvider services)
     {
-        var dbContext = (DbContext)services.GetRequiredService(contextType);
-        var signal = services.GetRequiredService<IOutboxSignal>();
+        var dbContext = services.GetRequiredDbContext(contextType);
+        var signal = services.GetRequiredKeyedService<IOutboxSignal>(contextType);
         var outboxOptionsMonitor = services.GetRequiredService<IOptionsMonitor<PostgresMessageOutboxOptions>>();
         var outboxOptions = outboxOptionsMonitor.Get(optionsName);
         var insertSql = outboxOptions.Queries.InsertEnvelope;
@@ -85,16 +87,12 @@ internal sealed class PostgresMessageOutbox : IMessageOutbox, IDisposable
     /// </exception>
     public async ValueTask PersistAsync(MessageEnvelope envelope, CancellationToken cancellationToken)
     {
-        if (_requireTransaction && !HasTransaction() && RequiresTransaction(envelope))
+        if (_requireTransaction && RequiresTransaction(envelope) && !HasTransaction())
         {
-            throw new InvalidOperationException(
-                $"The outbox for DbContext '{_originalDbContext.GetType().FullName}' "
-                + "requires a transaction to publish or send a message. "
-                + "Begin a transaction on that DbContext, use UseTransaction() for consumers, "
-                + "or set RequireTransaction to false in UsePostgresOutbox().");
+            throw ThrowHelper.OutboxRequiresTransaction(_originalDbContext.GetType());
         }
 
-        await _semaphore.WaitAsync(cancellationToken);
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             _arrayWriter ??= new PooledArrayWriter();
@@ -103,30 +101,45 @@ internal sealed class PostgresMessageOutbox : IMessageOutbox, IDisposable
 
             try
             {
-                await _originalDbContext.Database.OpenConnectionAsync(cancellationToken);
+                await _originalDbContext.Database
+                    .OpenConnectionAsync(cancellationToken)
+                    .ConfigureAwait(false);
 
-                await using var writer = new Utf8JsonWriter(_arrayWriter);
+                var writer = new Utf8JsonWriter(_arrayWriter);
+                await using var writerDisposal = writer.ConfigureAwait(false);
                 writer.WriteEnvelope(envelope);
                 writer.Flush(); // we know it's not async
 
+                // A context without the messaging extension has no outbox state and no commit interceptor.
+                var state = _originalDbContext.GetInfrastructure().GetService<DbContextOutboxState>();
+                var id = OutboxMessageIdGenerator.Next();
+                var transactionId = (state ?? (_detachedState ??= new DbContextOutboxState()))
+                    .GetTransactionId(_originalDbContext, id);
+
                 // Execute the INSERT command
-                await using var command = connection.CreateCommand();
+                var command = connection.CreateCommand();
+                await using var commandDisposal = command.ConfigureAwait(false);
                 command.CommandText = _insertSql;
-                command.Parameters.AddWithValue("@id", OutboxMessageIdGenerator.Next());
+                command.Parameters.AddWithValue("@id", id);
                 command.Parameters.Add(
                     new NpgsqlParameter("@envelope", NpgsqlDbType.Json) { Value = _arrayWriter.WrittenMemory });
-                await command.PrepareAsync(cancellationToken);
+                command.Parameters.AddWithValue("@transactionId", transactionId);
+                await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
-                await command.ExecuteNonQueryAsync(cancellationToken);
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-                if (_originalDbContext.Database.CurrentTransaction?.GetDbTransaction() is not NpgsqlTransaction)
+                if (_originalDbContext.Database.CurrentTransaction?.GetDbTransaction() is NpgsqlTransaction)
+                {
+                    state?.HasUncommittedMessages = true;
+                }
+                else
                 {
                     _signal.SetAfterAmbientTransaction();
                 }
             }
             finally
             {
-                await _originalDbContext.Database.CloseConnectionAsync();
+                await _originalDbContext.Database.CloseConnectionAsync().ConfigureAwait(false);
             }
         }
         finally
@@ -137,7 +150,8 @@ internal sealed class PostgresMessageOutbox : IMessageOutbox, IDisposable
     }
 
     private bool HasTransaction()
-        => _originalDbContext.Database.CurrentTransaction is not null || Transaction.Current is not null;
+        => _originalDbContext.Database.CurrentTransaction is not null
+            || _originalDbContext.HasSystemTransaction();
 
     // Replies and faults can be dispatched after the handler transaction rolls back.
     private static bool RequiresTransaction(MessageEnvelope envelope)

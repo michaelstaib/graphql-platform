@@ -17,8 +17,8 @@ public class PagingEquivalenceTests(PostgreSqlResource resource)
         => Resource.GetConnectionString($"db_{Guid.NewGuid():N}");
 
     public static TheoryData<string> Scenarios()
-        => new()
-        {
+        =>
+        [
             "First",
             "FirstAfter",
             "Last",
@@ -31,7 +31,7 @@ public class PagingEquivalenceTests(PostgreSqlResource resource)
             "EndCursor",
             "CountsOn",
             "CountsOff"
-        };
+        ];
 
     [Theory]
     [MemberData(nameof(Scenarios))]
