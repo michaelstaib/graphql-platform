@@ -7,6 +7,31 @@ namespace HotChocolate.Types.Pagination;
 
 internal static class StreamPageDataRequirementAnalyzer
 {
+    /// <summary>
+    /// Gets the requirements of a connection field other than <c>pageInfo</c>.
+    /// </summary>
+    public static StreamPageDataRequirements GetConnectionRequirements(string fieldName)
+        => fieldName switch
+        {
+            ConnectionType.Names.Edges or ConnectionType.Names.Nodes => StreamPageDataRequirements.AllRows,
+            ConnectionType.Names.TotalCount => StreamPageDataRequirements.TotalCount,
+            _ => StreamPageDataRequirements.None
+        };
+
+    /// <summary>
+    /// Gets the requirements of a <c>pageInfo</c> field.
+    /// </summary>
+    public static StreamPageDataRequirements GetPageInfoRequirements(string fieldName)
+        => fieldName switch
+        {
+            PageInfo.Names.HasPreviousPage or PageInfo.Names.StartCursor => StreamPageDataRequirements.FirstRow,
+            PageInfo.Names.HasNextPage
+                or PageInfo.Names.EndCursor
+                or PageInfo.Names.ForwardCursors
+                or PageInfo.Names.BackwardCursors => StreamPageDataRequirements.AllRows,
+            _ => StreamPageDataRequirements.None
+        };
+
     public static StreamPageDataRequirements Analyze(IResolverContext context)
     {
         var selection = context.Selection;
@@ -42,7 +67,7 @@ internal static class StreamPageDataRequirementAnalyzer
 
             requirements |= child.Field.Name.Equals(ConnectionType.Names.PageInfo, StringComparison.Ordinal)
                 ? AnalyzePageInfo(context, child, deferFlags, connectionDeferUsage)
-                : StreamPageConnectionFields.GetConnectionRequirements(child.Field.Name);
+                : GetConnectionRequirements(child.Field.Name);
         }
 
         return requirements;
@@ -68,7 +93,7 @@ internal static class StreamPageDataRequirementAnalyzer
                 continue;
             }
 
-            requirements |= StreamPageConnectionFields.GetPageInfoRequirements(child.Field.Name);
+            requirements |= GetPageInfoRequirements(child.Field.Name);
         }
 
         return requirements;
