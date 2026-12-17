@@ -23,7 +23,7 @@ public class ExecutionResultSnapshotTests
     {
         // arrange
         var stream = CreateStream(
-            new Dictionary<string, object?>(),
+            [],
             new PendingResult(1, Path.Root, "items"),
             CreateEntry(1, "b", "B"),
             CreateEntry(1, "a", "A"),
@@ -88,7 +88,7 @@ public class ExecutionResultSnapshotTests
     {
         // arrange
         var stream = CreateStream(
-            new Dictionary<string, object?>(),
+            [],
             new PendingResult(1, Path.Root, "items"),
             CreateEntry(1, "b", "B"),
             new IncrementalObjectResult(1, errors: [global::HotChocolate.ErrorBuilder.New().SetMessage("boom").Build()]),

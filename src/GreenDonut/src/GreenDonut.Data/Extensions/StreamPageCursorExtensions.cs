@@ -24,7 +24,8 @@ public static class StreamPageCursorExtensions
     {
         ArgumentNullException.ThrowIfNull(page);
 
-        await using var entries = page.GetEntriesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+        var entries = page.GetEntriesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var entriesDisposal = entries.ConfigureAwait(false);
 
         return await entries.MoveNextAsync().ConfigureAwait(false)
             ? page.CreateCursor(entries.Current)

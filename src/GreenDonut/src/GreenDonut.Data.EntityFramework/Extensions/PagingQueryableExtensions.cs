@@ -506,7 +506,8 @@ public static class PagingQueryableExtensions
         Dictionary<TKey, int>? counts = null;
         if (includeTotalCount)
         {
-            counts = await GetBatchCountsAsync(source, keySelector, cancellationToken);
+            counts = await GetBatchCountsAsync(source, keySelector, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         var map = new Dictionary<TKey, Page<TValue>>();
