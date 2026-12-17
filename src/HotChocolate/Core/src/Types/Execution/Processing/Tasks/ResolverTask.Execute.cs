@@ -268,6 +268,7 @@ internal sealed partial class ResolverTask
                     options.MaxStreamBatchSize,
                     enumerator,
                     cancellation,
+                    objectPool,
                     IsGroupMember ? _groupScope : null,
                     _groupSlot);
                 isStreaming = true;

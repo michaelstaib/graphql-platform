@@ -358,9 +358,8 @@ public sealed partial class ResultDocument : IDisposable
         {
             parent = _metaDb.GetParentCursor(parent);
 
-            // in this case the parent must be a reference to the live value or a null row when the
-            // value was nulled by null propagation, otherwise we would have found an inconsistency
-            // in the database.
+            // in this case the parent must be a reference, or null if the container was removed from the result
+            // by null propagation, otherwise we would have found an inconsistency in the database.
             Debug.Assert(
                 _metaDb.GetElementTokenType(parent, resolveReferences: false)
                     is ElementTokenType.Reference or ElementTokenType.Null);
@@ -400,7 +399,13 @@ public sealed partial class ResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        var tokenType = _metaDb.GetElementTokenType(current);
+        var tokenType = _metaDb.GetElementTokenType(current, resolveReferences: false);
+
+        if (tokenType is ElementTokenType.Reference)
+        {
+            current = _metaDb.GetLocationCursor(current);
+            tokenType = _metaDb.GetElementTokenType(current);
+        }
 
         if (tokenType is ElementTokenType.Null or ElementTokenType.None)
         {
@@ -411,18 +416,6 @@ public sealed partial class ResultDocument : IDisposable
         {
             var flags = _metaDb.GetFlags(current);
             return (flags & ElementFlags.IsInvalidated) == ElementFlags.IsInvalidated;
-        }
-
-        if (tokenType is ElementTokenType.Reference)
-        {
-            current = _metaDb.GetLocationCursor(current);
-            tokenType = _metaDb.GetElementTokenType(current);
-
-            if (tokenType is ElementTokenType.StartObject)
-            {
-                var flags = _metaDb.GetFlags(current);
-                return (flags & ElementFlags.IsInvalidated) == ElementFlags.IsInvalidated;
-            }
         }
 
         return false;
@@ -1112,8 +1105,13 @@ public sealed partial class ResultDocument : IDisposable
             _previousData = null;
         }
 
-        _data.AsSpan().Clear();
-        s_arrayPool.Return(_data);
+        // a document whose construction failed has no data chunks to return.
+        if (_data is not null)
+        {
+            _data.AsSpan().Clear();
+            s_arrayPool.Return(_data);
+        }
+
         _data = [];
     }
 }

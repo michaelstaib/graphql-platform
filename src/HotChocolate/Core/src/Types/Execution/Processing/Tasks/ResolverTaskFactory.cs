@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using HotChocolate.Text.Json;
 using HotChocolate.Types;
+using Microsoft.Extensions.ObjectPool;
 using static HotChocolate.Execution.Processing.ValueCompletion;
 
 namespace HotChocolate.Execution.Processing.Tasks;
@@ -51,7 +52,11 @@ internal static class ResolverTaskFactory
                         {
                             if (!branches.TryGetValue(deferUsage, out _))
                             {
-                                var branchId = coordinator.Branch(mainBranchId, Path.Root, deferUsage);
+                                var branchId = coordinator.Branch(
+                                    mainBranchId,
+                                    Path.Root,
+                                    deferUsage,
+                                    resultValue.Document);
                                 branches = branches.Add(deferUsage, branchId);
                             }
                         }
@@ -233,7 +238,11 @@ internal static class ResolverTaskFactory
                         if (!branches.TryGetValue(deferUsage, out _))
                         {
                             currentPath ??= resultValue.Path;
-                            var branchId = coordinator.Branch(parentBranchId, currentPath, deferUsage);
+                            var branchId = coordinator.Branch(
+                                parentBranchId,
+                                currentPath,
+                                deferUsage,
+                                resultValue.Document);
                             branches = branches.Add(deferUsage, branchId);
                             context.Tasks.Add(
                                 operationContext.CreateDeferTask(
@@ -334,6 +343,32 @@ internal static class ResolverTaskFactory
         }
     }
 
+    /// <summary>
+    /// Releases the tasks from <paramref name="start"/> to the end of <paramref name="tasks"/> that were
+    /// created but will never be registered, and removes them from the list.
+    /// </summary>
+    public static void ReleaseUnregisteredTasks(
+        List<IExecutionTask> tasks,
+        int start,
+        ObjectPool<ResolverTask> resolverTaskPool)
+    {
+        for (var i = start; i < tasks.Count; i++)
+        {
+            switch (tasks[i])
+            {
+                case ResolverTask resolverTask:
+                    resolverTaskPool.Return(resolverTask);
+                    break;
+
+                case DeferTask deferTask:
+                    deferTask.Reset();
+                    break;
+            }
+        }
+
+        tasks.RemoveRange(start, tasks.Count - start);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsInline(Selection selection, ExecutionGroupScope? groupScope)
         => selection.Strategy is SelectionExecutionStrategy.Pure
@@ -349,7 +384,7 @@ internal static class ResolverTaskFactory
         var operationContext = context.OperationContext;
         var resolverContext = context.ResolverContext;
         var groupScope = context.GroupScope;
-        var taskCount = groupScope is null ? 0 : context.Tasks.Count;
+        var taskCount = context.Tasks.Count;
         var executedSuccessfully = false;
         object? resolverResult = null;
 
@@ -411,12 +446,22 @@ internal static class ResolverTaskFactory
             operationContext.ReportError(ex, resolverContext, fieldValue.Path);
         }
 
+        // the children of an invalidated object can never contribute to the result.
+        if (fieldValue.IsInvalidated)
+        {
+            ReleaseUnregisteredTasks(
+                context.Tasks,
+                taskCount,
+                operationContext.Services.GetRequiredService<ObjectPool<ResolverTask>>());
+        }
+
         if (groupScope is not null)
         {
             ReleaseWhenNoChildTasks(context.Tasks, groupScope, selection, taskCount);
         }
 
-        if (fieldValue is { IsNullable: false, IsNullOrInvalidated: true })
+        // the child that invalidated this object already propagated and reported its null.
+        if (fieldValue is { IsNullable: false, IsNullOrInvalidated: true } && !fieldValue.IsInvalidated)
         {
             if (operationContext.PropagateNullValues)
             {
