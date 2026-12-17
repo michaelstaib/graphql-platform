@@ -26,11 +26,8 @@ internal sealed class QueryExecutor
         OperationContext operationContext,
         IImmutableDictionary<string, object?> scopedContext)
     {
-        var cancellation = operationContext.RentOperationAborted();
-        var operationAborted = cancellation.Token;
-        var requestCleanup = new RequestCleanup(cancellation, operationContext.RequestAborted);
-        operationContext.RequestCleanup = requestCleanup;
-        operationContext.OverrideRequestAborted(operationAborted);
+        var operationAborted = operationContext.RequestAborted;
+        var requestCleanup = operationContext.RequestCleanup!;
 
         EnqueueRootResolverTasks(
             operationContext,
