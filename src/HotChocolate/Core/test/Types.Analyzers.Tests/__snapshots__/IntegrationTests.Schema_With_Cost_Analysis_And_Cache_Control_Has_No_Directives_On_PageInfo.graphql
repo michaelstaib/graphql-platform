@@ -5,9 +5,13 @@ schema {
 
 type Query {
   "Fetches an object given its ID."
-  node("ID of the object." id: ID!): Node @cost(weight: "10")
+  node("ID of the object." id: ID!): Node
+    @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   "Lookup nodes by a list of IDs."
-  nodes("The list of node IDs." ids: [ID!]!): [Node]! @cost(weight: "10")
+  nodes("The list of node IDs." ids: [ID!]!): [Node]!
+    @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   authors(
     "Returns the first _n_ elements from the list."
     first: Int
@@ -25,9 +29,9 @@ type Query {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
-  authorById(id: ID!): Author @cacheControl(maxAge: 0) @cost(weight: "10")
+    @cacheControl(maxAge: 0)
+  authorById(id: ID!): Author @cost(weight: "10") @cacheControl(maxAge: 0)
   publishers(
     "Returns the first _n_ elements from the list."
     first: Int
@@ -45,8 +49,8 @@ type Query {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   magazines(
     "Returns the first _n_ elements from the list."
     first: Int
@@ -64,12 +68,12 @@ type Query {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
-  addressById(id: Int!): Address @cacheControl(maxAge: 0) @cost(weight: "10")
+    @cacheControl(maxAge: 0)
+  addressById(id: Int!): Address @cost(weight: "10") @cacheControl(maxAge: 0)
   queryFieldCollocatedWithAuthor: String!
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   books(
     "Returns the first _n_ elements from the list."
     first: Int
@@ -87,10 +91,10 @@ type Query {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
-  bookById(id: Int!): Book @cacheControl(maxAge: 0) @cost(weight: "10")
-  staticField: String! @cacheControl(maxAge: 0) @cost(weight: "10")
+    @cacheControl(maxAge: 0)
+  bookById(id: Int!): Book @cost(weight: "10") @cacheControl(maxAge: 0)
+  staticField: String! @cost(weight: "10") @cacheControl(maxAge: 0)
 }
 
 type Mutation {
@@ -123,10 +127,10 @@ type Author implements Entity & Node {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   "This is some information."
-  someInfo: String @cacheControl(maxAge: 0) @cost(weight: "10")
+  someInfo: String @cost(weight: "10") @cacheControl(maxAge: 0)
   """
   Gets the additional info.
   
@@ -138,16 +142,16 @@ type Author implements Entity & Node {
   additionalInfo("Some argument" someArg: String!): String!
   additionalInfo1(someArg1: String!, someArg2: String!): String!
   authorsPure: [Author!]!
-  authorsQuery: [Author!]! @cacheControl(maxAge: 0) @cost(weight: "10")
+  authorsQuery: [Author!]! @cost(weight: "10") @cacheControl(maxAge: 0)
   authorsNeedsPostProcessor: [Author!]!
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   authorsHasPostProcessor: [Author!]!
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   id: ID!
   name: String!
-  address: Address @cacheControl(maxAge: 0) @cost(weight: "10")
+  address: Address @cost(weight: "10") @cacheControl(maxAge: 0)
   idString: String!
 }
 
@@ -171,7 +175,7 @@ type AuthorsEdge {
 
 type Book implements Node & Entity @shareable {
   id: ID!
-  author: Author @cacheControl(maxAge: 0) @cost(weight: "10")
+  author: Author @cost(weight: "10") @cacheControl(maxAge: 0)
   chapter(
     "Returns the first _n_ elements from the list."
     first: Int
@@ -189,8 +193,8 @@ type Book implements Node & Entity @shareable {
       sizedFields: ["edges", "nodes"]
       requireOneSlicingArgument: false
     )
-    @cacheControl(maxAge: 0)
     @cost(weight: "10")
+    @cacheControl(maxAge: 0)
   idAndTitle: String!
   bookUri: String!
   title: String!
@@ -219,7 +223,7 @@ type BooksEdge {
 type Chapter implements Node {
   id: ID! @cost(weight: "10")
   fooBar: String!
-  book: Book @cacheControl(maxAge: 0) @cost(weight: "10")
+  book: Book @cost(weight: "10") @cacheControl(maxAge: 0)
   number: Int!
   title: String!
   bookId: Int!
@@ -255,15 +259,16 @@ type Magazine {
 "A connection to a list of items."
 type MagazineConnection {
   "A list of edges."
-  edges: [MagazineEdge!] @cacheControl(maxAge: 0) @cost(weight: "10")
+  edges: [MagazineEdge!] @cost(weight: "10") @cacheControl(maxAge: 0)
   "A flattened list of the nodes"
-  nodes: [Magazine!] @cacheControl(maxAge: 0) @cost(weight: "10")
+  nodes: [Magazine!] @cost(weight: "10") @cacheControl(maxAge: 0)
   "Identifies the total count of items in the connection."
-  totalCount: Int! @cacheControl(maxAge: 0) @cost(weight: "10")
+  totalCount: Int! @cost(weight: "10") @cacheControl(maxAge: 0)
   "Information to aid in pagination."
   pageInfo: PageInfo!
 }
 
+"An edge in a streaming connection."
 type MagazineEdge {
   "The item at the end of the edge."
   node: Magazine!
@@ -312,6 +317,7 @@ type PublisherConnection {
   totalCount: Int! @cost(weight: "10")
 }
 
+"An edge in a connection."
 type PublisherEdge {
   "The item at the end of the edge."
   node: Publisher!

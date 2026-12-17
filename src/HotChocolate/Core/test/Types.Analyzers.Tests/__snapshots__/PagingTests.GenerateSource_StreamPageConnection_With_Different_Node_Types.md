@@ -665,7 +665,6 @@ namespace TestNamespace.Types.Root
                 descriptor,
                 typeof(global::TestNamespace.Types.Root.Queries),
                 new global::HotChocolate.Types.QueryTypeAttribute());
-            configuration.ConfigurationsAreApplied = true;
 
             var naming = descriptor.Extend().Context.Naming;
 

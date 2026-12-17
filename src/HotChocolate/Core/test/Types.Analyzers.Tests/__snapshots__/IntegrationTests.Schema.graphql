@@ -204,6 +204,7 @@ type MagazineConnection {
   pageInfo: PageInfo!
 }
 
+"An edge in a streaming connection."
 type MagazineEdge {
   "The item at the end of the edge."
   node: Magazine!
@@ -240,6 +241,7 @@ type PublisherConnection {
   totalCount: Int!
 }
 
+"An edge in a connection."
 type PublisherEdge {
   "The item at the end of the edge."
   node: Publisher!
