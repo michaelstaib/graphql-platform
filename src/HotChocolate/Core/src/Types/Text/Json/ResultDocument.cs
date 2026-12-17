@@ -638,7 +638,7 @@ public sealed partial class ResultDocument : IDisposable
         {
             var selections = selectionSet.Selections;
 
-            if (_wideIncludeFlags is null
+            if (_includeFlags.Overflow is null
                 && _metaDb.TryAppendRows((selections.Length * 2) + 2, out var start, out var rows))
             {
                 WriteObjectRows(rows, start, parent, selectionSet.Id, selections);
