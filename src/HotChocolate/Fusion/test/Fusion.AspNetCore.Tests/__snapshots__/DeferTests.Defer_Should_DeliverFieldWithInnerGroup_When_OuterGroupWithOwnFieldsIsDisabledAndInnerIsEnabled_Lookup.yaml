@@ -305,8 +305,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "ba16b10bfde20270ebdfdd97bad6522c#defer_0"
-          hash: "792d5816ab4df5a5b9c722b63ac93618#defer_0"
+          id: ba16b10bfde20270ebdfdd97bad6522c#defer_0
+          hash: 792d5816ab4df5a5b9c722b63ac93618#defer_0
           shortHash: 792d5816
       nodes:
         - id: 1
@@ -372,8 +372,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "ba16b10bfde20270ebdfdd97bad6522c#defer_1"
-          hash: "792d5816ab4df5a5b9c722b63ac93618#defer_1"
+          id: ba16b10bfde20270ebdfdd97bad6522c#defer_1
+          hash: 792d5816ab4df5a5b9c722b63ac93618#defer_1
           shortHash: 792d5816
       nodes:
         - id: 1

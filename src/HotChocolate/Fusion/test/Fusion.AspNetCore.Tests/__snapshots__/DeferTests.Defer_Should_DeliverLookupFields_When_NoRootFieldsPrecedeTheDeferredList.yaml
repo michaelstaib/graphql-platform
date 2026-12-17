@@ -359,8 +359,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "5e88fb81d3a530d0ee29a48ef3973b85#defer_0"
-          hash: "c51834c2b046167efb5bbf12883ad742#defer_0"
+          id: 5e88fb81d3a530d0ee29a48ef3973b85#defer_0
+          hash: c51834c2b046167efb5bbf12883ad742#defer_0
           shortHash: c51834c2
       nodes:
         - id: 1

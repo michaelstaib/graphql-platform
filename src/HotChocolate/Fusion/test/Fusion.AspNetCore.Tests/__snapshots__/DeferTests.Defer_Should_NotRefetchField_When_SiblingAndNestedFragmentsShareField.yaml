@@ -304,8 +304,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "2d12c888f928e82f4654457ba4c9686a#defer_0"
-          hash: "8bdac0c124bc91d73e25f1adf3b32245#defer_0"
+          id: 2d12c888f928e82f4654457ba4c9686a#defer_0
+          hash: 8bdac0c124bc91d73e25f1adf3b32245#defer_0
           shortHash: 8bdac0c1
       nodes:
         - id: 1
@@ -354,8 +354,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "2d12c888f928e82f4654457ba4c9686a#defer_1"
-          hash: "8bdac0c124bc91d73e25f1adf3b32245#defer_1"
+          id: 2d12c888f928e82f4654457ba4c9686a#defer_1
+          hash: 8bdac0c124bc91d73e25f1adf3b32245#defer_1
           shortHash: 8bdac0c1
       nodes:
         - id: 1
@@ -421,8 +421,8 @@ operationPlan:
               }
             }
           kind: Query
-          id: "2d12c888f928e82f4654457ba4c9686a#defer_2"
-          hash: "8bdac0c124bc91d73e25f1adf3b32245#defer_2"
+          id: 2d12c888f928e82f4654457ba4c9686a#defer_2
+          hash: 8bdac0c124bc91d73e25f1adf3b32245#defer_2
           shortHash: 8bdac0c1
       nodes:
         - id: 1

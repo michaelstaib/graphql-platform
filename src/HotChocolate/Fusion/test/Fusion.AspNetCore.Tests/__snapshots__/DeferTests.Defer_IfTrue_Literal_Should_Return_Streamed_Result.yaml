@@ -241,8 +241,8 @@ operationPlan:
             }
           name: GetUser
           kind: Query
-          id: "3e709a754742e4e2f99f9a418730de35#defer_0"
-          hash: "7ac6afe2865afdd6489dd8413c33101e#defer_0"
+          id: 3e709a754742e4e2f99f9a418730de35#defer_0
+          hash: 7ac6afe2865afdd6489dd8413c33101e#defer_0
           shortHash: 7ac6afe2
       nodes:
         - id: 1
