@@ -152,6 +152,7 @@ public sealed partial class OperationPlanner
                         ImmutableHashSet<int>.Empty.Add(dependentStepId),
                         depthUpdates is null ? stepDepth : workItem.ParentDepth,
                         workItem.Conditions,
+                        allowSourceSchemaReentry: false,
                         workItem.SourceSchemaNodePolicy);
                 }
             }
