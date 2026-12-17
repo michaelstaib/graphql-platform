@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using HotChocolate.Buffers;
 using HotChocolate.Execution.DependencyInjection;
 using HotChocolate.Execution.Instrumentation;
 using HotChocolate.Execution.Processing;
@@ -74,6 +75,8 @@ internal sealed class OperationExecutionMiddleware
 
             using (_diagnosticEvents.ExecuteOperation(context))
             {
+                context.AttachMemory(new MemoryArena());
+
                 if (operation.Definition.Operation is OperationType.Subscription)
                 {
                     context.Result = await _subscriptionExecutor
@@ -216,11 +219,14 @@ internal sealed class OperationExecutionMiddleware
             IExecutionResult[] resultBuffer,
             int length)
         {
+            // the batch items share one arena, which is sealed once the batch execution has finished.
+            var memory = operationContextBuffer[0].OperationContext.Memory;
+
             for (var i = 0; i < length; i++)
             {
                 if (resultBuffer[i].IsStreamResult() && operationContextBuffer[i] is { } contextOwner)
                 {
-                    resultBuffer[i].RegisterForCleanup(contextOwner);
+                    resultBuffer[i].RegisterForCleanup(new StreamedContextRelease(memory, contextOwner));
 
                     // Ownership now belongs to the stream, so we drop it from the buffer to keep
                     // ReleaseResources from disposing (and pooling) the context a second time.
@@ -298,7 +304,19 @@ internal sealed class OperationExecutionMiddleware
 
             if (result.IsStreamResult())
             {
-                result.RegisterForCleanup(operationContextOwner);
+                // the arena is sealed once the stream was read to the end and the execution has finished.
+                // A stream that is disposed earlier abandons the operation context, because
+                // the outstanding work may still use it.
+                var owner = operationContextOwner;
+                var memory = operationContext.Memory;
+                result.RegisterForCleanup(
+                    () =>
+                    {
+                        if (memory.IsSealed)
+                        {
+                            owner.Dispose();
+                        }
+                    });
                 operationContextOwner = null;
             }
 
@@ -431,6 +449,19 @@ internal sealed class OperationExecutionMiddleware
         }
 
         return true;
+    }
+
+    // a stream that is disposed before the batch execution has finished abandons
+    // the operation context, because the outstanding work may still use it.
+    private sealed class StreamedContextRelease(MemoryArena memory, OperationContextOwner contextOwner) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (memory.IsSealed)
+            {
+                contextOwner.Dispose();
+            }
+        }
     }
 
     public static RequestMiddlewareConfiguration Create()

@@ -33,6 +33,7 @@ internal sealed partial class OperationContext
     private IExecutionDiagnosticEvents _diagnosticEvents = null!;
     private IDictionary<string, object?> _contextData = null!;
     private CancellationToken _requestAborted;
+    private CancellationTokenSource? _cancellationTokenSource;
     private Operation _operation = null!;
     private IVariableValueCollection _variables = null!;
     private IServiceProvider _services = null!;
@@ -92,6 +93,19 @@ internal sealed partial class OperationContext
         }
 
         Result.RegisterForCleanup(action);
+    }
+
+    private CancellationTokenSource ResetCancellationTokenSource()
+    {
+        var source = _cancellationTokenSource;
+
+        if (source is null || !source.TryReset())
+        {
+            source?.Dispose();
+            _cancellationTokenSource = source = new CancellationTokenSource();
+        }
+
+        return source;
     }
 
     public bool IsSharedScheduler => !ReferenceEquals(_workScheduler, _currentWorkScheduler);
@@ -178,9 +192,22 @@ internal sealed partial class OperationContext
         _resolvers = scopedServices.GetRequiredService<ResolverProvider>();
         _diagnosticEvents = _schema.Services.GetRequiredService<IExecutionDiagnosticEvents>();
         _contextData = requestContext.ContextData;
-        _requestAborted = requestAbortedOverride.CanBeCanceled
+        var requestAborted = requestAbortedOverride.CanBeCanceled
             ? requestAbortedOverride
             : requestContext.RequestAborted;
+
+        if (operation.HasIncrementalParts
+            && variableIndex < 0
+            && operation.Definition.Operation is not Language.OperationType.Subscription)
+        {
+            var cancellation = ResetCancellationTokenSource();
+            RequestCleanup = new RequestCleanup(cancellation, requestAborted);
+            _requestAborted = cancellation.Token;
+        }
+        else
+        {
+            _requestAborted = requestAborted;
+        }
         _operation = operation;
         _variables = variables;
         _services = scopedServices;
@@ -325,6 +352,7 @@ internal sealed partial class OperationContext
             _resolveQueryRootValue = null!;
             _batchDispatcher = null!;
             _memory = null;
+            RequestCleanup?.DetachCancellation();
             RequestCleanup = null;
             RootContext = null!;
             _branchId = int.MinValue;
