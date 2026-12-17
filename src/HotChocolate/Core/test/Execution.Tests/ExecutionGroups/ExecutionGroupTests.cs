@@ -1294,7 +1294,7 @@ public class ExecutionGroupTests
     }
 
     [Fact]
-    public async Task Execute_Should_RunInternalSelectionOutsideSequence_When_InternalSelectionMatchesMemberPath()
+    public async Task Execute_Should_SkipInternalSelection_When_ItMatchesMemberPath()
     {
         // arrange
         var script = new ExecutionScript();
@@ -1310,20 +1310,12 @@ public class ExecutionGroupTests
             "{ connection { hidden: nodes @fusion__requirement { name } nodes { name } edges } }",
             cts.Token);
 
-        await script.Started("connection.hidden");
         await script.Started("connection.nodes");
-        var eventsWhileInternalSelectionRuns = script.Events.Order().ToArray();
         script.Release("connection.nodes");
-        script.Release("connection.hidden");
         var result = await execution.WaitAsync(s_timeout, TestContext.Current.CancellationToken);
 
         // assert
-        eventsWhileInternalSelectionRuns.MatchInlineSnapshots(
-        [
-            "start connection.hidden",
-            "start connection.nodes"
-        ]);
-        script.Events.Where(e => !e.EndsWith(".hidden", StringComparison.Ordinal)).MatchInlineSnapshots(
+        script.Events.MatchInlineSnapshots(
         [
             "start connection.nodes",
             "end connection.nodes",
