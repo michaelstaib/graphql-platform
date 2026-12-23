@@ -3808,9 +3808,9 @@ public sealed class FetchResultStoreTests : FusionTestBase
             SelectionPath.Root.AppendField("items"),
             [],
             [
-                Requirement(schema, "__fusion_1_id", "id", new NonNullTypeNode(new NamedTypeNode("ID"))),
-                Requirement(schema, "__fusion_2_weight", "weight", new NamedTypeNode("Int")),
-                Requirement(schema, "__fusion_3_fragile", "fragile", new NamedTypeNode("Boolean"))
+                Requirement("__fusion_1_id", "id", new NonNullTypeNode(new NamedTypeNode("ID"))),
+                Requirement("__fusion_2_weight", "weight", new NamedTypeNode("Int")),
+                Requirement("__fusion_3_fragile", "fragile", new NamedTypeNode("Boolean"))
             ]);
 
         // assert
@@ -3856,7 +3856,7 @@ public sealed class FetchResultStoreTests : FusionTestBase
             SelectionPath.Root.AppendField("items"),
             [],
             [
-                Requirement(schema, longKey, "id", new NonNullTypeNode(new NamedTypeNode("ID")))
+                Requirement(longKey, "id", new NonNullTypeNode(new NamedTypeNode("ID")))
             ]);
 
         // assert
