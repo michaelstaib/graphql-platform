@@ -981,6 +981,175 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
         }
     }
 
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnDocument_When_DirectTransportReadsNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"field":"ok"}}"""));
+        using var handler = new SocketsHttpHandler();
+        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Equal(
+                """{"data":{"field":"ok"}}""",
+                collector.SingleDocument?.Root.GetRawText());
+            Assert.Null(collector.Single);
+            Assert.Equal(1, collector.Count);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnMergeItems_When_DirectTransportReadsNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"_0_field":"a","_1_field":"b"}}"""));
+        using var handler = new SocketsHttpHandler();
+        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+        var collector = new SourceSchemaResultCollector(initialCapacity: 2);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.AliasBatchItems);
+            Assert.Null(collector.Single);
+            Assert.Equal(2, collector.Count);
+            Assert.False(collector.HasErrors);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnResult_When_DirectTransportReadsErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"field":null},"errors":[{"message":"boom"}]}"""));
+        using var handler = new SocketsHttpHandler();
+        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Null(collector.SingleDocument);
+            Assert.NotNull(collector.Single);
+            Assert.True(collector.HasErrors);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    // The other client fails every send, so only the direct transport can answer a request.
+    private static HttpSourceSchemaClient CreateDirectClient(
+        SourceSchemaClientCapabilities capabilities,
+        Uri baseAddress,
+        SocketsHttpHandler handler,
+        DirectHttp11Pool pool)
+    {
+        var configuration = new HttpSourceSchemaClientConfiguration(
+            "A",
+            baseAddress,
+            capabilities: capabilities);
+        var graphQLClient = new DefaultGraphQLHttpClient(
+            new HttpClient(
+                new StaticResponseHandler(
+                    () => throw new InvalidOperationException("The direct transport was not used."),
+                    "application/json")),
+            disposeInnerClient: true);
+
+        return new HttpSourceSchemaClient(
+            graphQLClient,
+            configuration,
+            annotateOperationKind: false,
+            aliasBatchQueryCache: null,
+            DirectHttp11Client.TryCreate(
+                handler,
+                baseAddress,
+                configuration.DefaultAcceptHeaderValue,
+                configuration.BatchingAcceptHeaderValue,
+                _ => pool));
+    }
+
+    private static DirectHttp11PoolKey CreatePoolKey(Uri uri, SocketsHttpHandler handler)
+        => new(
+            uri.IdnHost,
+            uri.Port,
+            handler.MaxConnectionsPerServer,
+            handler.ConnectTimeout,
+            handler.PooledConnectionLifetime,
+            handler.PooledConnectionIdleTimeout);
+
     private static HttpSourceSchemaClient CreateClient(
         SourceSchemaClientCapabilities capabilities,
         string contentType,

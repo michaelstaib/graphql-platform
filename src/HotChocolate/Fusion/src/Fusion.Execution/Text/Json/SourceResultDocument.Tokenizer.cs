@@ -593,7 +593,7 @@ ReadPropertyName:
 
                     // The next window starts with the name, so the name is compared as a whole.
                     if (TShape.HasShape
-                        && containerShapes[stackIndex - 1] >= 0
+                        && objectContainer.ShapeNode >= 0
                         && data.Length - position <= MinStitchExtension)
                     {
                         resumeStep = ResumeStep.AfterComma;

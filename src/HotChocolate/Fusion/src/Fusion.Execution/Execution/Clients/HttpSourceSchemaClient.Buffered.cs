@@ -36,7 +36,50 @@ public sealed partial class HttpSourceSchemaClient
             return ExecuteAliasBatchBufferedAsync(context, in request, sink, cancellationToken);
         }
 
-        return ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
+        return _canUseDirectTransport
+            && context.HasExecutionDeadline
+            && request.Variables.Length <= 1
+            && !request.RequiresFileUpload
+            ? ExecuteSingleDirectAsync(context, request, sink, cancellationToken)
+            : ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
+    }
+
+    private async ValueTask ExecuteSingleDirectAsync(
+        OperationPlanContext context,
+        SourceSchemaClientRequest request,
+        ISourceSchemaResultSink sink,
+        CancellationToken cancellationToken)
+    {
+        var node = request.Node;
+        var variables = request.Variables;
+        var variableValues = variables.IsDefaultOrEmpty ? VariableValues.Empty : variables[0];
+        var resultShape = request.ResultShape?.Single;
+
+        var outcome = await _directClient!.TryExecuteSingleAsync(
+            request.OperationSourceText.Value,
+            variableValues,
+            _onError,
+            context.Memory,
+            resultShape,
+            cancellationToken).ConfigureAwait(false);
+
+        if (outcome.Handled)
+        {
+            var document = outcome.Document!;
+            context.TrackTransport(node, _configuration.BaseAddress, outcome.RawContentType);
+
+            if (_configuration.OnSourceSchemaResult is null
+                && !document.Root.TryGetProperty(ErrorsProperty, out _)
+                && sink.TryOnSingleDocumentNoErrors(document))
+            {
+                return;
+            }
+
+            OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
+            return;
+        }
+
+        await ExecuteSingleBufferedAsync(context, request, sink, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask ExecuteSingleBufferedAsync(
