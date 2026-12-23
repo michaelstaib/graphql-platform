@@ -53,7 +53,7 @@ internal static class AliasBatchResponseSplitter
 
         const int stackRootCursorLimit = 64;
         uint[]? rentedRootCursors = null;
-        Span<uint> rootCursors = items.Length <= stackRootCursorLimit
+        var rootCursors = items.Length <= stackRootCursorLimit
             ? stackalloc uint[items.Length]
             : (rentedRootCursors = ArrayPool<uint>.Shared.Rent(items.Length)).AsSpan(0, items.Length);
 
