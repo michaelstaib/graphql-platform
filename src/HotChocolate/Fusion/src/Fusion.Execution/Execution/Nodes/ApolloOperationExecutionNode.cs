@@ -330,14 +330,24 @@ public sealed class ApolloOperationExecutionNode : ExecutionNode
             return ExecutionStatus.Failed;
         }
 
-        var result = results.Single;
         var hasSomeErrors = results.HasErrors;
         var pendingMerge = default(PendingMerge);
         var hasPendingMerge = false;
 
         try
         {
-            if (result is not null)
+            if (results.SingleDocument is { } document)
+            {
+                pendingMerge = PendingMerge.RepresentationDocument(
+                    this,
+                    schemaName,
+                    s_entitiesSource,
+                    _resultSelectionSet,
+                    representation,
+                    document);
+                hasPendingMerge = true;
+            }
+            else if (results.Single is { } result)
             {
                 pendingMerge = PendingMerge.RepresentationSingle(
                     this,
@@ -348,7 +358,10 @@ public sealed class ApolloOperationExecutionNode : ExecutionNode
                     result,
                     hasSomeErrors);
                 hasPendingMerge = true;
+            }
 
+            if (hasPendingMerge)
+            {
                 // ExecuteAsync reports the completion of this node right after we return,
                 // and that signal wakes the executor for the merge as well.
                 context.EnqueuePendingMergeBeforeCompletion(pendingMerge);

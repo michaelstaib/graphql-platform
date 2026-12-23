@@ -3663,6 +3663,170 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
         Assert.Equal("foos[0].name", error.Path!.Print());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddRepresentationResult_Should_ReturnRentedPath_When_MergeCompletes(bool wrapped)
+    {
+        // arrange
+        var schema = ComposeSchema(MergeSchemaA, MergeSchemaB);
+        var plan = PlanOperation(schema, "{ foos { id name } bars { id title } }");
+        var fooDefinition = GetLookupDefinition(plan, "fooById");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateMergeStore(
+            schema,
+            plan,
+            """{"data":{"foos":[{"id":"1"}],"bars":[]}}""",
+            resultArena,
+            sourceArena);
+
+        var rentedBefore = CountRentedPaths(store);
+        var representation = RentResultPath(
+            store,
+            CreateLookupRepresentation(store, schema, "Foo", fooDefinition));
+        var answer = ParseAnswer(sourceArena, """{"data":{"_entities":[{"name":"a"}]}}""");
+
+        // act
+        AddAnswer(store, answer, representation, fooDefinition.ResultSelectionSet, wrapped);
+
+        // assert
+        Assert.Equal(rentedBefore, CountRentedPaths(store));
+        Assert.Equal("""{"foos":[{"id":"1","name":"a"}],"bars":[]}""", RenderData(store));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddRepresentationResult_Should_KeepPathAndAnswerUntilCleanup_When_LookupThrows(
+        bool wrapped)
+    {
+        // arrange
+        var schema = ComposeSchema(MergeSchemaA, MergeSchemaB);
+        var plan = PlanOperation(schema, "{ foos { id name } bars { id title } }");
+        var fooDefinition = GetLookupDefinition(plan, "fooById");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateMergeStore(
+            schema,
+            plan,
+            """{"data":{"foos":[{"id":"1"}],"bars":[]}}""",
+            resultArena,
+            sourceArena);
+
+        var representation = RentResultPath(
+            store,
+            CreateLookupRepresentation(store, schema, "Foo", fooDefinition));
+        var rentedBefore = CountRentedPaths(store);
+        var answer = ParseAnswer(sourceArena, """{"data":{"_enti\uD800":0}}""");
+
+        // act
+        var exception = Record.Exception(
+            () => AddAnswer(
+                store,
+                answer,
+                representation,
+                fooDefinition.ResultSelectionSet,
+                wrapped));
+        var rentedAfterThrow = CountRentedPaths(store);
+        store.Clean(maxCollectTargetRetainLength: 256, maxDictionaryRetainCapacity: 256);
+
+        // assert
+        Assert.IsType<InvalidOperationException>(exception);
+        Assert.Equal(rentedBefore, rentedAfterThrow);
+        Assert.Equal(0, CountRentedPaths(store));
+        Assert.Throws<ObjectDisposedException>(() => answer.Root.GetProperty("data"));
+    }
+
+    [Theory]
+    [InlineData("""{"data":{"_entities":[]}}""", true)]
+    [InlineData("""{"data":{"_entities":[]}}""", false)]
+    [InlineData("{}", true)]
+    [InlineData("{}", false)]
+    public void AddRepresentationResult_Should_NotKeepPathsRented_When_AnswerHasNoEntities(
+        string answerJson,
+        bool wrapped)
+    {
+        // arrange
+        var schema = ComposeSchema(MergeSchemaA, MergeSchemaB);
+        var plan = PlanOperation(schema, "{ foos { id name } bars { id title } }");
+        var fooDefinition = GetLookupDefinition(plan, "fooById");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateMergeStore(
+            schema,
+            plan,
+            """{"data":{"foos":[{"id":"1"},{"id":"1"}],"bars":[]}}""",
+            resultArena,
+            sourceArena);
+
+        var representation = CreateLookupRepresentation(store, schema, "Foo", fooDefinition);
+        var rentedBefore = CountRentedPaths(store);
+        var answer = ParseAnswer(sourceArena, answerJson);
+
+        // act
+        AddAnswer(store, answer, representation, fooDefinition.ResultSelectionSet, wrapped);
+
+        // assert
+        Assert.Equal(rentedBefore, CountRentedPaths(store));
+        Assert.Equal(
+            ["foos[0].name", "foos[1].name"],
+            store.Errors!.Select(error => error.Path!.Print()));
+    }
+
+    private static bool AddAnswer(
+        FetchResultStore store,
+        SourceResultDocument answer,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet,
+        bool wrapped)
+    {
+        var sourcePath = SelectionPath.Root.AppendField("_entities");
+
+        return wrapped
+            ? store.AddRepresentationResult(
+                sourcePath,
+                new SourceSchemaResult(CompactPath.Root, answer),
+                representation,
+                resultSelectionSet,
+                containsErrors: false)
+            : store.AddRepresentationResultNoErrors(
+                sourcePath,
+                answer,
+                representation,
+                resultSelectionSet);
+    }
+
+    private static SourceResultDocument ParseAnswer(MemoryArena arena, string answerJson)
+    {
+        var answer = Encoding.UTF8.GetBytes(answerJson);
+        return SourceResultDocument.Parse(arena, answer, answer.Length);
+    }
+
+    /// <summary>
+    /// Replaces the only result path of the representation with a copy rented from the path pool.
+    /// </summary>
+    private static RepresentationValue RentResultPath(
+        FetchResultStore store,
+        RepresentationValue representation)
+    {
+        var path = Assert.Single(representation.ResultPaths).Path;
+        var segments = store.PathPool.Rent();
+        segments[0] = path.Length;
+        path.Segments.CopyTo(segments.AsSpan(1));
+
+        return representation with
+        {
+            ResultPaths = [new EntityResultPath(new CompactPath(segments), default)]
+        };
+    }
+
+    private static int CountRentedPaths(FetchResultStore store)
+        => store.PathPool.OwnedCount - store.PathPool.FreeCount;
+
     private static FusionSchemaDefinition ComposeConcreteBranchSchema()
         => ComposeSchema(
             AbstractBranchSchema.Replace("data: Foo", "data: Qux", StringComparison.Ordinal)
