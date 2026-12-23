@@ -35,6 +35,12 @@ internal readonly struct CompositeObjectContext
     /// </summary>
     public SelectionSet? SelectionSet => _selectionSet;
 
+    internal CompositeResultDocument Document => _document;
+
+    internal CompositeResultDocument.Cursor ObjectStartCursor => _objectStartCursor;
+
+    internal int NumberOfRows => _numberOfRows;
+
     /// <summary>
     /// Gets a value indicating whether the properties of the object are the selections of
     /// <see cref="SelectionSet"/>.
