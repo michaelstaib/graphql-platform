@@ -1772,7 +1772,8 @@ public sealed class HttpPostMiddlewareTests(TestServerFactory serverFactory)
 
         // act
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
-        var content = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        var content = await response.Content.ReadAsStringAsync(
+            TestContext.Current.CancellationToken);
         await listener.ResponseCompleted.WaitAsync(
             TimeSpan.FromSeconds(30),
             TestContext.Current.CancellationToken);

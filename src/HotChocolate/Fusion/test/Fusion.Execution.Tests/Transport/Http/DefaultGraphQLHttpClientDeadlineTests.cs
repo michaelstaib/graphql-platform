@@ -185,7 +185,7 @@ public sealed class DefaultGraphQLHttpClientDeadlineTests
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
         // assert
-        Assert.Equal("""{"query":"{ number }"}""", handler.Body);
+        handler.Body.MatchInlineSnapshot("""{"query":"{ number }"}""");
     }
 
     [Fact]

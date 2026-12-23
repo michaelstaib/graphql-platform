@@ -158,9 +158,11 @@ public sealed class DefaultGraphQLHttpClient : GraphQLHttpClient
 
 #if FUSION
         // A request with a deadline skips the timeout and cancellation setup of the HTTP client.
-        var invoker = request.HasDeadline && requestMessage.RequestUri is { IsAbsoluteUri: true }
-            ? _invoker
-            : null;
+        var invoker = _invoker is not null
+            && request.HasDeadline
+            && requestMessage.RequestUri is { IsAbsoluteUri: true }
+                ? _invoker
+                : null;
 
         // The request is only read after the send to invoke the received hook.
         if (request is { HasFinalCallbacks: true, OnMessageReceived: null })
