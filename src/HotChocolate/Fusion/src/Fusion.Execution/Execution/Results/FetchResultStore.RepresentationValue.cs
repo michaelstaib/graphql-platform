@@ -39,87 +39,128 @@ internal sealed partial class FetchResultStore
         ArgumentNullException.ThrowIfNull(sourcePath);
         ArgumentNullException.ThrowIfNull(result);
 
-        var dataElement = GetDataElement(sourcePath, result);
-        var errors = containsErrors ? result.Errors : null;
-        var errorTrie = containsErrors ? GetErrorTrie(sourcePath, errors?.Trie) : null;
-        var resultPaths = representation.ResultPaths.AsSpan();
-
         lock (_lock)
         {
             _memory.Add(result);
 
-            try
+            var errors = containsErrors ? result.Errors : null;
+            var added = AddRepresentationResultUnsafe(
+                sourcePath,
+                GetDataElement(sourcePath, result),
+                errors,
+                containsErrors ? GetErrorTrie(sourcePath, errors?.Trie) : null,
+                representation.ResultPaths.AsSpan(),
+                resultSelectionSet);
+
+            // An exception is reported at these paths, so they stay rented when one is thrown.
+            ReturnRepresentationPathSegmentsUnsafe(representation);
+            ReturnPathSegmentsUnsafe(result);
+
+            return added;
+        }
+    }
+
+    public bool AddRepresentationResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+        ArgumentNullException.ThrowIfNull(document);
+
+        lock (_lock)
+        {
+            _memory.Add(document);
+
+            document.Root.TryGetProperty("data"u8, out var rootData);
+            var added = AddRepresentationResultUnsafe(
+                sourcePath,
+                GetDataElement(sourcePath, rootData, firstSegment: 0),
+                errors: null,
+                errorTrie: null,
+                representation.ResultPaths.AsSpan(),
+                resultSelectionSet);
+
+            // An exception is reported at these paths, so they stay rented when one is thrown.
+            ReturnRepresentationPathSegmentsUnsafe(representation);
+
+            return added;
+        }
+    }
+
+    private bool AddRepresentationResultUnsafe(
+        SelectionPath sourcePath,
+        SourceResultElement dataElement,
+        SourceSchemaErrors? errors,
+        ErrorTrie? errorTrie,
+        ReadOnlySpan<EntityResultPath> resultPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var hasSourceErrors = errors is not null
+            && (!errors.RootErrors.IsDefaultOrEmpty
+                || errorTrie?.FindFirstError() is not null);
+
+        if (dataElement.ValueKind is not JsonValueKind.Array)
+        {
+            if (hasSourceErrors)
             {
-                var hasSourceErrors = errors is not null
-                    && (!errors.RootErrors.IsDefaultOrEmpty
-                        || errorTrie?.FindFirstError() is not null);
-
-                if (dataElement.ValueKind is not JsonValueKind.Array)
-                {
-                    if (hasSourceErrors)
-                    {
-                        return SaveRepresentationSourceErrorsUnsafe(
-                            _result.Data,
-                            errors!,
-                            errorTrie,
-                            resultPaths,
-                            resultSelectionSet);
-                    }
-
-                    return SaveRepresentationProtocolErrorUnsafe(
-                        _result.Data,
-                        ThrowHelper.InvalidRepresentationResultKind(sourcePath, dataElement.ValueKind),
-                        resultPaths,
-                        resultSelectionSet);
-                }
-
-                var resultCount = dataElement.GetArrayLength();
-                if (resultPaths.IsEmpty || resultCount != resultPaths.Length)
-                {
-                    if (hasSourceErrors
-                        && !SaveRepresentationSourceErrorsUnsafe(
-                            _result.Data,
-                            errors!,
-                            errorTrie,
-                            resultPaths,
-                            resultSelectionSet))
-                    {
-                        return false;
-                    }
-
-                    return SaveRepresentationProtocolErrorUnsafe(
-                        _result.Data,
-                        ThrowHelper.RepresentationResultCountMismatch(
-                            sourcePath,
-                            resultCount,
-                            resultPaths.Length),
-                        resultPaths,
-                        resultSelectionSet);
-                }
-
-                if (errors?.RootErrors is { Length: > 0 } rootErrors)
-                {
-                    _errors ??= [];
-
-                    foreach (var rootError in rootErrors)
-                    {
-                        _errors.Add(_errorHandler.Handle(rootError));
-                    }
-                }
-
-                return SaveRepresentationResultUnsafe(
+                return SaveRepresentationSourceErrorsUnsafe(
                     _result.Data,
-                    dataElement,
+                    errors!,
                     errorTrie,
                     resultPaths,
                     resultSelectionSet);
             }
-            finally
+
+            return SaveRepresentationProtocolErrorUnsafe(
+                _result.Data,
+                ThrowHelper.InvalidRepresentationResultKind(sourcePath, dataElement.ValueKind),
+                resultPaths,
+                resultSelectionSet);
+        }
+
+        var resultCount = dataElement.GetArrayLength();
+        if (resultPaths.IsEmpty || resultCount != resultPaths.Length)
+        {
+            if (hasSourceErrors
+                && !SaveRepresentationSourceErrorsUnsafe(
+                    _result.Data,
+                    errors!,
+                    errorTrie,
+                    resultPaths,
+                    resultSelectionSet))
             {
-                ReturnRepresentationPathSegmentsUnsafe(representation);
-                ReturnPathSegmentsUnsafe(result);
+                return false;
+            }
+
+            return SaveRepresentationProtocolErrorUnsafe(
+                _result.Data,
+                ThrowHelper.RepresentationResultCountMismatch(
+                    sourcePath,
+                    resultCount,
+                    resultPaths.Length),
+                resultPaths,
+                resultSelectionSet);
+        }
+
+        if (errors?.RootErrors is { Length: > 0 } rootErrors)
+        {
+            _errors ??= [];
+
+            foreach (var rootError in rootErrors)
+            {
+                _errors.Add(_errorHandler.Handle(rootError));
             }
         }
+
+        return SaveRepresentationResultUnsafe(
+            _result.Data,
+            dataElement,
+            errorTrie,
+            resultPaths,
+            resultSelectionSet);
     }
 
     public RepresentationValue CreateRepresentationVariableValue(
@@ -2222,7 +2263,7 @@ internal sealed partial class FetchResultStore
                     target,
                     resultSelectionSet,
                     error,
-                    target.CompactPath))
+                    targetPath))
             {
                 return true;
             }

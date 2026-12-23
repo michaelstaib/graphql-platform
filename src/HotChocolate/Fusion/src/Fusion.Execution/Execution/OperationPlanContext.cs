@@ -950,6 +950,25 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         }
     }
 
+    internal void AddRepresentationResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddRepresentationResultNoErrors(
+                sourcePath,
+                document,
+                representation,
+                resultSelectionSet);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
     internal void AddErrors(
         IError error,
         ResultSelectionSet resultSelectionSet,
