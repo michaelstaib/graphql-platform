@@ -78,13 +78,77 @@ internal ref struct MinimizedJsonEmitter
         get => ref Unsafe.Add(ref MemoryMarshal.GetReference(LiteralBlocks), 2 * BlockSize);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteStartObject() => WriteStart(JsonConstants.OpenBrace);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteStartArray() => WriteStart(JsonConstants.OpenBracket);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteEndObject() => WriteEnd(JsonConstants.CloseBrace);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteEndArray() => WriteEnd(JsonConstants.CloseBracket);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void CheckObjectDepth()
+    {
+        if (_depth >= _maxDepth)
+        {
+            ThrowMaxDepthExceeded();
+        }
+    }
+
+    /// <summary>
+    /// Emits any pending comma separator and returns a reference to the current output span and
+    /// starting position so the caller can capture the formatted bytes of a single value.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ref byte BeginValueCapture(out int startPosition)
+    {
+        if (_needsSeparator)
+        {
+            var position = _position;
+
+            if (_span.Length - position < 1)
+            {
+                Grow(1);
+                position = _position;
+            }
+
+            Unsafe.Add(ref MemoryMarshal.GetReference(_span), position) = JsonConstants.Comma;
+            _position = position + 1;
+            _needsSeparator = false;
+        }
+
+        startPosition = _position;
+        return ref MemoryMarshal.GetReference(_span);
+    }
+
+    /// <summary>
+    /// Returns the bytes written since <see cref="BeginValueCapture"/> when the writer remained
+    /// within the same output span.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryEndValueCapture(
+        ref byte startSpanReference,
+        int startPosition,
+        out ReadOnlySpan<byte> captured)
+    {
+        ref var currentSpanReference = ref MemoryMarshal.GetReference(_span);
+
+        if (Unsafe.AreSame(ref startSpanReference, ref currentSpanReference)
+            && _position > startPosition)
+        {
+            captured = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.Add(ref currentSpanReference, startPosition),
+                _position - startPosition);
+            return true;
+        }
+
+        captured = default;
+        return false;
+    }
 
     /// <summary>
     /// Writes a property name token that already contains the quotes and the colon.
@@ -335,11 +399,12 @@ internal ref struct MinimizedJsonEmitter
         _position = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteStart(byte token)
     {
         if (_depth >= _maxDepth)
         {
-            ThrowHelper.ThrowInvalidOperationException_MaxDepthExceeded();
+            ThrowMaxDepthExceeded();
         }
 
         var position = _position;
@@ -361,6 +426,7 @@ internal ref struct MinimizedJsonEmitter
         _needsSeparator = false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteEnd(byte token)
     {
         var position = _position;
@@ -380,6 +446,10 @@ internal ref struct MinimizedJsonEmitter
             _depth--;
         }
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowMaxDepthExceeded()
+        => ThrowHelper.ThrowInvalidOperationException_MaxDepthExceeded();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Span<byte> GetSpan(int size)
@@ -425,6 +495,7 @@ internal ref struct MinimizedJsonEmitter
         Vector128.LoadUnsafe(ref source, 16).StoreUnsafe(ref destination, 16);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void Grow(int size)
     {
         if (_position > 0)
