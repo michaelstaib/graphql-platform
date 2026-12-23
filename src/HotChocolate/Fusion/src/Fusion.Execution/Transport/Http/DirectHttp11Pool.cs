@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using HotChocolate.Fusion.Execution;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -16,6 +17,9 @@ internal sealed class DirectHttp11Connection : IDisposable
 {
     public const int DefaultRecvBufferSize = 8 * 1024;
 
+    private ValueTask<int> _receive;
+    private CancellationTokenSource? _drainCancellation;
+
     public DirectHttp11Connection(Socket socket, long createdAt)
     {
         Socket = socket;
@@ -29,17 +33,64 @@ internal sealed class DirectHttp11Connection : IDisposable
 
     public byte[] RecvBuffer { get; set; } = new byte[DefaultRecvBufferSize];
 
+    /// <summary>
+    /// Gets the source that ends the drain of an answer when it is canceled.
+    /// It is created with the first drain.
+    /// </summary>
+    public CancellationTokenSource DrainCancellation => _drainCancellation ??= new();
+
     public long CreatedAt { get; }
 
     public long LastUsedAt { get; set; }
-
-    public bool IsReused { get; set; }
 
     public bool IsLifetimeExpired(long now, long maxLifetimeTicks)
         => maxLifetimeTicks > 0 && (now - CreatedAt) >= maxLifetimeTicks;
 
     public bool IsIdleExpired(long now, long maxIdleTicks)
         => maxIdleTicks > 0 && (now - LastUsedAt) >= maxIdleTicks;
+
+    /// <summary>
+    /// Starts to receive the answer of the next request into <see cref="RecvBuffer"/>.
+    /// Returns <see langword="false"/> when the receive has already completed.
+    /// </summary>
+    public bool TryStartReceive(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _receive = Socket.ReceiveAsync(
+                RecvBuffer.AsMemory(),
+                SocketFlags.None,
+                cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            _receive = ValueTask.FromException<int>(exception);
+        }
+
+        return !_receive.IsCompleted;
+    }
+
+    /// <summary>
+    /// Hands the started receive to the caller, who must await it once.
+    /// </summary>
+    public ValueTask<int> TakeReceive()
+    {
+        var receive = _receive;
+        _receive = default;
+        return receive;
+    }
+
+    /// <summary>
+    /// Cancels <see cref="DrainCancellation"/> after the given timeout.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> never cancels it.
+    /// </summary>
+    public void CancelDrainAfter(TimeSpan timeout)
+    {
+        if (timeout != Timeout.InfiniteTimeSpan)
+        {
+            DrainCancellation.CancelAfter(timeout);
+        }
+    }
 
     public void PrepareForReuse(long now)
     {
@@ -50,12 +101,17 @@ internal sealed class DirectHttp11Connection : IDisposable
             RecvBuffer = new byte[DefaultRecvBufferSize];
         }
 
-        IsReused = true;
         LastUsedAt = now;
     }
 
     public void Dispose()
     {
+        if (_receive.IsFaulted)
+        {
+            // Observes the exception of a receive that nobody awaits.
+            _ = _receive.AsTask().Exception;
+        }
+
         try
         {
             Socket.Dispose();
@@ -64,13 +120,15 @@ internal sealed class DirectHttp11Connection : IDisposable
         {
             // Ignore disposal errors on already-closed sockets.
         }
+
+        _drainCancellation?.Dispose();
     }
 }
 
 /// <summary>
 /// A bounded LIFO pool of keep-alive TCP sockets for a single HTTP/1.1 endpoint.
 /// </summary>
-internal sealed class DirectHttp11Pool : IDisposable
+internal sealed class DirectHttp11Pool
 {
     private static readonly long s_dnsCacheTicks = 60 * Stopwatch.Frequency;
     private static readonly long s_scavengeIntervalTicks = 30 * Stopwatch.Frequency;
@@ -95,7 +153,6 @@ internal sealed class DirectHttp11Pool : IDisposable
     private IPAddress[]? _cachedAddresses;
     private long _dnsResolvedAt;
     private long _lastScavengeAt;
-    private bool _disposed;
 
     public DirectHttp11Pool(DirectHttp11PoolKey key)
     {
@@ -118,88 +175,73 @@ internal sealed class DirectHttp11Pool : IDisposable
         }
     }
 
+    /// <summary>
+    /// Gets a connection that has started to receive the answer of the next request.
+    /// The caller must pass it to either <see cref="Return"/> or <see cref="Discard"/> once.
+    /// </summary>
     public ValueTask<DirectHttp11Connection> AcquireAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        DirectHttp11Connection? expiredFirst = null;
-        List<DirectHttp11Connection>? expiredExtra = null;
-        TaskCompletionSource<DirectHttp11Connection?>? waiter = null;
-        var shouldConnect = false;
-        var now = Stopwatch.GetTimestamp();
-
-        lock (_sync)
+        while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            while (_idleCount > 0)
+            DirectHttp11Connection? idle = null;
+            DirectHttp11Connection? expiredFirst = null;
+            List<DirectHttp11Connection>? expiredExtra = null;
+            TaskCompletionSource<DirectHttp11Connection?>? waiter = null;
+            var now = Stopwatch.GetTimestamp();
+
+            lock (_sync)
             {
-                var conn = _idle[--_idleCount]!;
-                _idle[_idleCount] = null;
-
-                if (!conn.IsLifetimeExpired(now, _maxLifetimeTicks)
-                    && !conn.IsIdleExpired(now, _maxIdleTicks))
+                while (idle is null && _idleCount > 0)
                 {
-                    DisposeExpired(expiredFirst, expiredExtra);
-                    return new ValueTask<DirectHttp11Connection>(conn);
+                    var conn = _idle[--_idleCount]!;
+                    _idle[_idleCount] = null;
+
+                    if (!conn.IsLifetimeExpired(now, _maxLifetimeTicks)
+                        && !conn.IsIdleExpired(now, _maxIdleTicks))
+                    {
+                        idle = conn;
+                    }
+                    else
+                    {
+                        _totalConnections--;
+                        TrackExpired(conn, ref expiredFirst, ref expiredExtra);
+                    }
                 }
 
-                _totalConnections--;
-                TrackExpired(conn, ref expiredFirst, ref expiredExtra);
+                if (idle is null)
+                {
+                    if (_totalConnections < _maxConnections)
+                    {
+                        _totalConnections++;
+                    }
+                    else
+                    {
+                        _waiters ??= new Queue<TaskCompletionSource<DirectHttp11Connection?>>();
+                        waiter = new TaskCompletionSource<DirectHttp11Connection?>(
+                            TaskCreationOptions.RunContinuationsAsynchronously);
+                        _waiters.Enqueue(waiter);
+                    }
+                }
             }
 
-            if (_totalConnections < _maxConnections)
+            DisposeExpired(expiredFirst, expiredExtra);
+
+            if (idle is null)
             {
-                _totalConnections++;
-                shouldConnect = true;
+                return waiter is null
+                    ? ConnectAndTrackAsync(cancellationToken)
+                    : WaitForConnectionAsync(waiter, cancellationToken);
             }
-            else
+
+            if (idle.TryStartReceive(cancellationToken))
             {
-                _waiters ??= new Queue<TaskCompletionSource<DirectHttp11Connection?>>();
-                waiter = new TaskCompletionSource<DirectHttp11Connection?>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                _waiters.Enqueue(waiter);
+                return new ValueTask<DirectHttp11Connection>(idle);
             }
+
+            Discard(idle);
         }
-
-        DisposeExpired(expiredFirst, expiredExtra);
-
-        if (shouldConnect)
-        {
-            return ConnectAndTrackAsync(cancellationToken);
-        }
-
-        return WaitForConnectionAsync(waiter!, cancellationToken);
-    }
-
-    public ValueTask<DirectHttp11Connection> AcquireFreshAsync(CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        TaskCompletionSource<DirectHttp11Connection?>? waiter = null;
-        var shouldConnect = false;
-
-        lock (_sync)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_totalConnections < _maxConnections)
-            {
-                _totalConnections++;
-                shouldConnect = true;
-            }
-            else
-            {
-                _waiters ??= new Queue<TaskCompletionSource<DirectHttp11Connection?>>();
-                waiter = new TaskCompletionSource<DirectHttp11Connection?>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                _waiters.Enqueue(waiter);
-            }
-        }
-
-        return shouldConnect
-            ? ConnectAndTrackAsync(cancellationToken)
-            : WaitForFreshConnectionAsync(waiter!, cancellationToken);
     }
 
     public void Return(DirectHttp11Connection connection)
@@ -215,12 +257,12 @@ internal sealed class DirectHttp11Pool : IDisposable
 
         lock (_sync)
         {
-            if (_disposed || connection.IsLifetimeExpired(now, _maxLifetimeTicks))
+            if (connection.IsLifetimeExpired(now, _maxLifetimeTicks))
             {
                 _totalConnections--;
                 disposeReturned = true;
 
-                if (!_disposed && TryDequeueLiveWaiter(out waiterToConnect))
+                if (TryDequeueLiveWaiter(out waiterToConnect))
                 {
                     _totalConnections++;
                 }
@@ -278,52 +320,15 @@ internal sealed class DirectHttp11Pool : IDisposable
         ReleaseConnectionSlot();
     }
 
-    public void Dispose()
-    {
-        DirectHttp11Connection?[] toDispose;
-        int count;
-        Queue<TaskCompletionSource<DirectHttp11Connection?>>? waiters;
-
-        lock (_sync)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            toDispose = _idle;
-            count = _idleCount;
-            _idle = [];
-            _idleCount = 0;
-            waiters = _waiters;
-            _waiters = null;
-        }
-
-        for (var i = 0; i < count; i++)
-        {
-            toDispose[i]?.Dispose();
-            toDispose[i] = null;
-        }
-
-        if (waiters is not null)
-        {
-            while (waiters.TryDequeue(out var waiter))
-            {
-                waiter.TrySetException(new ObjectDisposedException(nameof(DirectHttp11Pool)));
-            }
-        }
-    }
-
     private void ReleaseConnectionSlot()
     {
-        TaskCompletionSource<DirectHttp11Connection?>? waiterToConnect = null;
+        TaskCompletionSource<DirectHttp11Connection?>? waiterToConnect;
 
         lock (_sync)
         {
             _totalConnections--;
 
-            if (!_disposed && TryDequeueLiveWaiter(out waiterToConnect))
+            if (TryDequeueLiveWaiter(out waiterToConnect))
             {
                 _totalConnections++;
             }
@@ -395,22 +400,14 @@ internal sealed class DirectHttp11Pool : IDisposable
 
         if (conn is not null)
         {
-            return conn;
+            if (conn.TryStartReceive(cancellationToken))
+            {
+                return conn;
+            }
+
+            // The new connection takes over the slot of the closed one.
+            conn.Dispose();
         }
-
-        return await ConnectAndTrackAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async ValueTask<DirectHttp11Connection> WaitForFreshConnectionAsync(
-        TaskCompletionSource<DirectHttp11Connection?> waiter,
-        CancellationToken cancellationToken)
-    {
-        await using var reg = cancellationToken.Register(
-            static state => ((TaskCompletionSource<DirectHttp11Connection?>)state!).TrySetCanceled(),
-            waiter);
-
-        var conn = await waiter.Task.ConfigureAwait(false);
-        conn?.Dispose();
 
         return await ConnectAndTrackAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -420,7 +417,16 @@ internal sealed class DirectHttp11Pool : IDisposable
         try
         {
             var socket = await ConnectSocketAsync(cancellationToken).ConfigureAwait(false);
-            return new DirectHttp11Connection(socket, Stopwatch.GetTimestamp());
+            var connection = new DirectHttp11Connection(socket, Stopwatch.GetTimestamp());
+
+            if (connection.TryStartReceive(cancellationToken))
+            {
+                return connection;
+            }
+
+            connection.Dispose();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw ThrowHelper.UnexpectedReceiveOnNewConnection(_host, _port);
         }
         catch
         {

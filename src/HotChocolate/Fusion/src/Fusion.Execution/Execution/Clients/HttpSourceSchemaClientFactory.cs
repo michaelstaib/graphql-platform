@@ -24,7 +24,9 @@ internal sealed class HttpSourceSchemaClientFactory
 #endif
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, SharedClientEntry> _sharedClients = [];
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, AliasBatchQueryCache> _aliasBatchQueryCaches = [];
-    private readonly ConcurrentDictionary<DirectHttp11PoolKey, DirectHttp11Pool> _directPools = new();
+    private readonly ConditionalWeakTable<
+        SocketsHttpHandler,
+        ConcurrentDictionary<DirectHttp11PoolKey, DirectHttp11Pool>> _directPools = [];
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptionsMonitor<HttpClientFactoryOptions>? _httpClientFactoryOptions;
     private readonly IDisposable? _optionsChangeRegistration;
@@ -160,8 +162,14 @@ internal sealed class HttpSourceSchemaClientFactory
             directClient);
     }
 
-    private DirectHttp11Pool GetOrCreateDirectPool(DirectHttp11PoolKey key)
-        => _directPools.GetOrAdd(key, static k => new DirectHttp11Pool(k));
+    // The pools are never disposed, because requests may still use them. They become unreachable
+    // together with their handler, and the garbage collector then closes their connections.
+    private DirectHttp11Pool GetOrCreateDirectPool(
+        SocketsHttpHandler handler,
+        DirectHttp11PoolKey key)
+        => _directPools
+            .GetValue(handler, static _ => new())
+            .GetOrAdd(key, static k => new DirectHttp11Pool(k));
 
     private void InvalidateSharedClients()
     {
@@ -176,18 +184,6 @@ internal sealed class HttpSourceSchemaClientFactory
             }
 
             _sharedClients.Clear();
-            DisposeDirectPools();
-        }
-    }
-
-    private void DisposeDirectPools()
-    {
-        foreach (var pair in _directPools)
-        {
-            if (_directPools.TryRemove(pair.Key, out var pool))
-            {
-                pool.Dispose();
-            }
         }
     }
 
@@ -212,11 +208,7 @@ internal sealed class HttpSourceSchemaClientFactory
         return handlerLifetime;
     }
 
-    public void Dispose()
-    {
-        _optionsChangeRegistration?.Dispose();
-        DisposeDirectPools();
-    }
+    public void Dispose() => _optionsChangeRegistration?.Dispose();
 
     private sealed record SharedClientEntry(SharedSourceSchemaClient? Client, bool AnnotateOperationKind)
     {
