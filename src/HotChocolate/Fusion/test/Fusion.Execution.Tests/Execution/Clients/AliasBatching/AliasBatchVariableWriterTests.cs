@@ -152,6 +152,28 @@ public sealed class AliasBatchVariableWriterTests
             """{"search":"abc","_0___fusion_1_id":"1","_1___fusion_1_id":"2"}""");
     }
 
+    [Fact]
+    public void Write_Should_HandleAllScalarKindsAndEscapedStrings_When_SingleSegmentScalarObject()
+    {
+        // arrange
+        using var memory = new ChunkedArrayWriter();
+        using var document = ParseLookup(
+            "query($shared: String, $__fusion_1_s: String, $__fusion_1_n: Float, $__fusion_1_b: Boolean, $__fusion_1_x: String){f(s:$__fusion_1_s,n:$__fusion_1_n,b:$__fusion_1_b,x:$__fusion_1_x){name(q:$shared)}}");
+        var shared = GetVariableDefinition(document, "shared");
+        var items = new[]
+        {
+            CreateItem(memory, document, """{"shared":"ok","__fusion_1_s":"a\"b\\c","__fusion_1_n":-12.5e+2,"__fusion_1_b":true,"__fusion_1_x":null}"""),
+            CreateItem(memory, document, """{"shared":"ok","__fusion_1_s":"","__fusion_1_n":0,"__fusion_1_b":false,"__fusion_1_x":"z"}""")
+        };
+
+        // act
+        var json = Write(items, [shared]);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """{"shared":"ok","_0___fusion_1_s":"a\"b\\c","_0___fusion_1_n":-12.5e+2,"_0___fusion_1_b":true,"_0___fusion_1_x":null,"_1___fusion_1_s":"","_1___fusion_1_n":0,"_1___fusion_1_b":false,"_1___fusion_1_x":"z"}""");
+    }
+
     private static string Write(
         AliasBatchItem[] items,
         List<Utf8VariableDefinitionNode> sharedVariables)

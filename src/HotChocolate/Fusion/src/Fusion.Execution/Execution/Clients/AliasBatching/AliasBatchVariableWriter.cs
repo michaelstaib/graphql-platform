@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using HotChocolate.Language;
 using HotChocolate.Text.Json;
@@ -12,6 +13,7 @@ namespace HotChocolate.Fusion.Execution.Clients.AliasBatching;
 internal static class AliasBatchVariableWriter
 {
     private const int StackBufferLength = 256;
+    private const int StackSharedFlagLimit = 32;
 
     /// <summary>
     /// Writes the merged variable values of <paramref name="items"/>.
@@ -24,25 +26,310 @@ internal static class AliasBatchVariableWriter
         ReadOnlySpan<AliasBatchItem> items,
         List<Utf8VariableDefinitionNode> sharedVariables)
     {
-        var sharedWritten = sharedVariables.Count == 0
+        var sharedCount = sharedVariables.Count;
+        var sharedWritten = sharedCount == 0
             ? []
-            : new bool[sharedVariables.Count];
+            : sharedCount <= StackSharedFlagLimit
+                ? stackalloc bool[sharedCount]
+                : new bool[sharedCount];
+
+        Span<byte> prefixedNameStackBuffer = stackalloc byte[StackBufferLength];
+        var prefixedNameBuffer = new ScratchBuffer(prefixedNameStackBuffer);
 
         writer.WriteStartObject();
 
-        for (var i = 0; i < items.Length; i++)
+        try
         {
-            var values = items[i].Variables.Values;
-
-            if (values.IsEmpty)
+            for (var i = 0; i < items.Length; i++)
             {
-                continue;
-            }
+                var values = items[i].Variables.Values;
 
-            WriteItem(writer, i, values.AsSequence(), sharedVariables, sharedWritten);
+                if (values.IsEmpty)
+                {
+                    continue;
+                }
+
+                var sequence = values.AsSequence();
+
+                if (sequence.IsSingleSegment
+                    && TryWriteSimpleSingleSegmentItem(
+                        writer,
+                        i,
+                        sequence.FirstSpan,
+                        sharedVariables,
+                        sharedWritten,
+                        ref prefixedNameBuffer))
+                {
+                    continue;
+                }
+
+                WriteItem(writer, i, sequence, sharedVariables, sharedWritten, ref prefixedNameBuffer);
+            }
+        }
+        finally
+        {
+            prefixedNameBuffer.Dispose();
         }
 
         writer.WriteEndObject();
+    }
+
+    /// <summary>
+    /// Fast path for a minimized or whitespace-formatted single-segment JSON object whose
+    /// property names are unescaped and whose values are JSON scalars (strings, numbers, booleans,
+    /// null). Falls back to <see cref="Utf8JsonReader"/> without having written partial output
+    /// when a nested container or escape sequence is encountered.
+    /// </summary>
+    private static bool TryWriteSimpleSingleSegmentItem(
+        JsonWriter writer,
+        int index,
+        ReadOnlySpan<byte> data,
+        List<Utf8VariableDefinitionNode> sharedVariables,
+        Span<bool> sharedWritten,
+        ref ScratchBuffer prefixedNameBuffer)
+    {
+        var pos = SkipWs(data, 0);
+
+        if (pos >= data.Length || data[pos] != (byte)'{')
+        {
+            return false;
+        }
+
+        pos = SkipWs(data, pos + 1);
+
+        if (pos >= data.Length)
+        {
+            return false;
+        }
+
+        if (data[pos] == (byte)'}')
+        {
+            return true;
+        }
+
+        // First validate and verify all properties are simple scalar values so we never emit
+        // partial output before falling back on complex nested objects/arrays or escapes.
+        var scanPos = pos;
+
+        while (true)
+        {
+            if (scanPos >= data.Length || data[scanPos] != (byte)'"')
+            {
+                return false;
+            }
+
+            scanPos++;
+
+            while (scanPos < data.Length)
+            {
+                var b = data[scanPos];
+
+                if (b == (byte)'"')
+                {
+                    break;
+                }
+
+                if (b == (byte)'\\' || b < (byte)' ')
+                {
+                    return false;
+                }
+
+                scanPos++;
+            }
+
+            if (scanPos >= data.Length)
+            {
+                return false;
+            }
+
+            scanPos = SkipWs(data, scanPos + 1);
+
+            if (scanPos >= data.Length || data[scanPos] != (byte)':')
+            {
+                return false;
+            }
+
+            scanPos = SkipWs(data, scanPos + 1);
+
+            if (!TryScanScalarValue(data, ref scanPos))
+            {
+                return false;
+            }
+
+            scanPos = SkipWs(data, scanPos);
+
+            if (scanPos >= data.Length)
+            {
+                return false;
+            }
+
+            if (data[scanPos] == (byte)',')
+            {
+                scanPos = SkipWs(data, scanPos + 1);
+                continue;
+            }
+
+            if (data[scanPos] != (byte)'}')
+            {
+                return false;
+            }
+
+            break;
+        }
+
+        // Now emit all properties directly without Utf8JsonReader overhead.
+        var hasShared = sharedVariables.Count > 0;
+
+        while (true)
+        {
+            pos++; // skip opening '"'
+            var nameStart = pos;
+
+            while (data[pos] != (byte)'"')
+            {
+                pos++;
+            }
+
+            var name = data[nameStart..pos];
+            pos = SkipWs(data, pos + 1);
+            pos = SkipWs(data, pos + 1); // skip ':'
+
+            var valueStart = pos;
+            TryScanScalarValue(data, ref pos);
+            var value = data[valueStart..pos];
+
+            if (hasShared)
+            {
+                var sharedIndex = IndexOfShared(sharedVariables, name);
+
+                if (sharedIndex >= 0)
+                {
+                    if (!sharedWritten[sharedIndex])
+                    {
+                        sharedWritten[sharedIndex] = true;
+                        writer.WritePropertyName(name);
+                        writer.WriteRawValue(value);
+                    }
+                }
+                else
+                {
+                    var buffer = prefixedNameBuffer.GetSpan(AliasBatchPrefixHelper.GetNameBufferLength(name.Length));
+                    writer.WritePropertyName(AliasBatchPrefixHelper.ComposeName(buffer, index, name));
+                    writer.WriteRawValue(value);
+                }
+            }
+            else
+            {
+                var buffer = prefixedNameBuffer.GetSpan(AliasBatchPrefixHelper.GetNameBufferLength(name.Length));
+                writer.WritePropertyName(AliasBatchPrefixHelper.ComposeName(buffer, index, name));
+                writer.WriteRawValue(value);
+            }
+
+            pos = SkipWs(data, pos);
+
+            if (data[pos] == (byte)',')
+            {
+                pos = SkipWs(data, pos + 1);
+                continue;
+            }
+
+            return true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SkipWs(ReadOnlySpan<byte> data, int pos)
+    {
+        while ((uint)pos < (uint)data.Length
+            && data[pos] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            pos++;
+        }
+
+        return pos;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryScanScalarValue(ReadOnlySpan<byte> data, ref int pos)
+    {
+        if (pos >= data.Length)
+        {
+            return false;
+        }
+
+        var first = data[pos];
+
+        if (first == (byte)'"')
+        {
+            pos++;
+
+            while (pos < data.Length)
+            {
+                var b = data[pos];
+
+                if (b == (byte)'"')
+                {
+                    pos++;
+                    return true;
+                }
+
+                if (b == (byte)'\\' || b < (byte)' ')
+                {
+                    return false;
+                }
+
+                pos++;
+            }
+
+            return false;
+        }
+
+        if (first == (byte)'-' || (uint)(first - (byte)'0') <= 9)
+        {
+            pos++;
+
+            while (pos < data.Length)
+            {
+                var b = data[pos];
+
+                if ((uint)(b - (byte)'0') <= 9
+                    || b is (byte)'.' or (byte)'e' or (byte)'E' or (byte)'+' or (byte)'-')
+                {
+                    pos++;
+                    continue;
+                }
+
+                break;
+            }
+
+            return true;
+        }
+
+        if (first == (byte)'t'
+            && pos + 4 <= data.Length
+            && data.Slice(pos, 4).SequenceEqual("true"u8))
+        {
+            pos += 4;
+            return true;
+        }
+
+        if (first == (byte)'f'
+            && pos + 5 <= data.Length
+            && data.Slice(pos, 5).SequenceEqual("false"u8))
+        {
+            pos += 5;
+            return true;
+        }
+
+        if (first == (byte)'n'
+            && pos + 4 <= data.Length
+            && data.Slice(pos, 4).SequenceEqual("null"u8))
+        {
+            pos += 4;
+            return true;
+        }
+
+        return false;
     }
 
     private static void WriteItem(
@@ -50,7 +337,8 @@ internal static class AliasBatchVariableWriter
         int index,
         ReadOnlySequence<byte> values,
         List<Utf8VariableDefinitionNode> sharedVariables,
-        Span<bool> sharedWritten)
+        Span<bool> sharedWritten,
+        ref ScratchBuffer prefixedNameBuffer)
     {
         var reader = new Utf8JsonReader(values, isFinalBlock: true, state: default);
 
@@ -61,9 +349,7 @@ internal static class AliasBatchVariableWriter
 
         // A gathered name is still read while the prefixed name is composed from it, so the two
         // buffers must stay separate.
-        Span<byte> prefixedNameStackBuffer = stackalloc byte[StackBufferLength];
         Span<byte> gatheredNameStackBuffer = stackalloc byte[StackBufferLength];
-        var prefixedNameBuffer = new ScratchBuffer(prefixedNameStackBuffer);
         var gatheredNameBuffer = new ScratchBuffer(gatheredNameStackBuffer);
 
         try
@@ -104,7 +390,6 @@ internal static class AliasBatchVariableWriter
         }
         finally
         {
-            prefixedNameBuffer.Dispose();
             gatheredNameBuffer.Dispose();
         }
     }

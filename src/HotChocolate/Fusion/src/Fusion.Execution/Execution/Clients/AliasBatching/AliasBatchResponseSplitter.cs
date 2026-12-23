@@ -51,12 +51,19 @@ internal static class AliasBatchResponseSplitter
             return AliasBatchSplitStatus.Invalid;
         }
 
-        var roots = ArrayPool<SourceResultElement>.Shared.Rent(items.Length);
+        const int stackRootCursorLimit = 64;
+        uint[]? rentedRootCursors = null;
+        Span<uint> rootCursors = items.Length <= stackRootCursorLimit
+            ? stackalloc uint[items.Length]
+            : (rentedRootCursors = ArrayPool<uint>.Shared.Rent(items.Length)).AsSpan(0, items.Length);
+
+        if (rentedRootCursors is not null)
+        {
+            rootCursors.Clear();
+        }
 
         try
         {
-            roots.AsSpan(0, items.Length).Clear();
-
             foreach (var property in data.EnumerateObject())
             {
                 if (!TryResolveItem(property.NameSpan, items, out var index))
@@ -64,7 +71,7 @@ internal static class AliasBatchResponseSplitter
                     return AliasBatchSplitStatus.Invalid;
                 }
 
-                roots[index] = property.Value;
+                rootCursors[index] = property.Value._cursor.Value;
             }
 
             var documentOwner = new SourceResultDocumentOwner(document, items.Length);
@@ -72,7 +79,7 @@ internal static class AliasBatchResponseSplitter
             for (var i = 0; i < items.Length; i++)
             {
                 var variables = items[i].Variables;
-                var root = roots[i];
+                var rootCursor = rootCursors[i];
                 var itemErrors = routedErrors?[i];
 
                 results[i] = new SourceSchemaResult(
@@ -80,7 +87,9 @@ internal static class AliasBatchResponseSplitter
                     document,
                     documentOwner: documentOwner,
                     // An item whose field the response does not carry has no lookup data.
-                    lookupData: root.ValueKind is JsonValueKind.Undefined ? null : root,
+                    lookupData: rootCursor == 0
+                        ? null
+                        : new SourceResultElement(document, SourceResultDocument.Cursor.FromValue(rootCursor)),
                     errors: itemErrors is null
                         ? null
                         : SourceSchemaErrors.Create(CollectionsMarshal.AsSpan(itemErrors)),
@@ -91,8 +100,10 @@ internal static class AliasBatchResponseSplitter
         }
         finally
         {
-            roots.AsSpan(0, items.Length).Clear();
-            ArrayPool<SourceResultElement>.Shared.Return(roots);
+            if (rentedRootCursors is not null)
+            {
+                ArrayPool<uint>.Shared.Return(rentedRootCursors);
+            }
         }
     }
 
