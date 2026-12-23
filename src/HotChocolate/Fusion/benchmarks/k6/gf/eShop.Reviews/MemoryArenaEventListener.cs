@@ -23,7 +23,7 @@ internal sealed class MemoryArenaEventListener : EventListener, IHostedService
     //         BufferRented / BufferReturned are Verbose, so Informational deliberately skips that
     //         firehose (millions of rows) while keeping the fresh-allocation cadence.
     //   json  (HotChocolate-Buffers-JsonMemory)         @ Verbose       - per-arena page batch
-    //         rent / return / abandon (low volume: a few events per arena seal/abandon).
+    //         rent / return / abandon (low volume: one event per arena seal/abandon).
     private static readonly Dictionary<string, (string Tag, EventLevel Level)> s_taps =
         new(StringComparer.Ordinal)
         {

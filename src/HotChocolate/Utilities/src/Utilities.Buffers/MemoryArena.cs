@@ -1,6 +1,3 @@
-#if NET10_0_OR_GREATER
-using System.Runtime.CompilerServices;
-#endif
 using static HotChocolate.Buffers.MemoryArenaEventSource;
 
 namespace HotChocolate.Buffers;
@@ -42,9 +39,6 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     // An arena that holds this many blocks rents only large pages.
     private const int BlockLimit = JsonMemory.BufferSize / JsonMemory.ArenaBlockSize;
 
-    // The arena itself holds this many pages in place of a page table.
-    private const int InlinePageCount = 7;
-
     // The arena advances through these phases. Open accepts rentals; sealed stops new rentals but
     // keeps handed-out memory valid; disposed has released its pages. The phase only moves forward.
     private const int Open = 0;
@@ -57,18 +51,13 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
 #if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
-    private InlinePages _inlinePages;
 #else
     private readonly object _lock = new();
-    private readonly byte[]?[] _inlinePages = new byte[InlinePageCount][];
 #endif
-
-    // Holds the pages after the inline ones: null when there are none, a byte[] when it is a single
-    // page, and a byte[][] table when there are more.
-    private object? _overflow;
     private MemorySegment[][]? _tables;
     private int _tableCount;
     private readonly long _id = Interlocked.Increment(ref s_nextId);
+    private byte[][] _pages = new byte[4][];
     private long _state = InitialState;
     private int _pageCount;
     private int _blockCount;
@@ -173,9 +162,9 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             // The arena is no longer open, or another thread has added a page.
         }
 
-        // A dispose during the rental may already have released the page of the slab, so the caller
-        // gets the slab only after this check.
-        ThrowIfDisposed(Volatile.Read(ref _phase));
+        // The arena may have been sealed or disposed during the rental, and a dispose may already
+        // have released the page of the slab, so the caller gets the slab only after this check.
+        ThrowIfNotOpen();
 
         // Count this rental for the seal-time summary. The plain static flag keeps the disabled
         // path to a single field read and a not-taken branch; the counters are interlocked because
@@ -200,14 +189,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         {
             // The phase is read on every attempt, so a rental that loses against a concurrent seal
             // or dispose throws instead of retrying.
-            var phase = Volatile.Read(ref _phase);
-            ThrowIfDisposed(phase);
-
-            if (phase == Sealed)
-            {
-                throw new InvalidOperationException(
-                    "The memory arena has been sealed and no longer accepts rentals.");
-            }
+            ThrowIfNotOpen();
 
             // The state is read before the page. A page is added before the state refers to it, so
             // it is missing only when no page has been rented yet or the arena was disposed.
@@ -246,14 +228,13 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
     /// <summary>
     /// Adds a page to the arena and rents the slab from its start. Returns <c>false</c> without
-    /// adding a page when the arena is not open, when its current page has room for the slab, when
-    /// that page is a large page and <paramref name="canLeaveLargePage"/> is <c>false</c>, or when
-    /// another thread has added the last block that the arena may hold.
+    /// adding a page when the arena is not open, when its current page has room for the slab, or
+    /// when that page is a large page and <paramref name="canLeaveLargePage"/> is <c>false</c>.
     /// </summary>
     private bool TryRentFromNewPage(int size, bool canLeaveLargePage, out MemorySegment segment)
     {
         // Rent the page outside the lock: allocation must never happen while the lock is held.
-        // The block limit is checked again under the lock.
+        // Concurrent rentals can therefore exceed the block limit.
         var page = size <= JsonMemory.ArenaBlockSize && _blockCount < BlockLimit
             ? JsonMemory.RentArenaBlock()
             : JsonMemory.Rent(JsonMemoryKind.Arena);
@@ -270,8 +251,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                 var room = currentPage is null ? -1 : currentPage.Length - (int)state;
 
                 if (size > room
-                    && (canLeaveLargePage || currentPage?.Length != JsonMemory.BufferSize)
-                    && (page.Length == JsonMemory.BufferSize || _blockCount < BlockLimit))
+                    && (canLeaveLargePage || currentPage?.Length != JsonMemory.BufferSize))
                 {
                     var newIndex = AddPage(page);
 
@@ -307,18 +287,8 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     // Returns null when the page index is -1 or when the arena has released its pages.
     private byte[]? GetPage(int pageIndex)
     {
-        if (pageIndex < 0)
-        {
-            return null;
-        }
-
-        if (pageIndex < InlinePageCount)
-        {
-            return Volatile.Read(ref _inlinePages[pageIndex]);
-        }
-
-        var overflow = Volatile.Read(ref _overflow);
-        return overflow is byte[][] table ? table[pageIndex - InlinePageCount] : (byte[]?)overflow;
+        var pages = Volatile.Read(ref _pages);
+        return (uint)pageIndex < (uint)pages.Length ? pages[pageIndex] : null;
     }
 
     // Adds the page to the arena and returns its index. Called under the arena lock.
@@ -326,19 +296,14 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     {
         var newIndex = _pageCount;
 
-        if (newIndex < InlinePageCount)
+        if (newIndex == _pages.Length)
         {
-            _inlinePages[newIndex] = page;
-        }
-        else if (newIndex == InlinePageCount)
-        {
-            Volatile.Write(ref _overflow, page);
-        }
-        else
-        {
-            AddPageToOverflowTable(page, newIndex - InlinePageCount);
+            var grown = new byte[_pages.Length * 2][];
+            Array.Copy(_pages, grown, _pageCount);
+            Volatile.Write(ref _pages, grown);
         }
 
+        _pages[newIndex] = page;
         _pageCount = newIndex + 1;
 
         if (page.Length == JsonMemory.ArenaBlockSize)
@@ -349,24 +314,10 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         return newIndex;
     }
 
-    private void AddPageToOverflowTable(byte[] page, int index)
+    private void ThrowIfNotOpen()
     {
-        if (_overflow is not byte[][] table)
-        {
-            table = new byte[8][];
-            table[0] = (byte[])_overflow!;
-        }
-        else if (index == table.Length)
-        {
-            Array.Resize(ref table, index * 2);
-        }
+        var phase = Volatile.Read(ref _phase);
 
-        table[index] = page;
-        Volatile.Write(ref _overflow, table);
-    }
-
-    private void ThrowIfDisposed(int phase)
-    {
 #if NET10_0_OR_GREATER
         ObjectDisposedException.ThrowIf(phase == Disposed, this);
 #else
@@ -375,6 +326,12 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             throw new ObjectDisposedException(nameof(MemoryArena));
         }
 #endif
+
+        if (phase == Sealed)
+        {
+            throw new InvalidOperationException(
+                "The memory arena has been sealed and no longer accepts rentals.");
+        }
     }
 
     /// <summary>
@@ -504,7 +461,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
         var reclaim = disposing && (previous == Sealed);
 
-        object? overflow;
+        byte[][] pages;
         int count;
         int blockCount;
         MemorySegment[][]? tables;
@@ -512,7 +469,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
         lock (_lock)
         {
-            overflow = _overflow;
+            pages = _pages;
             count = _pageCount;
             blockCount = _blockCount;
 
@@ -526,12 +483,10 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             // The state is reset before any page is released, so a concurrent rental can no longer
             // claim a slab and fails as disposed.
             Interlocked.Exchange(ref _state, InitialState);
-            Volatile.Write(ref _overflow, null);
+            Volatile.Write(ref _pages, []);
             _pageCount = 0;
             _blockCount = 0;
         }
-
-        ReleaseInlinePages(Math.Min(count, InlinePageCount), reclaim);
 
         var largePageCount = count - blockCount;
         var byteCount = ((long)blockCount * JsonMemory.ArenaBlockSize)
@@ -539,13 +494,9 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
         if (reclaim)
         {
-            if (overflow is byte[][] table)
+            if (count > 0)
             {
-                JsonMemory.Return(JsonMemoryKind.Arena, table, count - InlinePageCount);
-            }
-            else if (overflow is byte[] page)
-            {
-                JsonMemory.Return(JsonMemoryKind.Arena, page);
+                JsonMemory.Return(JsonMemoryKind.Arena, pages, count);
             }
 
             // The arena owns the tables, so on a sealed deterministic dispose it returns them to
@@ -594,28 +545,5 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         }
     }
 
-    // Removes the pages from the arena and returns them to the pool when they are reclaimed.
-    private void ReleaseInlinePages(int count, bool reclaim)
-    {
-        for (var i = 0; i < count; i++)
-        {
-            var page = _inlinePages[i]!;
-            _inlinePages[i] = null;
-
-            if (reclaim)
-            {
-                JsonMemory.Return(JsonMemoryKind.Arena, page);
-            }
-        }
-    }
-
     ~MemoryArena() => Dispose(disposing: false);
-
-#if NET10_0_OR_GREATER
-    [InlineArray(InlinePageCount)]
-    private struct InlinePages
-    {
-        private byte[]? _element0;
-    }
-#endif
 }

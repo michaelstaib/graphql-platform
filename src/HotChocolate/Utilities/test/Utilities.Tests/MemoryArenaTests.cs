@@ -114,46 +114,6 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
-    public void Rent_Should_TakeLargePage_When_CompetingRentalAddsFourthBlock()
-    {
-        // arrange
-        // the competing rental runs after the first one has chosen a block and before it adds it
-        const int size = 17 * 1024;
-        using var bufferListener = new BufferEventListener();
-        var inUseBefore = bufferListener.MeasureInUse();
-        using var arena = new MemoryArena();
-        arena.Rent(size);
-        arena.Rent(size);
-        arena.Rent(size);
-        byte[]? competing = null;
-        using var listener = new PageRentedListener(
-            () =>
-            {
-                if (competing is null)
-                {
-                    competing = [];
-                    competing = arena.Rent(size).Buffer;
-                }
-            });
-        listener.ThreadId = Environment.CurrentManagedThreadId;
-
-        // act
-        var segment = arena.Rent(size);
-        arena.Rent(JsonMemory.ArenaBlockSize);
-        RentLargePages(arena, count: 3);
-        var pageCount = arena.RentedPageCount;
-        arena.Seal();
-        arena.Dispose();
-        var inUseAfter = bufferListener.MeasureInUse();
-
-        // assert
-        Assert.Equal(JsonMemory.ArenaBlockSize, competing?.Length);
-        Assert.Equal(JsonMemory.BufferSize, segment.Buffer.Length);
-        Assert.Equal(8, pageCount);
-        Assert.Equal(inUseBefore, inUseAfter);
-    }
-
-    [Fact]
     public void Rent_Should_UseNewBlock_When_ListenerRentsDuringMemoryRented()
     {
         // arrange
@@ -476,6 +436,42 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
+    public void Rent_Should_Throw_When_ArenaIsSealedAfterPageIsAdded()
+    {
+        // arrange
+        // the event is raised within the rental, after its page was added to the arena.
+        using var listener = new BufferEventListener();
+        using var arena = new MemoryArena();
+        listener.MemoryRented = arena.Seal;
+
+        // act
+        void Act() => arena.Rent(1);
+
+        // assert
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void TryRentWithoutLeavingLargePage_Should_Throw_When_ArenaIsSealedAfterPageIsAdded()
+    {
+        // arrange
+        // the event is raised within the rental, after its page was added to the arena.
+        using var listener = new BufferEventListener();
+        using var arena = new MemoryArena();
+        listener.MemoryRented = arena.Seal;
+        var segment = default(MemorySegment);
+
+        // act
+        void Act() => arena.TryRentWithoutLeavingLargePage(74 * 1024, out segment);
+
+        // assert
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Null(segment.Buffer);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Fact]
     public void Dispose_Should_ReturnBlocksAndPagesToTheirPools_When_Sealed()
     {
         // arrange
@@ -505,34 +501,6 @@ public sealed class MemoryArenaTests
             "MemoryRented 32768",
             "ArenaSealed 4 229376 0 4 229376"
         ]);
-    }
-
-    [Theory]
-    [InlineData(7)]
-    [InlineData(8)]
-    [InlineData(9)]
-    [InlineData(15)]
-    [InlineData(20)]
-    public void Dispose_Should_ReturnAllPages_When_ArenaHoldsManyPages(int pageCount)
-    {
-        // arrange
-        // seven pages have no table, the eighth is kept on its own, and a table with eight slots
-        // that grows holds the pages after the seventh once there are nine.
-        using var listener = new BufferEventListener();
-        var inUseBefore = listener.MeasureInUse();
-        var first = new MemoryArena();
-        var pages = RentLargePages(first, pageCount);
-        first.Seal();
-
-        // act
-        first.Dispose();
-        var inUseAfter = listener.MeasureInUse();
-        using var second = new MemoryArena();
-        var recycled = RentLargePages(second, pageCount);
-
-        // assert
-        Assert.Equal(pageCount, pages.Intersect(recycled).Count());
-        Assert.Equal(inUseBefore, inUseAfter);
     }
 
     [Fact]
@@ -874,56 +842,6 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
-    public void Rent_Should_AllocatePageTable_When_ArenaExceedsEightPages()
-    {
-        // arrange
-        // the first arena leaves its pages in the pool.
-        int[] onePage = [JsonMemory.BufferSize];
-        var eightPages = Enumerable.Repeat(JsonMemory.BufferSize, 8).ToArray();
-        var ninePages = Enumerable.Repeat(JsonMemory.BufferSize, 9).ToArray();
-        MeasureAllocatedBytes(ninePages);
-
-        // act
-        var withOnePage = Enumerable.Range(0, 10).Min(_ => MeasureAllocatedBytes(onePage));
-        var withEightPages = Enumerable.Range(0, 10).Min(_ => MeasureAllocatedBytes(eightPages));
-        var withNinePages = Enumerable.Range(0, 10).Min(_ => MeasureAllocatedBytes(ninePages));
-
-        // assert
-        Assert.Equal(withOnePage, withEightPages);
-        Assert.True(withNinePages > withEightPages);
-    }
-
-    [Theory]
-    [InlineData(5, new[] { 20, 1, 20, 1, 20, 1, 20, 1, 20, 1 })]
-    [InlineData(7, new[] { 17, 17, 17, 17, 60, 69, 65, 65 })]
-    [InlineData(8, new[] { 17, 17, 17, 17, 60, 70, 70, 70 })]
-    public void Rent_Should_NotAllocate_When_SlabsWouldFitIntoFourLargePages(
-        int expectedPageCount,
-        int[] sizesInKilobytes)
-    {
-        // arrange
-        // the arena rents four blocks first, so it holds more than four arrays.
-        int[] oneSlab = [1];
-        var slabs = sizesInKilobytes.Select(size => size * 1024).ToArray();
-        using var arena = new MemoryArena();
-
-        foreach (var size in slabs)
-        {
-            arena.Rent(size);
-        }
-
-        MeasureAllocatedBytes(slabs);
-
-        // act
-        var withOneSlab = Enumerable.Range(0, 10).Min(_ => MeasureAllocatedBytes(oneSlab));
-        var withAllSlabs = Enumerable.Range(0, 10).Min(_ => MeasureAllocatedBytes(slabs));
-
-        // assert
-        Assert.Equal(expectedPageCount, arena.RentedPageCount);
-        Assert.Equal(withOneSlab, withAllSlabs);
-    }
-
-    [Fact]
     public async Task Rent_Should_Throw_When_ArenaIsDisposedAfterBlockIsAdded()
     {
         // arrange
@@ -1005,12 +923,6 @@ public sealed class MemoryArenaTests
         ];
     }
 
-    private static byte[][] RentLargePages(MemoryArena arena, int count)
-        => Enumerable
-            .Range(0, count)
-            .Select(_ => arena.Rent(JsonMemory.BufferSize).Buffer)
-            .ToArray();
-
     // Not inlined, so the arena is unreachable once the method returns.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (long ArenaId, byte[][] Arrays) RentWithoutDispose(
@@ -1026,21 +938,6 @@ public sealed class MemoryArenaTests
         }
 
         return (listener.LastArenaId, arrays);
-    }
-
-    private static long MeasureAllocatedBytes(int[] sizes)
-    {
-        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        var arena = new MemoryArena();
-
-        foreach (var size in sizes)
-        {
-            arena.Rent(size);
-        }
-
-        arena.Seal();
-        arena.Dispose();
-        return GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
     }
 
     private static Task<Exception?> StartRenting(

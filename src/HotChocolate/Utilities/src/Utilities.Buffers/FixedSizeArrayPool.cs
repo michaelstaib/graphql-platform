@@ -5,8 +5,8 @@ using static HotChocolate.Buffers.Properties.BuffersResources;
 namespace HotChocolate.Buffers;
 
 /// <summary>
-/// Pools arrays of one size. Where the runtime has a pinned object heap, no array of the pool lives
-/// on the small object heap.
+/// Pools arrays of one size. On .NET 10 and later, arrays of less than 85,000 bytes are allocated on
+/// the pinned object heap.
 /// </summary>
 internal sealed class FixedSizeArrayPool : IDisposable
 {
@@ -177,7 +177,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
             if (_bufferLength < largeObjectSize)
             {
-                return GC.AllocateUninitializedArray<byte>(_bufferLength, pinned: true);
+                return GC.AllocateArray<byte>(_bufferLength, pinned: true);
             }
 #endif
 
