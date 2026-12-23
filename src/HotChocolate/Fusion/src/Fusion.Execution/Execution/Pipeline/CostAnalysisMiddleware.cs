@@ -81,20 +81,31 @@ internal sealed class CostAnalysisMiddleware
                 _cache.TryAdd(operationId, plan);
             }
 
-            var builder = ImmutableArray.CreateBuilder<CostEstimate>(context.VariableValues.Length);
-            var adapter = new CostVariableValuesAdapter();
+            var analysisResult = context.VariableValues.Length == 1 ? plan.ConstantResult : null;
 
-            foreach (var variableValues in context.VariableValues)
+            if (analysisResult is not null)
             {
-                adapter.SetValues(variableValues);
-                var estimate = plan.Evaluate(adapter);
-                builder.Add(estimate);
+                var estimate = analysisResult.Estimates[0];
                 _diagnosticEvents.OperationCost(context, estimate.FieldCost, estimate.TypeCost);
             }
+            else
+            {
+                var builder = ImmutableArray.CreateBuilder<CostEstimate>(
+                    context.VariableValues.Length);
+                var adapter = new CostVariableValuesAdapter();
 
-            estimates = builder.MoveToImmutable();
+                foreach (var variableValues in context.VariableValues)
+                {
+                    adapter.SetValues(variableValues);
+                    var estimate = plan.Evaluate(adapter);
+                    builder.Add(estimate);
+                    _diagnosticEvents.OperationCost(context, estimate.FieldCost, estimate.TypeCost);
+                }
 
-            var analysisResult = new CostAnalysisResult(plan, estimates);
+                analysisResult = new CostAnalysisResult(plan, builder.MoveToImmutable());
+            }
+
+            estimates = analysisResult.Estimates;
             context.Features.Set(analysisResult);
 
             if ((mode & CostAnalysisMode.Enforce) == CostAnalysisMode.Enforce)

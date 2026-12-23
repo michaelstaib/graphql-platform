@@ -2268,6 +2268,32 @@ public sealed class GraphQLHttpClientTests : ServerTestBase
         Assert.Equal("readTimeout", exception.ParamName);
     }
 
+    [Fact]
+    public async Task SendAsync_Should_InvokeReceivedHook_When_StateIsNull()
+    {
+        // arrange
+        var handler = new MockHttpMessageHandler(
+            """{"data":{"number":1}}""",
+            "application/graphql-response+json");
+        using var client = new DefaultGraphQLHttpClient(new HttpClient(handler));
+        var hookCalls = new List<(GraphQLHttpRequest, HttpResponseMessage, object?)>();
+        var request = new GraphQLHttpRequest(
+            new OperationRequest("{ number }"),
+            new Uri("http://localhost:5000/graphql"))
+        {
+            OnMessageReceived = (r, message, state) => hookCalls.Add((r, message, state))
+        };
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        var (receivedRequest, receivedMessage, receivedState) = Assert.Single(hookCalls);
+        Assert.Same(request, receivedRequest);
+        Assert.Same(response.HttpResponseMessage, receivedMessage);
+        Assert.Null(receivedState);
+    }
+
     private sealed class MockHttpMessageHandler(Stream responseStream, string contentType)
         : HttpMessageHandler
     {

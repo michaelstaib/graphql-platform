@@ -137,6 +137,77 @@ public sealed class DefaultGraphQLHttpClientDeadlineTests
         Assert.Equal(HttpStatusCode.OK, receivedStatusCode);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SendAsync_Should_PassRequestAndStateToCallbacks_When_ResponseIsDelayed(
+        bool hasDeadline)
+    {
+        // arrange
+        var handler = new RecordingHandler(TimeSpan.FromMilliseconds(50));
+        using var client = new DefaultGraphQLHttpClient(
+            new HttpClient(handler, disposeHandler: false),
+            handler);
+        var configuration = new HttpSourceSchemaClientConfiguration("A", s_requestUri);
+        var createdWith = default((GraphQLHttpRequest? Request, RequestCallbackState State));
+        var receivedWith = default((GraphQLHttpRequest? Request, RequestCallbackState State));
+        var request = CreateRequest(hasDeadline);
+        request.HasFinalCallbacks = true;
+        request.State = new RequestCallbackState(null!, null!, configuration);
+        request.OnMessageCreated = (r, _, state) => createdWith = (r, state);
+        request.OnMessageReceived = (r, _, state) => receivedWith = (r, state);
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Same(request, createdWith.Request);
+        Assert.Same(configuration, createdWith.State.Configuration);
+        Assert.Same(request, receivedWith.Request);
+        Assert.Same(configuration, receivedWith.State.Configuration);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SendAsync_Should_SendCompleteBody_When_HandlerReadsContentAfterDelay(
+        bool hasDeadline)
+    {
+        // arrange
+        var handler = new RecordingHandler(TimeSpan.FromMilliseconds(50));
+        using var client = new DefaultGraphQLHttpClient(
+            new HttpClient(handler, disposeHandler: false),
+            handler);
+        var request = CreateRequest(hasDeadline);
+        request.HasFinalCallbacks = true;
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        handler.Body.MatchInlineSnapshot("""{"query":"{ number }"}""");
+    }
+
+    [Fact]
+    public async Task SendAsync_Should_InvokeReceivedCallback_When_StateIsSetWhileSending()
+    {
+        // arrange
+        var request = CreateRequest(hasDeadline: false);
+        var handler = new RecordingHandler(
+            onSend: () => request.State = new RequestCallbackState());
+        using var client = new DefaultGraphQLHttpClient(
+            new HttpClient(handler, disposeHandler: false),
+            handler);
+        HttpStatusCode? receivedStatusCode = null;
+        request.OnMessageReceived = (_, message, _) => receivedStatusCode = message.StatusCode;
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(HttpStatusCode.OK, receivedStatusCode);
+    }
+
     private static GraphQLHttpRequest CreateRequest(bool hasDeadline)
     {
         var operation = new OperationRequest(
@@ -150,7 +221,8 @@ public sealed class DefaultGraphQLHttpClientDeadlineTests
         return new GraphQLHttpRequest(operation, s_requestUri) { HasDeadline = hasDeadline };
     }
 
-    private sealed class RecordingHandler(TimeSpan? delay = null) : HttpMessageHandler
+    private sealed class RecordingHandler(TimeSpan? delay = null, Action? onSend = null)
+        : HttpMessageHandler
     {
         private readonly TaskCompletionSource _requestReceived =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -165,6 +237,8 @@ public sealed class DefaultGraphQLHttpClientDeadlineTests
 
         public string? CallbackHeader { get; private set; }
 
+        public string? Body { get; private set; }
+
         public Task WaitForRequestAsync() => _requestReceived.Task;
 
         protected override async Task<HttpResponseMessage> SendAsync(
@@ -178,12 +252,15 @@ public sealed class DefaultGraphQLHttpClientDeadlineTests
             CallbackHeader = request.Headers.TryGetValues("X-Callback", out var values)
                 ? string.Join(",", values)
                 : null;
+            onSend?.Invoke();
             _requestReceived.TrySetResult();
 
             if (delay is { } wait)
             {
                 await Task.Delay(wait, cancellationToken);
             }
+
+            Body = await request.Content!.ReadAsStringAsync(cancellationToken);
 
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
