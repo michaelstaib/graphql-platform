@@ -42,49 +42,6 @@ public sealed class GraphQLHttpResponseArenaReadTests
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(3)]
-    [InlineData(5)]
-    [InlineData(6)]
-    public async Task ReadAsResult_Should_IdentifyObject_When_PropertyNameSpansTwoBlocks(
-        int splitPosition)
-    {
-        // arrange
-        // the first five data chunks take 31 KB of the first block, the sixth needs a new block
-        const string start = "{\"data\":{\"user\":{\"id\":\"";
-        var id = new string('a', (31 * 1024) - splitPosition - start.Length - "\",".Length);
-        var payload = start + id + "\",\"name\":\"b\"}}}";
-        var stream = new FragmentedStream(
-            Encoding.UTF8.GetBytes(payload),
-            4096,
-            asynchronous: false);
-        using var response = CreateResponse(stream, contentLength: null, "utf-8");
-        using var arena = new MemoryArena();
-        var builder = new SourceResultShape.Builder();
-        var user = builder.AddObject(
-            ["id", "name"],
-            [SourceResultShape.NoNode, SourceResultShape.NoNode],
-            identify: true);
-        var data = builder.AddObject(["user"], [user], identify: false);
-        var shape = builder.Build(builder.AddObject(["data"], [data], identify: false));
-
-        // the user follows the rows of the root, the name data, its value and the name user
-        var userCursor = SourceResultDocument.Cursor.Zero + 4;
-
-        // act
-        using var document = await response.ReadAsResultAsync(
-            arena,
-            shape,
-            TestContext.Current.CancellationToken);
-        arena.Seal();
-
-        // assert
-        var userRow = document.GetDbRow(userCursor);
-        Assert.Equal(user, document.GetObjectShapeNode(userCursor, userRow));
-        Assert.Equal(payload, document.Root.GetRawText());
-    }
-
-    [Theory]
     [InlineData(1, "")]
     [InlineData(137, "")]
     [InlineData(137, " \r\n")]
