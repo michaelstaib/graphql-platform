@@ -3,11 +3,11 @@
 #
 # Publishes the k6 benchmark gateways for composite schemas and for Apollo Federation as Native AOT with the static PGO
 # profile, and runs them under fusion-code-order-recorder.py with their source schemas: the composite gateway with the
-# default transport configuration and with alias batching, then the Apollo Federation gateway. Every run is put under
-# deep-recursion load. The first run also stays idle for more than a minute and is put under load again, so that the
-# periodic work of the gateway runs. The file lists the names of the executed methods in the order of their first
-# execution, a method that several runs execute once. The methods that the file in the repository lists and no run
-# executed follow them.
+# default transport configuration and with alias batching, then the Apollo Federation gateway on the default host and
+# on the slim host of the Native AOT web API template. Every run is put under deep-recursion load. The first run also
+# stays idle for more than a minute and is put under load again, so that the periodic work of the gateway runs. The
+# file lists the names of the executed methods in the order of their first execution, a method that several runs
+# execute once. The methods that the file in the repository lists and no run executed follow them.
 #
 # Usage: .github/scripts/fusion-code-order.sh [--output <file>] [--duration <seconds>]
 #
@@ -117,18 +117,20 @@ wait_for_port() {
   return 1
 }
 
-# publish <flavor>: publishes the gateway of the benchmark in $K6_DIR/<flavor> as Native AOT to
-# $WORK_DIR/publish-<flavor>, compiled like a gateway that references the package, without a code order file. The
-# projects that the gateway references are built for its target framework only.
+# publish <flavor> <program> [property arguments...]: publishes the gateway of the benchmark in $K6_DIR/<flavor> as
+# Native AOT to $WORK_DIR/publish-<program>, compiled like a gateway that references the package, without a code order
+# file. The projects that the gateway references are built for its target framework only.
 publish() {
-  local flavor=$1 project="$K6_DIR/$1/eShop.Gateway/eShop.Gateway.csproj" framework
+  local project="$K6_DIR/$1/eShop.Gateway/eShop.Gateway.csproj" program=$2 framework
+  local publish_dir="$WORK_DIR/publish-$program"
+  shift 2
   framework="$(dotnet msbuild "$project" -getProperty:TargetFramework)"
-  echo "Publishing the $flavor gateway for $framework"
+  echo "Publishing the $program gateway for $framework"
   dotnet publish "$project" -c Release --nologo -v quiet -f "$framework" -p:TargetFrameworks="$framework" \
-    -o "$WORK_DIR/publish-$flavor" -p:PublishAot=true -p:HotChocolateFusionCodeOrder=disable \
-    -p:CustomAfterMicrosoftCommonTargets="$MSBUILD_DIR/HotChocolate.Fusion.AspNetCore.targets"
-  if [ ! -x "$WORK_DIR/publish-$flavor/eShop.Gateway" ] || [ ! -s "$WORK_DIR/publish-$flavor/eShop.Gateway.dbg" ]; then
-    echo "The $flavor gateway was not published with its debug file." >&2
+    -o "$publish_dir" -p:PublishAot=true -p:HotChocolateFusionCodeOrder=disable \
+    -p:CustomAfterMicrosoftCommonTargets="$MSBUILD_DIR/HotChocolate.Fusion.AspNetCore.targets" "$@"
+  if [ ! -x "$publish_dir/eShop.Gateway" ] || [ ! -s "$publish_dir/eShop.Gateway.dbg" ]; then
+    echo "The $program gateway was not published with its debug file." >&2
     exit 1
   fi
 }
@@ -139,11 +141,11 @@ load() {
     -e GATEWAY_ENDPOINT="http://localhost:$GATEWAY_PORT/graphql" "$2" >> "$1/k6.log" 2>&1
 }
 
-# record <name> <flavor> <gateway.far> <idle seconds>: one recorded run of the gateway of <flavor> under the load of
-# its deep-recursion script, written to <name>.order.
+# record <name> <flavor> <program> <gateway.far> <idle seconds>: one recorded run of the gateway published as <program>
+# under the load of the deep-recursion script of <flavor>, written to <name>.order.
 record() {
-  local name=$1 flavor=$2 far=$3 idle=$4
-  local run_dir="$WORK_DIR/$name" program="$WORK_DIR/publish-$flavor/eShop.Gateway"
+  local name=$1 flavor=$2 program="$WORK_DIR/publish-$3/eShop.Gateway" far=$4 idle=$5
+  local run_dir="$WORK_DIR/$name"
   local script="$K6_DIR/$flavor/deep-recursion.js"
   mkdir -p "$run_dir"
   cp "$far" "$run_dir/gateway.far"
@@ -178,8 +180,9 @@ record() {
   fi
 }
 
-publish gf
-publish af
+publish gf gf
+publish af af -p:SlimHost=false
+publish af af-slim -p:SlimHost=true
 
 # Writes a copy of the gateway configuration whose source schemas use alias batching only.
 python3 -I - "$K6_DIR/gf/eShop.Gateway/gateway.far" "$WORK_DIR/gateway-alias.far" <<'PY'
@@ -199,17 +202,24 @@ PY
 
 echo "Starting the composite source schemas"
 "$K6_DIR/gf/start-source-schemas.sh" > "$WORK_DIR/sources-composite.log" 2>&1
-record composite gf "$K6_DIR/gf/eShop.Gateway/gateway.far" "$IDLE_SECONDS"
-record composite-alias-batching gf "$WORK_DIR/gateway-alias.far" 0
+record composite gf gf "$K6_DIR/gf/eShop.Gateway/gateway.far" "$IDLE_SECONDS"
+record composite-alias-batching gf gf "$WORK_DIR/gateway-alias.far" 0
 stop_services
 
 echo "Starting the Apollo Federation source schemas"
 "$K6_DIR/af/start-source-schemas.sh" > "$WORK_DIR/sources-apollo-federation.log" 2>&1
-record apollo-federation af "$K6_DIR/af/eShop.Gateway/gateway.far" 0
+record apollo-federation af af "$K6_DIR/af/eShop.Gateway/gateway.far" 0
+record apollo-federation-slim af af-slim "$K6_DIR/af/eShop.Gateway/gateway.far" 0
 stop_services
 
+if ! grep -q CreateSlimBuilder "$WORK_DIR/apollo-federation-slim.order"; then
+  echo "The recording of the slim host does not contain CreateSlimBuilder." >&2
+  exit 1
+fi
+
 python3 -I - "$WORK_DIR/merged.order" "$REPOSITORY_FILE" "$WORK_DIR/composite.order" \
-  "$WORK_DIR/composite-alias-batching.order" "$WORK_DIR/apollo-federation.order" <<'PY'
+  "$WORK_DIR/composite-alias-batching.order" "$WORK_DIR/apollo-federation.order" \
+  "$WORK_DIR/apollo-federation-slim.order" <<'PY'
 import os, sys
 
 
