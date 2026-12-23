@@ -614,6 +614,147 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
         Assert.Equal(reference, nameTables);
     }
 
+    [Fact]
+    public void Write_Should_WriteLongSourceStrings_When_StringExceedsBlockSize()
+    {
+        // arrange
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        id
+                        name
+                        count
+                    }
+                }
+            }
+            """);
+        var medium = new string('m', 48);
+        var large = new string('L', 2500);
+        var payload = $$$"""{"item":{"children":[{"id":"1","name":"{{{medium}}}","count":1},{"id":"2","name":"{{{large}}}","count":2}]}}""";
+        using var document = Materialize(operation, [payload], sourceSegmentSize: 1024);
+
+        // act
+        var nameTables = Write(document, WriteMode.NameTables);
+        var propertyRows = Write(document, WriteMode.PropertyRows);
+        var reference = Write(document, WriteMode.Reference);
+
+        // assert
+        Assert.Equal(payload, Encoding.UTF8.GetString(nameTables));
+        Assert.Equal(propertyRows, nameTables);
+        Assert.Equal(reference, nameTables);
+    }
+
+    [Fact]
+    public void Write_Should_WriteValuesFromAllSources_When_SourceCountExceedsDirectCache()
+    {
+        // arrange
+        // 20 distinct source documents exercise both the 16-entry direct cache and the overflow slot.
+        const int sourceCount = 20;
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        id
+                        name
+                        count
+                    }
+                }
+            }
+            """);
+        var sources = new string[sourceCount];
+        var expected = new StringBuilder("""{"item":{"children":[""");
+
+        for (var s = 0; s < sourceCount; s++)
+        {
+            var sb = new StringBuilder("""{"item":{"children":[""");
+
+            for (var i = 0; i < sourceCount; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append($$"""{"id":"s{{s}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{s}}_{{i}}","count":{{(s * 100) + i}}}""");
+            }
+
+            sources[s] = sb.Append("]}}").ToString();
+        }
+
+        // FillValue rotates source index per leaf (3 leaves per child).
+        var leaf = 0;
+        for (var i = 0; i < sourceCount; i++)
+        {
+            if (i > 0)
+            {
+                expected.Append(',');
+            }
+
+            var sId = leaf++ % sourceCount;
+            var sName = leaf++ % sourceCount;
+            var sCount = leaf++ % sourceCount;
+            expected.Append($$"""{"id":"s{{sId}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{sName}}_{{i}}","count":{{(sCount * 100) + i}}}""");
+        }
+
+        expected.Append("]}}");
+        using var document = Materialize(operation, sources);
+
+        // act
+        var nameTables = Write(document, WriteMode.NameTables);
+        var propertyRows = Write(document, WriteMode.PropertyRows);
+        var reference = Write(document, WriteMode.Reference);
+
+        // assert
+        Assert.Equal(expected.ToString(), Encoding.UTF8.GetString(nameTables));
+        Assert.Equal(propertyRows, nameTables);
+        Assert.Equal(reference, nameTables);
+    }
+
+    [Fact]
+    public void Write_Should_WriteSharedObjectInFull_When_BufferWriterReusesItsSpan()
+    {
+        // arrange
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        name
+                    }
+                }
+            }
+            """);
+
+        // The first child moves the start of the shared object to position 1100 of the 2048 byte
+        // span, so its 1098 byte value does not fit into the rest of that span.
+        var first = new string('f', 1067);
+        var shared = new string('s', 1096);
+        var payload =
+            $$$"""{"item":{"children":[{"name":"{{{first}}}"},{"name":"{{{shared}}}"},{"name":"{{{shared}}}"}]}}""";
+        using var document = Materialize(operation, payload);
+        var children = document.Data.GetProperty("item").GetProperty("children");
+        var isShared = document.TryShareLeafEntity(
+            children[2].Cursor,
+            document.GetStartCursor(children[2].Cursor),
+            document.GetStartCursor(children[1].Cursor),
+            otherLeafRowOffsets: []);
+        var buffer = new ReusedSpanBufferWriter();
+        var writer = new JsonWriter(
+            buffer,
+            new JsonWriterOptions { Indented = false, SkipValidation = true });
+
+        // act
+        new CompositeResultDocument.MinimizedRawJsonFormatter(document, useNameTables: true)
+            .Write(writer);
+
+        // assert
+        Assert.True(isShared);
+        Assert.Equal(payload, Encoding.UTF8.GetString(buffer.ToArray()));
+    }
+
     private static Operation Compile(string operationText)
     {
         var document = Utf8GraphQLParser.Parse(operationText);
@@ -797,6 +938,27 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
         NameTables,
         PropertyRows,
         Reference
+    }
+
+    /// <summary>
+    /// A buffer writer that copies the committed bytes and returns the same memory every time.
+    /// </summary>
+    private sealed class ReusedSpanBufferWriter : IBufferWriter<byte>
+    {
+        private readonly byte[] _scratch = new byte[2048];
+        private readonly List<byte> _written = [];
+
+        public void Advance(int count) => _written.AddRange(_scratch.AsSpan(0, count));
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            Assert.InRange(sizeHint, 0, _scratch.Length);
+            return _scratch;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public byte[] ToArray() => [.. _written];
     }
 
     private sealed class Segment : ReadOnlySequenceSegment<byte>

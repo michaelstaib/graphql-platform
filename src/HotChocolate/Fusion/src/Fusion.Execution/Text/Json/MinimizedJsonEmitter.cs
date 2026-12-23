@@ -33,6 +33,7 @@ internal ref struct MinimizedJsonEmitter
     private readonly IBufferWriter<byte> _output;
     private readonly int _maxDepth;
     private Span<byte> _span;
+    private int _spanGeneration;
     private int _position;
     private int _depth;
     private bool _needsSeparator;
@@ -47,6 +48,7 @@ internal ref struct MinimizedJsonEmitter
         _depth = depth;
         _maxDepth = maxDepth;
         _span = default;
+        _spanGeneration = 0;
         _position = 0;
         _needsSeparator = false;
     }
@@ -100,11 +102,11 @@ internal ref struct MinimizedJsonEmitter
     }
 
     /// <summary>
-    /// Emits any pending comma separator and returns a reference to the current output span and
-    /// starting position so the caller can capture the formatted bytes of a single value.
+    /// Emits any pending comma separator and returns the generation of the current output span
+    /// and the starting position so the caller can capture the formatted bytes of a single value.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ref byte BeginValueCapture(out int startPosition)
+    public int BeginValueCapture(out int startPosition)
     {
         if (_needsSeparator)
         {
@@ -122,27 +124,22 @@ internal ref struct MinimizedJsonEmitter
         }
 
         startPosition = _position;
-        return ref MemoryMarshal.GetReference(_span);
+        return _spanGeneration;
     }
 
     /// <summary>
-    /// Returns the bytes written since <see cref="BeginValueCapture"/> when the writer remained
-    /// within the same output span.
+    /// Returns the bytes written since <see cref="BeginValueCapture"/> when no other output span
+    /// was requested since then. The buffer writer may return the same memory for a new span.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryEndValueCapture(
-        ref byte startSpanReference,
+        int spanGeneration,
         int startPosition,
         out ReadOnlySpan<byte> captured)
     {
-        ref var currentSpanReference = ref MemoryMarshal.GetReference(_span);
-
-        if (Unsafe.AreSame(ref startSpanReference, ref currentSpanReference)
-            && _position > startPosition)
+        if (spanGeneration == _spanGeneration && _position > startPosition)
         {
-            captured = MemoryMarshal.CreateReadOnlySpan(
-                ref Unsafe.Add(ref currentSpanReference, startPosition),
-                _position - startPosition);
+            captured = _span[startPosition.._position];
             return true;
         }
 
@@ -243,6 +240,35 @@ internal ref struct MinimizedJsonEmitter
         CopyBlock(ref Unsafe.Add(ref token, skipped), ref destination);
         CopyBlock(ref value, ref Unsafe.Add(ref destination, length));
         _position = position + length + valueLength;
+        _needsSeparator = true;
+    }
+
+    /// <summary>
+    /// Writes a property name token followed by a raw JSON value whose length exceeds
+    /// <see cref="BlockSize"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void WriteSeparatedPropertySpan(ref byte token, int length, ref byte value, int valueLength)
+    {
+        Debug.Assert(length is > 1 and <= BlockSize);
+        Debug.Assert(valueLength > BlockSize);
+
+        var skipped = _needsSeparator ? 0 : 1;
+        var tokenBytes = length - skipped;
+        var totalLength = tokenBytes + valueLength;
+        var position = _position;
+
+        if (_span.Length - position < Math.Max(BlockSize, totalLength))
+        {
+            Grow(Math.Max(BlockSize, totalLength));
+            position = _position;
+        }
+
+        ref var destination = ref Unsafe.Add(ref MemoryMarshal.GetReference(_span), position);
+        CopyBlock(ref Unsafe.Add(ref token, skipped), ref destination);
+        MemoryMarshal.CreateReadOnlySpan(ref value, valueLength)
+            .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref destination, tokenBytes), valueLength));
+        _position = position + totalLength;
         _needsSeparator = true;
     }
 
@@ -504,6 +530,7 @@ internal ref struct MinimizedJsonEmitter
         }
 
         _span = _output.GetSpan(Math.Max(size, MinimumSpanSize));
+        _spanGeneration++;
         _position = 0;
     }
 }
