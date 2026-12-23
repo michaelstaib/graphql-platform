@@ -237,6 +237,26 @@ public sealed class FixedSizeArrayPoolTests
         Assert.Equal(3, rented.Distinct(ReferenceEqualityComparer.Instance).Count());
     }
 
+    [Fact]
+    public void Rent_Should_ReturnArrayOutsideOfSmallObjectHeap_When_ArrayIsSmall()
+    {
+        // arrange
+        using var pool = new FixedSizeArrayPool(
+            poolId: 1,
+            ArraySize,
+            [1, 2],
+            TimeSpan.FromMinutes(10),
+            preAllocate: true);
+
+        // act
+        // the first array is pre-allocated, the second fills a slot, the third exceeds the pool.
+        var rented = RentMany(pool, 3);
+
+        // assert
+        // a new array on the small object heap would be in generation 0.
+        Assert.All(rented, array => Assert.Equal(GC.MaxGeneration, GC.GetGeneration(array)));
+    }
+
     private static FixedSizeArrayPool CreatePool(params int[] levels)
         => new(poolId: 1, ArraySize, levels, TimeSpan.FromMinutes(10), preAllocate: false);
 

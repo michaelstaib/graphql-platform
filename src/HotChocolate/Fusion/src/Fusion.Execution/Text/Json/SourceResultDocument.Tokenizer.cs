@@ -26,7 +26,8 @@ public sealed partial class SourceResultDocument
     // The result of a string read that reaches the end of the window before the closing quote.
     private const int IncompleteString = -1;
 
-    // The minimum number of bytes a copied window reads past the end of the window before it.
+    // The minimum number of bytes a copied window reads past the end of the window before it, and
+    // the maximum length of the first part of a split property name that is read again as a whole.
     private const int MinStitchExtension = 256;
 
     private static readonly SearchValues<byte> s_whiteSpaceBytes = SearchValues.Create(" \n\r\t"u8);
@@ -588,6 +589,15 @@ ReadPropertyName:
                     if (!TMode.IsWindowed || isFinal)
                     {
                         throw ThrowHelper.InvalidSourceJson(data, data.Length, offset);
+                    }
+
+                    // The next window starts with the name, so the name is compared as a whole.
+                    if (TShape.HasShape
+                        && containerShapes[stackIndex - 1] >= 0
+                        && data.Length - position <= MinStitchExtension)
+                    {
+                        resumeStep = ResumeStep.AfterComma;
+                        goto NextWindow;
                     }
 
                     stringLocation = MapLocation(position, singleChunk, ref locationChunk, ref locationChunkStart, ref locationChunkEnd);

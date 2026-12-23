@@ -112,14 +112,13 @@ public sealed partial class SourceResultDocumentTokenizerTests
     }
 
     [Fact]
-    public void ParseFilled_Should_IdentifyObjectsOrLeaveThemUnidentified_When_ChunkBoundariesMove()
+    public void ParseFilled_Should_IdentifyEveryObject_When_ChunkBoundariesMove()
     {
         // arrange
         var shape = CreateUserShape(anyRootField: false);
         var input = Encoding.UTF8.GetBytes(CreateUsersResponse(reviews: 40));
-        var expected = ParseShapeIds(input, ChunkLayout.Adjacent, shape).Split(' ');
+        var expected = ParseShapeIds(input, ChunkLayout.Adjacent, shape);
         var mismatches = new List<string>();
-        var identified = 0;
 
         // act
         foreach (var padding in GetBoundaryPaddings(input.Length))
@@ -128,23 +127,40 @@ public sealed partial class SourceResultDocumentTokenizerTests
 
             foreach (var layout in Enum.GetValues<ChunkLayout>())
             {
-                var shapeIds = ParseShapeIds(padded, layout, shape).Split(' ');
-
-                // An object whose property name lies on a chunk boundary is not identified.
-                if (shapeIds.Length != expected.Length
-                    || shapeIds.Where((id, i) => id != expected[i] && id != "-").Any())
+                if (ParseShapeIds(padded, layout, shape) != expected)
                 {
                     mismatches.Add($"{layout} {padding}");
                 }
-
-                identified += shapeIds.Count(id => id != "-");
             }
         }
 
         // assert
         Assert.Empty(mismatches);
-        Assert.Equal(41, expected.Count(id => id != "-"));
-        Assert.True(identified > 0);
+        Assert.Equal(41, expected.Split(' ').Count(id => id != "-"));
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(400)]
+    public void ParseFilled_Should_NotIdentifyAnObject_When_ALongUnknownNameIsSplit(
+        int splitPosition)
+    {
+        // arrange
+        // the name is longer than the window that is copied across the chunk boundary
+        var shape = CreateUserShape(anyRootField: false);
+        var name = new string('x', 600);
+        var json = "{\"data\":{\"user\":{\"id\":1,\"name\":\"a\",\"reviews\":[],\""
+            + name
+            + "\":true}}}";
+        var nameStart = json.IndexOf(name, StringComparison.Ordinal);
+        var padding = SourceResultDocument.GetDataChunkSize(0) - nameStart - splitPosition;
+        var input = Pad(Encoding.UTF8.GetBytes(json), padding);
+
+        // act
+        var shapeIds = ParseShapeIds(input, ChunkLayout.Separate, shape);
+
+        // assert
+        Assert.Equal("- - -", shapeIds);
     }
 
     [Fact]

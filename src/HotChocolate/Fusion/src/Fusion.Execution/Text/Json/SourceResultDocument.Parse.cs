@@ -112,15 +112,15 @@ public sealed partial class SourceResultDocument
             throw;
         }
 
+        TrimLastSegment(segments, usedChunks, lastLength);
         return new SourceResultDocument(metaDb, segments, usedChunks, shape: null);
     }
 
     /// <summary>
-    /// Parses a document whose payload has already been filled into the document's own gap-free
-    /// geometric arena chunks, recorded as <paramref name="segments"/>. The chunks must follow the
-    /// data chunk schedule (chunk i holds <see cref="GetDataChunkSize"/> bytes) so token positions map
-    /// to packed data locations, <paramref name="usedChunks"/> is the number of filled chunks, and
-    /// <paramref name="lastLength"/> is the number of bytes used in the final chunk.
+    /// Parses the document in the first <paramref name="usedChunks"/> of the gap-free arena chunks
+    /// <paramref name="segments"/>, where chunk i must hold <see cref="GetDataChunkSize"/> bytes.
+    /// The final chunk holds <paramref name="lastLength"/> bytes of the document, and its unused
+    /// rest is removed from <paramref name="segments"/>.
     /// </summary>
     internal static SourceResultDocument ParseFilled(
         IMemoryArena arena,
@@ -199,6 +199,7 @@ public sealed partial class SourceResultDocument
             throw;
         }
 
+        TrimLastSegment(segments, usedChunks, lastLength);
         return new SourceResultDocument(metaDb, segments, usedChunks, shape);
     }
 
@@ -247,6 +248,7 @@ public sealed partial class SourceResultDocument
             throw;
         }
 
+        TrimLastSegment(segments, usedChunks, lastLength);
         return documents.Documents;
     }
 
@@ -333,6 +335,13 @@ public sealed partial class SourceResultDocument
         usedChunks = chunkIndex + 1;
         lastLength = offset;
         return segments;
+    }
+
+    // Keeps only the written bytes of the final segment.
+    private static void TrimLastSegment(MemorySegment[] segments, int usedChunks, int lastLength)
+    {
+        ref var last = ref segments[usedChunks - 1];
+        last = new MemorySegment(last.Buffer, last.Offset, lastLength);
     }
 
     private static int GetFilledLength(MemorySegment[] segments, int usedChunks, int lastLength)

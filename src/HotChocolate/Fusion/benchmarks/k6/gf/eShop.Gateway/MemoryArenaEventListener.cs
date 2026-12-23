@@ -23,7 +23,7 @@ internal sealed class MemoryArenaEventListener : EventListener, IHostedService
     //         BufferRented / BufferReturned are Verbose, so Informational deliberately skips that
     //         firehose (millions of rows) while keeping the fresh-allocation cadence.
     //   json  (HotChocolate-Buffers-JsonMemory)         @ Verbose       - per-arena page batch
-    //         rent / return / abandon (low volume: one event per arena seal/abandon).
+    //         rent / return / abandon (low volume: a few events per arena seal/abandon).
     private static readonly Dictionary<string, (string Tag, EventLevel Level)> s_taps =
         new(StringComparer.Ordinal)
         {
@@ -41,7 +41,8 @@ internal sealed class MemoryArenaEventListener : EventListener, IHostedService
     //   payload = name=value pairs joined by '|', e.g. arenaId=12|sizeInBytes=131072.
     //
     // Escape-analysis cheat sheet:
-    //   - byte[] page churn = count of pool/BufferAllocated (fresh new byte[131072]) plus
+    //   - byte[] page churn = count of pool/BufferAllocated (fresh arrays, 32 KB with
+    //     poolId=2 and 128 KB with poolId=1) plus
     //     pool/BufferDropped (returned but the pool was full) in steady state. pool/PoolTrimmed
     //     shows the 1-minute trim timer releasing warm pages; pool/PoolExhausted is the hard ceiling.
     //   - per-arena page leak check: for one arenaId, count(arena/MemoryRented) must equal
