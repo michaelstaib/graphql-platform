@@ -991,7 +991,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
                 stream,
                 """{"data":{"field":"ok"}}"""));
         using var handler = new SocketsHttpHandler();
-        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
         await using var client = CreateDirectClient(
             SourceSchemaClientCapabilities.Default,
             server.Uri,
@@ -1035,7 +1035,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
                 stream,
                 """{"data":{"_0_field":"a","_1_field":"b"}}"""));
         using var handler = new SocketsHttpHandler();
-        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
         await using var client = CreateDirectClient(
             SourceSchemaClientCapabilities.AliasBatching,
             server.Uri,
@@ -1078,7 +1078,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
                 stream,
                 """{"data":{"field":null},"errors":[{"message":"boom"}]}"""));
         using var handler = new SocketsHttpHandler();
-        using var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
         await using var client = CreateDirectClient(
             SourceSchemaClientCapabilities.Default,
             server.Uri,
@@ -1138,7 +1138,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
                 baseAddress,
                 configuration.DefaultAcceptHeaderValue,
                 configuration.BatchingAcceptHeaderValue,
-                _ => pool));
+                (_, _) => pool));
     }
 
     private static DirectHttp11PoolKey CreatePoolKey(Uri uri, SocketsHttpHandler handler)

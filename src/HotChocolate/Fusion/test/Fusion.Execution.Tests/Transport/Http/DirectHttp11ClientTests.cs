@@ -113,9 +113,8 @@ public sealed class DirectHttp11ClientTests
         await using var server = new LoopbackHttpServer(
             (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, payload));
         using var handler = new SocketsHttpHandler();
-        using var pool = CreatePool(server.Uri, handler);
-        var client = DirectHttp11Client.TryCreate(
-            handler, server.Uri, DefaultAccept, DefaultAccept, _ => pool)!;
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
         using var arena = new MemoryArena();
 
         // act
@@ -141,9 +140,8 @@ public sealed class DirectHttp11ClientTests
         await using var server = new LoopbackHttpServer(
             (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, payload));
         using var handler = new SocketsHttpHandler();
-        using var pool = CreatePool(server.Uri, handler);
-        var client = DirectHttp11Client.TryCreate(
-            handler, server.Uri, DefaultAccept, DefaultAccept, _ => pool)!;
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
         using var arena = new MemoryArena();
         arena.Rent(JsonMemory.BufferSize - 1024);
 
