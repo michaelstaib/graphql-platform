@@ -31,7 +31,8 @@ public abstract class SourceSchemaClientTestBase : FusionTestBase
 
         public ExecutionNode RootNode => _operationPlan.RootNodes[0];
 
-        public static async Task<SourceSchemaClientTestFixture> CreateAsync()
+        public static async Task<SourceSchemaClientTestFixture> CreateAsync(
+            bool collectTelemetry = false)
         {
             var serviceCollection = new ServiceCollection();
             serviceCollection.AddHttpClient();
@@ -44,6 +45,7 @@ public abstract class SourceSchemaClientTestBase : FusionTestBase
                           field: String!
                         }
                         """))
+                .ModifyRequestOptions(o => o.CollectOperationPlanTelemetry = collectTelemetry)
                 .Services
                 .BuildServiceProvider();
 

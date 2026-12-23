@@ -1,19 +1,24 @@
 #if !NET11_0_OR_GREATER
 using System.Net.Http.Json;
 #endif
+using System.IO.Pipelines;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.AspNetCore.Formatters;
 using HotChocolate.AspNetCore.Instrumentation;
+using HotChocolate.AspNetCore.Parsers;
 using HotChocolate.AspNetCore.Tests.Utilities;
 using HotChocolate.Execution;
+using HotChocolate.Language;
 using HotChocolate.Text.Json;
 using HotChocolate.Transport.Formatters;
 using HotChocolate.Transport.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace HotChocolate.AspNetCore;
 
@@ -1739,6 +1744,97 @@ public sealed class HttpPostMiddlewareTests(TestServerFactory serverFactory)
             await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
     }
 
+    [Theory]
+    [InlineData(
+        """
+        {
+          "query": "query ($id: String!) { human(id: $id) { name } }",
+          "variables": { "id": "1000" }
+        }
+        """)]
+    [InlineData(
+        """
+        {
+          "query": "{ human(id: \"1000\") { name } }",
+          "extensions": { "a": 1 }
+        }
+        """)]
+    public async Task Post_Should_DisposeRequestDocument_When_ResponseIsCompleted(string body)
+    {
+        // arrange
+        var listener = new RequestLifetimeListener();
+        var server = CreateStarWarsServer(
+            configureServices: s => s
+                .AddGraphQLServer()
+                .AddDiagnosticEventListener(_ => listener));
+        var client = server.CreateClient();
+        using var request = CreatePostRequest(s_url, body, "application/graphql-response+json");
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        var content = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        await listener.ResponseCompleted.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            TestContext.Current.CancellationToken);
+
+        // assert
+        var document = listener.Request!.Variables ?? listener.Request.Extensions;
+        content.MatchInlineSnapshot("""{"data":{"human":{"name":"Luke Skywalker"}}}""");
+        Assert.Throws<ObjectDisposedException>(() => document!.RootElement.ValueKind);
+    }
+
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData(nameof(GraphQLRequest.Variables), 1)]
+    [InlineData(nameof(GraphQLRequest.Extensions), 1)]
+    [InlineData(nameof(GraphQLRequest.VariablesMemoryOwner), 1)]
+    [InlineData(nameof(GraphQLRequest.ExtensionsMemoryOwner), 1)]
+    public async Task Post_Should_RegisterRequestForDisposal_When_RequestHoldsResource(
+        string? resource,
+        int expectedRegistrations)
+    {
+        // arrange
+        var graphQLRequest = new GraphQLRequest(Utf8GraphQLParser.Parse("{ __typename }"));
+        graphQLRequest = resource switch
+        {
+            nameof(GraphQLRequest.Variables)
+                => graphQLRequest with { Variables = JsonDocument.Parse("{}") },
+            nameof(GraphQLRequest.Extensions)
+                => graphQLRequest with { Extensions = JsonDocument.Parse("{}") },
+            nameof(GraphQLRequest.VariablesMemoryOwner)
+                => graphQLRequest with { VariablesMemoryOwner = Mock.Of<IDisposable>() },
+            nameof(GraphQLRequest.ExtensionsMemoryOwner)
+                => graphQLRequest with { ExtensionsMemoryOwner = Mock.Of<IDisposable>() },
+            _ => graphQLRequest
+        };
+        var parser = new Mock<IHttpRequestParser>();
+        parser
+            .Setup(t => t.ParseRequestAsync(
+                It.IsAny<PipeReader>(),
+                It.IsAny<bool>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(async (PipeReader body, bool _, CancellationToken cancellationToken) =>
+            {
+                await body.CopyToAsync(Stream.Null, cancellationToken);
+                return [graphQLRequest];
+            });
+        var listener = new RegistrationListener();
+        var server = CreateStarWarsServer(
+            configureServices: s => s
+                .AddGraphQLServer()
+                .ConfigureSchemaServices(services => services.AddSingleton(parser.Object))
+                .AddDiagnosticEventListener(_ => listener));
+        var client = server.CreateClient();
+        using var request = CreatePostRequest(s_url, "{}", "application/graphql-response+json");
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(expectedRegistrations, listener.Registrations.Count(t => t is GraphQLRequest));
+    }
+
     private static HttpRequestMessage CreatePostRequest(Uri url, string body, string acceptHeader)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -1783,6 +1879,86 @@ public sealed class HttpPostMiddlewareTests(TestServerFactory serverFactory)
         {
             Triggered = true;
             return EmptyScope;
+        }
+    }
+
+    public sealed class RequestLifetimeListener : ServerDiagnosticEventListener
+    {
+        private readonly TaskCompletionSource _responseCompleted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public GraphQLRequest? Request { get; private set; }
+
+        public Task ResponseCompleted => _responseCompleted.Task;
+
+        public override IDisposable ExecuteHttpRequest(HttpContext context, HttpRequestKind kind)
+        {
+            // completion callbacks run in reverse order, so this one runs after the callback
+            // that disposes the request
+            context.Response.OnCompleted(() =>
+            {
+                _responseCompleted.TrySetResult();
+                return Task.CompletedTask;
+            });
+            return EmptyScope;
+        }
+
+        public override void StartSingleRequest(HttpContext context, GraphQLRequest request)
+            => Request = request;
+    }
+
+    public sealed class RegistrationListener : ServerDiagnosticEventListener
+    {
+        public List<object> Registrations { get; } = [];
+
+        public override IDisposable ExecuteHttpRequest(HttpContext context, HttpRequestKind kind)
+        {
+            var feature = context.Features.Get<IHttpResponseFeature>()!;
+            context.Features.Set<IHttpResponseFeature>(
+                new RecordingResponseFeature(feature, Registrations));
+            return EmptyScope;
+        }
+    }
+
+    private sealed class RecordingResponseFeature(
+        IHttpResponseFeature inner,
+        List<object> registrations)
+        : IHttpResponseFeature
+    {
+        public int StatusCode
+        {
+            get => inner.StatusCode;
+            set => inner.StatusCode = value;
+        }
+
+        public string? ReasonPhrase
+        {
+            get => inner.ReasonPhrase;
+            set => inner.ReasonPhrase = value;
+        }
+
+        public IHeaderDictionary Headers
+        {
+            get => inner.Headers;
+            set => inner.Headers = value;
+        }
+
+        [Obsolete("Use IHttpResponseBodyFeature.Stream instead.")]
+        public Stream Body
+        {
+            get => inner.Body;
+            set => inner.Body = value;
+        }
+
+        public bool HasStarted => inner.HasStarted;
+
+        public void OnStarting(Func<object, Task> callback, object state)
+            => inner.OnStarting(callback, state);
+
+        public void OnCompleted(Func<object, Task> callback, object state)
+        {
+            registrations.Add(state);
+            inner.OnCompleted(callback, state);
         }
     }
 
