@@ -1,3 +1,6 @@
+#if NET10_0_OR_GREATER
+using System.Runtime.CompilerServices;
+#endif
 using static HotChocolate.Buffers.MemoryArenaEventSource;
 
 namespace HotChocolate.Buffers;
@@ -7,6 +10,11 @@ namespace HotChocolate.Buffers;
 /// from <see cref="JsonMemory"/>. Pages are released in a single operation when the arena is disposed.
 /// </summary>
 /// <remarks>
+/// <para>
+/// A page is a block of <see cref="JsonMemory.ArenaBlockSize"/> bytes. It is a large page of
+/// <see cref="JsonMemory.BufferSize"/> bytes when the slab does not fit into a block, or when the
+/// arena already holds as many blocks as fit into a large page.
+/// </para>
 /// <para>
 /// An arena is bound to a single execution scope, for example a request or a single subscription
 /// event. <see cref="Rent(int)"/> is thread-safe while the arena is open, and the memory it hands out
@@ -26,8 +34,16 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 {
     // The cursor packs (pageIndex, offset) into a single word so the pair advances atomically:
     // the high 32 bits are the current page index, the low 32 bits the bump offset into that page.
-    // A page index of -1 means no page has been rented yet.
+    // A page index of -1 means no page has been rented yet. The page index changes only under the
+    // lock and only to the index of a page that was just added, so no state ever occurs again after
+    // the arena has moved on to another page.
     private const long InitialState = -1L << 32;
+
+    // An arena that holds this many blocks rents only large pages.
+    private const int BlockLimit = JsonMemory.BufferSize / JsonMemory.ArenaBlockSize;
+
+    // The arena itself holds this many pages in place of a page table.
+    private const int InlinePageCount = 7;
 
     // The arena advances through these phases. Open accepts rentals; sealed stops new rentals but
     // keeps handed-out memory valid; disposed has released its pages. The phase only moves forward.
@@ -41,15 +57,21 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
 #if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
+    private InlinePages _inlinePages;
 #else
     private readonly object _lock = new();
+    private readonly byte[]?[] _inlinePages = new byte[InlinePageCount][];
 #endif
+
+    // Holds the pages after the inline ones: null when there are none, a byte[] when it is a single
+    // page, and a byte[][] table when there are more.
+    private object? _overflow;
     private MemorySegment[][]? _tables;
     private int _tableCount;
     private readonly long _id = Interlocked.Increment(ref s_nextId);
-    private byte[][] _pages = new byte[4][];
     private long _state = InitialState;
     private int _pageCount;
+    private int _blockCount;
     private int _phase;
     private long _rentCount;
     private long _rentBytes;
@@ -95,31 +117,35 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     internal bool IsSealed => Volatile.Read(ref _phase) == Sealed;
 
     /// <summary>
-    /// Rents a slab of <paramref name="size"/> bytes carved from the arena's current page.
+    /// Rents a slab of <paramref name="size"/> bytes carved from one of the arena's pages.
     /// </summary>
     /// <remarks>
     /// This method is safe to call concurrently while the arena is open. The returned memory
     /// remains valid until the arena is disposed. Calling it after the arena has been sealed or
     /// disposed throws.
     /// </remarks>
-    /// <param name="size">The number of bytes to rent. Must not exceed the page size.</param>
+    /// <param name="size">
+    /// The number of bytes to rent. Must not exceed <see cref="JsonMemory.BufferSize"/>.
+    /// </param>
     /// <returns>A segment of exactly <paramref name="size"/> bytes.</returns>
     public MemorySegment Rent(int size)
     {
-        MemorySegment segment;
-
-        while (!TryClaim(size, out segment, out var pageIndex))
-        {
-            // slow path: the current page is full (or none exists yet); roll to a new page.
-            RollOver(pageIndex);
-        }
-
+        TryRent(size, canLeaveLargePage: true, out var segment);
         return segment;
     }
 
-    // Claims a slab of the current page. Returns false when the page has no room for it, or when no
-    // page exists yet and the page index is -1.
-    private bool TryClaim(int size, out MemorySegment segment, out int pageIndex)
+    /// <summary>
+    /// Rents a slab of <paramref name="size"/> bytes like <see cref="Rent(int)"/>, but returns
+    /// <c>false</c> when the current page is a large page that has no room for the slab.
+    /// </summary>
+    /// <param name="size">
+    /// The number of bytes to rent. Must not exceed <see cref="JsonMemory.BufferSize"/>.
+    /// </param>
+    /// <param name="segment">The rented slab, or the default value when nothing was rented.</param>
+    internal bool TryRentWithoutLeavingLargePage(int size, out MemorySegment segment)
+        => TryRent(size, canLeaveLargePage: false, out segment);
+
+    private bool TryRent(int size, bool canLeaveLargePage, out MemorySegment segment)
     {
         if (size < 0 || size > JsonMemory.BufferSize)
         {
@@ -129,20 +155,53 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                 $"The size must be between 0 and {JsonMemory.BufferSize}.");
         }
 
+        MemorySegment rented;
+
+        while (!TryRentFromCurrentPage(size, out rented, out var pageLength))
+        {
+            if (!canLeaveLargePage && pageLength == JsonMemory.BufferSize)
+            {
+                segment = default;
+                return false;
+            }
+
+            if (TryRentFromNewPage(size, canLeaveLargePage, out rented))
+            {
+                break;
+            }
+
+            // The arena is no longer open, or another thread has added a page.
+        }
+
+        // A dispose during the rental may already have released the page of the slab, so the caller
+        // gets the slab only after this check.
+        ThrowIfDisposed(Volatile.Read(ref _phase));
+
+        // Count this rental for the seal-time summary. The plain static flag keeps the disabled
+        // path to a single field read and a not-taken branch; the counters are interlocked because
+        // concurrent threads bump the same arena.
+        if (IsTracingEnabled)
+        {
+            Interlocked.Increment(ref _rentCount);
+            Interlocked.Add(ref _rentBytes, size);
+        }
+
+        segment = rented;
+        return true;
+    }
+
+    /// <summary>
+    /// Claims a slab of the current page. Returns <c>false</c> when that page has no room for it.
+    /// The <paramref name="pageLength"/> is 0 when the arena has no page.
+    /// </summary>
+    private bool TryRentFromCurrentPage(int size, out MemorySegment segment, out int pageLength)
+    {
         while (true)
         {
-            // The phase is read on every attempt, so a rental that loses against a concurrent
-            // dispose fails as disposed.
+            // The phase is read on every attempt, so a rental that loses against a concurrent seal
+            // or dispose throws instead of retrying.
             var phase = Volatile.Read(ref _phase);
-
-#if NET10_0_OR_GREATER
-            ObjectDisposedException.ThrowIf(phase == Disposed, this);
-#else
-            if (phase == Disposed)
-            {
-                throw new ObjectDisposedException(nameof(MemoryArena));
-            }
-#endif
+            ThrowIfDisposed(phase);
 
             if (phase == Sealed)
             {
@@ -150,45 +209,34 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                     "The memory arena has been sealed and no longer accepts rentals.");
             }
 
+            // The state is read before the page. A page is added before the state refers to it, so
+            // it is missing only when no page has been rented yet or the arena was disposed.
             var state = Volatile.Read(ref _state);
-            pageIndex = (int)(state >> 32);
+            var pageIndex = (int)(state >> 32);
             var offset = (int)state;
+            var page = GetPage(pageIndex);
 
-            if (pageIndex < 0 || offset + size > JsonMemory.BufferSize)
+            if (page is null)
+            {
+                segment = default;
+                pageLength = 0;
+                return false;
+            }
+
+            pageLength = page.Length;
+
+            if (size > pageLength - offset)
             {
                 segment = default;
                 return false;
             }
 
-            // fast path: claim [offset, offset + size) by advancing the cursor atomically.
+            // claim [offset, offset + size) by advancing the cursor atomically.
             var next = ((long)pageIndex << 32) | (uint)(offset + size);
 
             if (Interlocked.CompareExchange(ref _state, next, state) == state)
             {
-                // Re-read the pages after winning the claim: a concurrent dispose empties the
-                // array, in which case the rental must fail as disposed instead of faulting on
-                // the cleared page table.
-                var pages = Volatile.Read(ref _pages);
-
-#if NET10_0_OR_GREATER
-                ObjectDisposedException.ThrowIf(pageIndex >= pages.Length, this);
-#else
-                if (pageIndex >= pages.Length)
-                {
-                    throw new ObjectDisposedException(nameof(MemoryArena));
-                }
-#endif
-
-                // Count this bump rental for the seal-time summary. The plain static flag keeps
-                // the disabled path to a single field read and a not-taken branch; the counters
-                // are interlocked because concurrent threads bump the same arena.
-                if (IsTracingEnabled)
-                {
-                    Interlocked.Increment(ref _rentCount);
-                    Interlocked.Add(ref _rentBytes, size);
-                }
-
-                segment = new MemorySegment(pages[pageIndex], offset, size);
+                segment = new MemorySegment(page, offset, size);
                 return true;
             }
 
@@ -196,66 +244,137 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
         }
     }
 
-    private void RollOver(int observedPageIndex)
+    /// <summary>
+    /// Adds a page to the arena and rents the slab from its start. Returns <c>false</c> without
+    /// adding a page when the arena is not open, when its current page has room for the slab, when
+    /// that page is a large page and <paramref name="canLeaveLargePage"/> is <c>false</c>, or when
+    /// another thread has added the last block that the arena may hold.
+    /// </summary>
+    private bool TryRentFromNewPage(int size, bool canLeaveLargePage, out MemorySegment segment)
     {
         // Rent the page outside the lock: allocation must never happen while the lock is held.
-        var page = JsonMemory.Rent(JsonMemoryKind.Arena);
-        var published = false;
+        // The block limit is checked again under the lock.
+        var page = size <= JsonMemory.ArenaBlockSize && _blockCount < BlockLimit
+            ? JsonMemory.RentArenaBlock()
+            : JsonMemory.Rent(JsonMemoryKind.Arena);
+        var added = false;
 
         lock (_lock)
         {
-            // Only roll if no other thread has already advanced past the page we observed.
-            // The page index changes only here under the lock, so this comparison is stable.
-            if (Volatile.Read(ref _phase) != Disposed
-                && (int)(Volatile.Read(ref _state) >> 32) == observedPageIndex)
+            if (Volatile.Read(ref _phase) == Open)
             {
-                var newIndex = observedPageIndex + 1;
+                // Other threads may still claim slabs of the current page, so its room can shrink
+                // while the lock is held, but it cannot grow.
+                var state = Volatile.Read(ref _state);
+                var currentPage = GetPage((int)(state >> 32));
+                var room = currentPage is null ? -1 : currentPage.Length - (int)state;
 
-                if (newIndex >= _pages.Length)
+                if (size > room
+                    && (canLeaveLargePage || currentPage?.Length != JsonMemory.BufferSize)
+                    && (page.Length == JsonMemory.BufferSize || _blockCount < BlockLimit))
                 {
-                    var grown = new byte[_pages.Length * 2][];
-                    Array.Copy(_pages, grown, _pageCount);
-                    Volatile.Write(ref _pages, grown);
-                }
+                    var newIndex = AddPage(page);
 
-                _pages[newIndex] = page;
-                _pageCount = newIndex + 1;
-                Interlocked.Exchange(ref _state, (long)newIndex << 32);
-                published = true;
+                    // The arena stays in the current page when that page has more room left.
+                    if (page.Length - size >= room)
+                    {
+                        Interlocked.Exchange(ref _state, ((long)newIndex << 32) | (uint)size);
+                    }
 
-                if (Log.IsEnabled())
-                {
-                    Log.MemoryRented(_id, JsonMemory.BufferSize);
+                    added = true;
+
+                    // A listener may rent from this arena, so the event follows the page change.
+                    if (Log.IsEnabled())
+                    {
+                        Log.MemoryRented(_id, page.Length);
+                    }
                 }
             }
         }
 
-        if (!published)
+        if (!added)
         {
-            // We lost the rollover race or the arena was disposed; hand the page back.
+            // No slab of the page was handed out, so it can go back to the pool.
             JsonMemory.Return(JsonMemoryKind.Arena, page);
+            segment = default;
+            return false;
         }
+
+        segment = new MemorySegment(page, 0, size);
+        return true;
     }
 
-    /// <summary>
-    /// Rents a slab of <paramref name="size"/> bytes from the current page, or from the first page
-    /// when the arena has none. Returns <c>false</c> when the current page has no room for it.
-    /// </summary>
-    /// <param name="size">The number of bytes to rent. Must not exceed the page size.</param>
-    /// <param name="segment">The rented slab, or the default value when nothing was rented.</param>
-    internal bool TryRentFromCurrentPage(int size, out MemorySegment segment)
+    // Returns null when the page index is -1 or when the arena has released its pages.
+    private byte[]? GetPage(int pageIndex)
     {
-        while (!TryClaim(size, out segment, out var pageIndex))
+        if (pageIndex < 0)
         {
-            if (pageIndex >= 0)
-            {
-                return false;
-            }
-
-            RollOver(pageIndex);
+            return null;
         }
 
-        return true;
+        if (pageIndex < InlinePageCount)
+        {
+            return Volatile.Read(ref _inlinePages[pageIndex]);
+        }
+
+        var overflow = Volatile.Read(ref _overflow);
+        return overflow is byte[][] table ? table[pageIndex - InlinePageCount] : (byte[]?)overflow;
+    }
+
+    // Adds the page to the arena and returns its index. Called under the arena lock.
+    private int AddPage(byte[] page)
+    {
+        var newIndex = _pageCount;
+
+        if (newIndex < InlinePageCount)
+        {
+            _inlinePages[newIndex] = page;
+        }
+        else if (newIndex == InlinePageCount)
+        {
+            Volatile.Write(ref _overflow, page);
+        }
+        else
+        {
+            AddPageToOverflowTable(page, newIndex - InlinePageCount);
+        }
+
+        _pageCount = newIndex + 1;
+
+        if (page.Length == JsonMemory.ArenaBlockSize)
+        {
+            _blockCount++;
+        }
+
+        return newIndex;
+    }
+
+    private void AddPageToOverflowTable(byte[] page, int index)
+    {
+        if (_overflow is not byte[][] table)
+        {
+            table = new byte[8][];
+            table[0] = (byte[])_overflow!;
+        }
+        else if (index == table.Length)
+        {
+            Array.Resize(ref table, index * 2);
+        }
+
+        table[index] = page;
+        Volatile.Write(ref _overflow, table);
+    }
+
+    private void ThrowIfDisposed(int phase)
+    {
+#if NET10_0_OR_GREATER
+        ObjectDisposedException.ThrowIf(phase == Disposed, this);
+#else
+        if (phase == Disposed)
+        {
+            throw new ObjectDisposedException(nameof(MemoryArena));
+        }
+#endif
     }
 
     /// <summary>
@@ -385,15 +504,17 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
 
         var reclaim = disposing && (previous == Sealed);
 
-        byte[][] pages;
+        object? overflow;
         int count;
+        int blockCount;
         MemorySegment[][]? tables;
         int tableCount;
 
         lock (_lock)
         {
-            pages = _pages;
+            overflow = _overflow;
             count = _pageCount;
+            blockCount = _blockCount;
 
             // Detach the tracker before clearing tracking so the reclaim path can return the tables
             // and the tracker outside the lock. The abandon path drops both on the floor for the GC.
@@ -402,18 +523,29 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             _tables = null;
             _tableCount = 0;
 
-            // Publish an empty page table with a volatile write so the lock-free reader in Rent
-            // observes it and fails as disposed instead of reading freed state.
-            Volatile.Write(ref _pages, []);
+            // The state is reset before any page is released, so a concurrent rental can no longer
+            // claim a slab and fails as disposed.
+            Interlocked.Exchange(ref _state, InitialState);
+            Volatile.Write(ref _overflow, null);
             _pageCount = 0;
-            _state = InitialState;
+            _blockCount = 0;
         }
+
+        ReleaseInlinePages(Math.Min(count, InlinePageCount), reclaim);
+
+        var largePageCount = count - blockCount;
+        var byteCount = ((long)blockCount * JsonMemory.ArenaBlockSize)
+            + ((long)largePageCount * JsonMemory.BufferSize);
 
         if (reclaim)
         {
-            if (count > 0)
+            if (overflow is byte[][] table)
             {
-                JsonMemory.Return(JsonMemoryKind.Arena, pages, count);
+                JsonMemory.Return(JsonMemoryKind.Arena, table, count - InlinePageCount);
+            }
+            else if (overflow is byte[] page)
+            {
+                JsonMemory.Return(JsonMemoryKind.Arena, page);
             }
 
             // The arena owns the tables, so on a sealed deterministic dispose it returns them to
@@ -430,7 +562,7 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                 Log.ArenaSealed(
                     _id,
                     count,
-                    (long)count * JsonMemory.BufferSize,
+                    byteCount,
                     tableCount,
                     Interlocked.Read(ref _rentCount),
                     Interlocked.Read(ref _rentBytes));
@@ -446,18 +578,44 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             Log.ArenaAbandoned(
                 _id,
                 count,
-                (long)count * JsonMemory.BufferSize,
+                byteCount,
                 tableCount,
                 disposing ? 0 : 1);
         }
 
-        if (count == 0)
+        if (blockCount > 0)
         {
-            return;
+            JsonMemory.AbandonArenaBlocks(blockCount);
         }
 
-        JsonMemory.Abandon(JsonMemoryKind.Arena, count);
+        if (largePageCount > 0)
+        {
+            JsonMemory.Abandon(JsonMemoryKind.Arena, largePageCount);
+        }
+    }
+
+    // Removes the pages from the arena and returns them to the pool when they are reclaimed.
+    private void ReleaseInlinePages(int count, bool reclaim)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var page = _inlinePages[i]!;
+            _inlinePages[i] = null;
+
+            if (reclaim)
+            {
+                JsonMemory.Return(JsonMemoryKind.Arena, page);
+            }
+        }
     }
 
     ~MemoryArena() => Dispose(disposing: false);
+
+#if NET10_0_OR_GREATER
+    [InlineArray(InlinePageCount)]
+    private struct InlinePages
+    {
+        private byte[]? _element0;
+    }
+#endif
 }

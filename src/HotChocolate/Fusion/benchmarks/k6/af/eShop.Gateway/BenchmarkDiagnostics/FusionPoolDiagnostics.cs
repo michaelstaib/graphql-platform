@@ -10,12 +10,16 @@ internal sealed class FusionPoolDiagnostics(
     private const string FixedSizeArrayPoolSource = "HotChocolate-Buffers-FixedSizeArrayPool";
     private const string PathSegmentPoolSource = "HotChocolate-Fusion-PathSegmentPool";
     private const string ResultStorePoolSource = "HotChocolate-Fusion-FetchResultStorePool";
+
+    // The pool of 32 KB arena blocks shares the event source of the pool of 128 KB buffers.
+    private const int ArenaBlockPoolId = 2;
     private static readonly TimeSpan s_snapshotInterval = TimeSpan.FromSeconds(5);
 
     private readonly object _stateLock = new();
     private readonly object _writeLock = new();
 
     private readonly PoolState _bufferPool = new("BufferPool", FixedSizeArrayPoolSource);
+    private readonly PoolState _arenaBlockPool = new("ArenaBlockPool", FixedSizeArrayPoolSource);
     private readonly PoolState _pathPool = new("PathSegmentPool", PathSegmentPoolSource);
     private readonly PoolState _resultStorePool = new("FetchResultStorePool", ResultStorePoolSource);
     private readonly List<string> _pendingLines = [];
@@ -114,9 +118,14 @@ internal sealed class FusionPoolDiagnostics(
 
         lock (_stateLock)
         {
-            var state = GetState(eventData.EventSource.Name);
+            var state = GetState(eventData);
             state.Attached = true;
             state.LastEventName = eventName;
+
+            if (TryReadInt(eventData, IndexOf(eventData, "bufferSize"), out var bufferSize))
+            {
+                state.SegmentSize = bufferSize;
+            }
 
             if (eventName.Equals("PoolCreated", StringComparison.OrdinalIgnoreCase))
             {
@@ -125,17 +134,18 @@ internal sealed class FusionPoolDiagnostics(
                     state.PoolId = poolId;
                 }
 
-                if (TryReadInt(eventData, 1, out var segmentSize))
+                if (TryReadInt(eventData, IndexOf(eventData, "segmentSize"), out var segmentSize))
                 {
                     state.SegmentSize = segmentSize;
                 }
 
-                if (TryReadInt(eventData, 2, out var maxArrays))
+                if (TryReadInt(eventData, IndexOf(eventData, "totalArrays"), out var maxArrays)
+                    || TryReadInt(eventData, IndexOf(eventData, "totalChunks"), out maxArrays))
                 {
                     state.MaxArrays = maxArrays;
                 }
 
-                if (TryReadLong(eventData, 3, out var maxBytes))
+                if (TryReadLong(eventData, IndexOf(eventData, "totalBytes"), out var maxBytes))
                 {
                     state.MaxBytes = maxBytes;
                 }
@@ -225,17 +235,20 @@ internal sealed class FusionPoolDiagnostics(
     private void LogAllPoolSnapshots()
     {
         PoolSnapshot buffer;
+        PoolSnapshot arenaBlock;
         PoolSnapshot path;
         PoolSnapshot result;
 
         lock (_stateLock)
         {
             buffer = _bufferPool.Snapshot();
+            arenaBlock = _arenaBlockPool.Snapshot();
             path = _pathPool.Snapshot();
             result = _resultStorePool.Snapshot();
         }
 
         LogSnapshot(buffer);
+        LogSnapshot(arenaBlock);
         LogSnapshot(path);
         LogSnapshot(result);
     }
@@ -286,6 +299,20 @@ internal sealed class FusionPoolDiagnostics(
             + $"LastEvent={Quote(snapshot.LastEventName)}");
     }
 
+    private PoolState GetState(EventWrittenEventArgs eventData)
+    {
+        var state = GetState(eventData.EventSource.Name);
+
+        if (ReferenceEquals(state, _bufferPool)
+            && TryReadInt(eventData, IndexOf(eventData, "poolId"), out var poolId)
+            && poolId == ArenaBlockPoolId)
+        {
+            return _arenaBlockPool;
+        }
+
+        return state;
+    }
+
     private PoolState GetState(string sourceName)
     {
         if (sourceName.Equals(FixedSizeArrayPoolSource, StringComparison.OrdinalIgnoreCase))
@@ -305,6 +332,9 @@ internal sealed class FusionPoolDiagnostics(
         => sourceName.Equals(FixedSizeArrayPoolSource, StringComparison.OrdinalIgnoreCase)
             || sourceName.Equals(PathSegmentPoolSource, StringComparison.OrdinalIgnoreCase)
             || sourceName.Equals(ResultStorePoolSource, StringComparison.OrdinalIgnoreCase);
+
+    private static int IndexOf(EventWrittenEventArgs eventData, string payloadName)
+        => eventData.PayloadNames?.IndexOf(payloadName) ?? -1;
 
     private static bool TryReadInt(EventWrittenEventArgs eventData, int index, out int value)
     {

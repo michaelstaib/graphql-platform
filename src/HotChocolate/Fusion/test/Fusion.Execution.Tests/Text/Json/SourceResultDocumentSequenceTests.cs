@@ -162,6 +162,82 @@ public sealed class SourceResultDocumentSequenceTests
         Assert.Equal(expected, elements);
     }
 
+    [Theory]
+    [InlineData(500)]
+    [InlineData(20_000)]
+    [InlineData(31 * 1024)]
+    public void ParseFilled_Should_KeepOnlyThePayload_When_LastChunkHoldsOtherBytes(
+        int payloadLength)
+    {
+        // arrange
+        // a payload of 31 KB fills five chunks and leaves the sixth empty
+        var payload = "[\"" + new string('a', payloadLength - 4) + "\"]";
+        using var arena = new MemoryArena();
+        var (segments, usedChunks, lastLength) = CreateSegments(
+            payload,
+            "separate",
+            emptyLast: true);
+        segments[usedChunks - 1].Span[lastLength..].Fill((byte)'x');
+
+        // act
+        using var document = SourceResultDocument.ParseFilled(
+            arena,
+            segments,
+            usedChunks,
+            lastLength);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.ToString());
+    }
+
+    [Theory]
+    [InlineData(500)]
+    [InlineData(20_000)]
+    [InlineData(31 * 1024)]
+    public void ParseFilledArrayElements_Should_KeepOnlyThePayload_When_LastChunkHoldsOtherBytes(
+        int payloadLength)
+    {
+        // arrange
+        // a payload of 31 KB fills five chunks and leaves the sixth empty
+        var payload = "[1,\"" + new string('a', payloadLength - 6) + "\"]";
+        using var arena = new MemoryArena();
+        var (segments, usedChunks, lastLength) = CreateSegments(
+            payload,
+            "separate",
+            emptyLast: true);
+        segments[usedChunks - 1].Span[lastLength..].Fill((byte)'x');
+
+        // act
+        var documents = SourceResultDocument.ParseFilledArrayElements(
+            arena,
+            segments,
+            usedChunks,
+            lastLength);
+        arena.Seal();
+
+        // assert
+        Assert.Equal([payload, payload], documents.Select(t => t.ToString()));
+    }
+
+    [Theory]
+    [InlineData(500)]
+    [InlineData(20_000)]
+    public void Parse_Should_KeepOnlyThePayload_When_RentedMemoryHoldsOtherBytes(int payloadLength)
+    {
+        // arrange
+        var payload = "[\"" + new string('a', payloadLength - 4) + "\"]";
+        var input = new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(payload));
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = SourceResultDocument.Parse(new FilledMemoryArena(arena), input);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.ToString());
+    }
+
     private static List<string> ReadElements(
         MemoryArena arena,
         MemorySegment[] segments,
@@ -217,5 +293,23 @@ public sealed class SourceResultDocumentSequenceTests
             }
         }
         return (segments, usedChunks, lastLength);
+    }
+
+    /// <summary>
+    /// Rents memory that holds other bytes, like memory that comes back from a pool.
+    /// </summary>
+    private sealed class FilledMemoryArena(IMemoryArena inner) : IMemoryArena
+    {
+        public MemorySegment Rent(int size)
+        {
+            var segment = inner.Rent(size);
+            segment.Span.Fill((byte)'x');
+            return segment;
+        }
+
+        public MemorySegment[] RentSegmentTable(int minLength) => inner.RentSegmentTable(minLength);
+
+        public void GrowSegmentTable(ref MemorySegment[] table)
+            => inner.GrowSegmentTable(ref table);
     }
 }
