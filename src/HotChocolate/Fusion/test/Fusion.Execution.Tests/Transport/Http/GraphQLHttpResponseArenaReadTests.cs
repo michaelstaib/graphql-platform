@@ -400,6 +400,33 @@ public sealed class GraphQLHttpResponseArenaReadTests
     }
 
     [Fact]
+    public async Task ReadAsResult_Should_ReadBodyIntoOneChunk_When_ArenaStandsOnBlock()
+    {
+        // arrange
+        const int payloadLength = 74 * 1024;
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+        arena.Rent(100);
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        var bytesOnNewPage = arena.Rent(1).Offset;
+        arena.Seal();
+
+        // assert
+        // the second read finds the end of the body, and the last 1024 bytes hold the token rows
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(2, stream.ReadCount);
+        Assert.Equal(payloadLength + 1 + 1024, bytesOnNewPage);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
     public async Task ReadAsResult_Should_RentOnlyDataChunks_When_ArenaHasNoCurrentPage()
     {
         // arrange
@@ -448,8 +475,9 @@ public sealed class GraphQLHttpResponseArenaReadTests
         arena.Seal();
 
         // assert
+        // the arena holds four blocks of 32 KB and three pages of 128 KB
         Assert.All(results, result => Assert.Equal(payload, result));
-        Assert.Equal(4, arena.RentedPageCount);
+        Assert.Equal(7, arena.RentedPageCount);
     }
 
     [Theory]

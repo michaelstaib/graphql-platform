@@ -4,6 +4,10 @@ using static HotChocolate.Buffers.Properties.BuffersResources;
 
 namespace HotChocolate.Buffers;
 
+/// <summary>
+/// Pools arrays of one size. On .NET 10 and later, arrays of less than 85,000 bytes are allocated on
+/// the pinned object heap.
+/// </summary>
 internal sealed class FixedSizeArrayPool : IDisposable
 {
     private readonly int _poolId;
@@ -39,7 +43,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
         if (buffer == null)
         {
-            buffer = new byte[_arraySize];
+            buffer = _bucket.Allocate();
 
             if (log.IsEnabled())
             {
@@ -149,7 +153,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
                 // only pre-allocate up to the stable level.
                 for (var i = 0; i < stableLevel; i++)
                 {
-                    _pages[i >> PageShift]![i & PageMask] = new byte[_bufferLength];
+                    _pages[i >> PageShift]![i & PageMask] = Allocate();
                 }
             }
 
@@ -163,6 +167,22 @@ internal sealed class FixedSizeArrayPool : IDisposable
         internal int InUse => _inUse;
 
         internal int Capacity => _capacity;
+
+        // allocates an array that is not part of the pool yet.
+        internal byte[] Allocate()
+        {
+#if NET10_0_OR_GREATER
+            // arrays of at least this size are allocated on the large object heap.
+            const int largeObjectSize = 85_000;
+
+            if (_bufferLength < largeObjectSize)
+            {
+                return GC.AllocateArray<byte>(_bufferLength, pinned: true);
+            }
+#endif
+
+            return new byte[_bufferLength];
+        }
 
         internal byte[]? Rent()
         {
@@ -223,7 +243,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
             // for that slot, in which case we should do so now.
             if (allocateBuffer)
             {
-                buffer = new byte[_bufferLength];
+                buffer = Allocate();
 
                 var log = Log;
                 if (log.IsEnabled())
