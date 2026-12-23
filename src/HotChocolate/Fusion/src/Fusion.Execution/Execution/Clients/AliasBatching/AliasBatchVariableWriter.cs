@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using HotChocolate.Fusion.Transport.Http;
 using HotChocolate.Language;
 using HotChocolate.Text.Json;
 
@@ -75,10 +76,10 @@ internal static class AliasBatchVariableWriter
     }
 
     /// <summary>
-    /// Fast path for a minimized or whitespace-formatted single-segment JSON object whose
-    /// property names are unescaped and whose values are JSON scalars (strings, numbers, booleans,
-    /// null). Falls back to <see cref="Utf8JsonReader"/> without having written partial output
-    /// when a nested container or escape sequence is encountered.
+    /// Fast path for a minimized or whitespace-formatted single-segment JSON object that copies
+    /// nested objects and arrays and the escape sequences of strings without validating them. Falls
+    /// back to <see cref="Utf8JsonReader"/> without having written partial output when a property
+    /// name has an escape sequence or the data ends early.
     /// </summary>
     private static bool TryWriteSimpleSingleSegmentItem(
         JsonWriter writer,
@@ -107,8 +108,7 @@ internal static class AliasBatchVariableWriter
             return true;
         }
 
-        // First validate and verify all properties are simple scalar values so we never emit
-        // partial output before falling back on complex nested objects/arrays or escapes.
+        // First scan all properties so we never emit partial output before falling back.
         var scanPos = pos;
 
         while (true)
@@ -151,7 +151,7 @@ internal static class AliasBatchVariableWriter
 
             scanPos = SkipWs(data, scanPos + 1);
 
-            if (!TryScanScalarValue(data, ref scanPos))
+            if (!TryScanValue(data, ref scanPos))
             {
                 return false;
             }
@@ -195,7 +195,7 @@ internal static class AliasBatchVariableWriter
             pos = SkipWs(data, pos + 1); // skip ':'
 
             var valueStart = pos;
-            TryScanScalarValue(data, ref pos);
+            TryScanValue(data, ref pos);
             var value = data[valueStart..pos];
 
             if (hasShared)
@@ -250,7 +250,7 @@ internal static class AliasBatchVariableWriter
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryScanScalarValue(ReadOnlySpan<byte> data, ref int pos)
+    private static bool TryScanValue(ReadOnlySpan<byte> data, ref int pos)
     {
         if (pos >= data.Length)
         {
@@ -273,7 +273,13 @@ internal static class AliasBatchVariableWriter
                     return true;
                 }
 
-                if (b == (byte)'\\' || b < (byte)' ')
+                if (b == (byte)'\\')
+                {
+                    pos += 2; // skip the escaped byte, which can be a quote
+                    continue;
+                }
+
+                if (b < (byte)' ')
                 {
                     return false;
                 }
@@ -329,7 +335,31 @@ internal static class AliasBatchVariableWriter
             return true;
         }
 
+        if (first is (byte)'{' or (byte)'[')
+        {
+            var length = GetContainerLength(data[pos..]);
+
+            if (length < 0)
+            {
+                return false;
+            }
+
+            pos += length;
+            return true;
+        }
+
         return false;
+    }
+
+    /// <summary>
+    /// Gets the length of the object or array at the start of <paramref name="data"/>, or a
+    /// negative value when it does not end within <paramref name="data"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int GetContainerLength(ReadOnlySpan<byte> data)
+    {
+        var scanner = default(JsonRootEndScanner);
+        return scanner.Scan(data);
     }
 
     private static void WriteItem(
