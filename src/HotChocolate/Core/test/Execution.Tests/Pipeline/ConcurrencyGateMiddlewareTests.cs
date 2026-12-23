@@ -531,8 +531,8 @@ public sealed class ConcurrencyGateMiddlewareTests
     }
 
     /// <summary>
-    /// Behavioral probe: try to enter the gate with a zero timeout. If the gate is fully held,
-    /// the wait returns <c>false</c>; otherwise it acquires a slot we must return immediately.
+    /// Returns <c>true</c> when no slot is free. The slot or the place in the queue that the
+    /// probe takes is given back before the method returns.
     /// </summary>
     private static async Task<bool> IsSlotHeldAsync(ExecutionConcurrencyGate gate)
     {
@@ -541,26 +541,31 @@ public sealed class ConcurrencyGateMiddlewareTests
             return false;
         }
 
-        var semaphore = GetSemaphore(gate);
-        if (await semaphore.WaitAsync(0).ConfigureAwait(false))
+        using var cts = new CancellationTokenSource();
+        var wait = gate.WaitAsync(cts.Token);
+
+        if (wait.IsCompletedSuccessfully)
         {
-            semaphore.Release();
-            // We got a slot — so at least one was free, which means not *all* slots are held.
-            // For N=1 this means the gate is free; for N>1 this just means it is not saturated.
+            await wait.ConfigureAwait(false);
+            gate.Release();
             return false;
         }
 
-        return true;
-    }
+        await cts.CancelAsync().ConfigureAwait(false);
 
-    private static SemaphoreSlim GetSemaphore(ExecutionConcurrencyGate gate)
-    {
-        // The gate exposes WaitAsync/Release but does not expose the underlying primitive.
-        // Tests need a non-blocking probe; the least invasive option is to read the private field.
-        var field = typeof(ExecutionConcurrencyGate).GetField(
-            "_semaphore",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        return (SemaphoreSlim)field!.GetValue(gate)!;
+        try
+        {
+            await wait.ConfigureAwait(false);
+
+            // the slot was handed to the probe before the cancellation removed it from the queue.
+            gate.Release();
+        }
+        catch (OperationCanceledException)
+        {
+            // the probe left the queue without a slot.
+        }
+
+        return true;
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate, CancellationToken cancellationToken)

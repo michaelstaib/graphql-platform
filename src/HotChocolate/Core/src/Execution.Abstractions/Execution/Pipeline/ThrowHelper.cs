@@ -1,7 +1,19 @@
+using static HotChocolate.Properties.ExecutionAbstractionsResources;
+
 namespace HotChocolate.Execution.Pipeline;
 
 internal static class ThrowHelper
 {
+    public static SemaphoreFullException ExecutionConcurrencyGate_ReleasedTooOften()
+        => new();
+
+    public static OperationCanceledException ExecutionConcurrencyGate_WaitCanceled(
+        CancellationToken cancellationToken)
+        => new(cancellationToken);
+
+    public static InvalidOperationException ExecutionConcurrencyGate_WaitNotCompleted()
+        => new(ThrowHelper_ExecutionConcurrencyGate_WaitNotCompleted);
+
     public static InvalidOperationException NormalizedDocument_NoDocument()
         => new("The request context has no operation document to normalize.");
 
