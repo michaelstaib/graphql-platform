@@ -471,6 +471,83 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateRepresentationVariableValues_Should_AppendVariablesAfterRepresentations_When_EntitiesRepeat()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              users: [User]
+            }
+
+            type User {
+              id: ID!
+              currency: String!
+              transactions: [Transaction]
+            }
+
+            type Transaction {
+              id: ID!
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ users { currency transactions { id } } }",
+            """
+            {"data":{"users":[
+              {"currency":"USD","transactions":[{"id":"1"},{"id":"2"},{"id":"1"}]},
+              {"currency":"EUR","transactions":[{"id":"1"}]}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var target = SelectionPath.Root.AppendField("users").AppendField("transactions");
+        var requirements = new[]
+        {
+            Requirement("__fusion_1_id", "id", new NamedTypeNode("ID")),
+            ContextRequirement("__fusion_2_currency", "$userContext.currency", target)
+        };
+        var lookupField = ParseLookupField(
+            "{ transactionById(id: $__fusion_1_id) { id amount(currency: $__fusion_2_currency) } }");
+
+        // act
+        var representations = store.CreateRepresentationVariableValues(
+            [target],
+            [Field("first", new IntValueNode(5))],
+            requirements,
+            RepresentationShapeBuilder.Build(lookupField, requirements, schema, "Transaction"),
+            "Transaction",
+            "representations");
+
+        // assert
+        representations
+            .Select(representation => RenderRepresentation(store, representation)
+                .Replace("},{", "},\n{", StringComparison.Ordinal)
+                .Replace("}],", "}],\n", StringComparison.Ordinal))
+            .MatchInlineSnapshots(
+            [
+                """
+                Representations: {"representations":[{"__typename":"Transaction","id":"1"},
+                {"__typename":"Transaction","id":"2"}],
+                "first":5,"__fusion_2_currency":"USD"}
+                Path: users[0].transactions[0]
+                Additional paths: [users[0].transactions[2]]
+                Path: users[0].transactions[1]
+                Additional paths: []
+                """,
+                """
+                Representations: {"representations":[{"__typename":"Transaction","id":"1"}],
+                "first":5,"__fusion_2_currency":"EUR"}
+                Path: users[1].transactions[0]
+                Additional paths: []
+                """
+            ]);
+    }
+
+    [Fact]
     public void CreateRepresentationVariableValuesFromSnapshot_Should_GroupEntriesByContextValue_When_RequirementReadsContext()
     {
         // arrange
