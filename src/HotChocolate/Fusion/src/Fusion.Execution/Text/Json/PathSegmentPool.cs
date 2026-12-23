@@ -149,9 +149,9 @@ internal sealed class PathSegmentPool : IDisposable
         private const int PageMask = PageSize - 1;
         private readonly int _poolId;
         private readonly int _segmentArraySize;
-        private readonly int[]?[]?[] _pages;
         private readonly int[] _levels;
         private readonly Timer _trimTimer;
+        private int[]?[]?[] _pages;
         private int _currentLevel;
         private int _capacity;
         private int _inUse;
@@ -168,20 +168,21 @@ internal sealed class PathSegmentPool : IDisposable
             _poolId = poolId;
             _segmentArraySize = segmentArraySize;
             _levels = levels;
-            _pages = new int[]?[]?[((levels[^1] - 1) >> PageShift) + 1];
-
-            for (var i = 0; i < levels[0]; i += PageSize)
-            {
-                var page = new int[Math.Min(PageSize, levels[0] - i)][];
-                _pages[i >> PageShift] = page;
-                _capacity += page.Length;
-            }
+            _pages = new int[]?[]?[((levels[0] - 1) >> PageShift) + 1];
 
             if (preAllocate)
             {
-                for (var i = 0; i < levels[0]; i++)
+                for (var i = 0; i < levels[0]; i += PageSize)
                 {
-                    _pages[i >> PageShift]![i & PageMask] = new int[_segmentArraySize];
+                    var page = new int[Math.Min(PageSize, levels[0] - i)][];
+
+                    for (var j = 0; j < page.Length; j++)
+                    {
+                        page[j] = new int[_segmentArraySize];
+                    }
+
+                    _pages[i >> PageShift] = page;
+                    _capacity += page.Length;
                 }
             }
 
@@ -222,6 +223,12 @@ internal sealed class PathSegmentPool : IDisposable
                     }
 
                     var pageIndex = _index >> PageShift;
+
+                    if (pageIndex >= _pages.Length)
+                    {
+                        Array.Resize(ref _pages, Math.Max(pageIndex + 1, _pages.Length * 2));
+                    }
+
                     var page = _pages[pageIndex];
                     var offset = _index & PageMask;
 
@@ -364,9 +371,16 @@ internal sealed class PathSegmentPool : IDisposable
 
                 for (var i = previousLimit; i < currentLimit;)
                 {
+                    var pageIndex = i >> PageShift;
+
+                    if (pageIndex >= _pages.Length)
+                    {
+                        break;
+                    }
+
                     var offset = i & PageMask;
                     var count = Math.Min(currentLimit - i, PageSize - offset);
-                    var page = _pages[i >> PageShift];
+                    var page = _pages[pageIndex];
 
                     if (page is not null)
                     {

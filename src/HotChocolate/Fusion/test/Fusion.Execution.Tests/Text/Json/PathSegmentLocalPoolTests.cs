@@ -18,6 +18,35 @@ public sealed class PathSegmentLocalPoolTests
     }
 
     [Fact]
+    public void Rent_Should_ReserveBookkeeping_When_FirstArrayIsRented()
+    {
+        // arrange
+        using var pool = new PathSegmentLocalPool(capacity: 64);
+        var initial = (pool.OwnedCapacity, pool.FreeCapacity);
+
+        // act
+        pool.Rent();
+
+        // assert
+        Assert.Equal((0, 0), initial);
+        Assert.Equal((128, 64), (pool.OwnedCapacity, pool.FreeCapacity));
+    }
+
+    [Fact]
+    public void Reset_Should_NotReserveBookkeeping_When_NothingWasRented()
+    {
+        // arrange
+        using var pool = new PathSegmentLocalPool(capacity: 64);
+
+        // act
+        pool.Reset();
+
+        // assert
+        Assert.Equal((0, 0), (pool.OwnedCapacity, pool.FreeCapacity));
+        Assert.Equal((0, 0), (pool.OwnedCount, pool.FreeCount));
+    }
+
+    [Fact]
     public void Rent_Should_HandOutDistinctArrays_When_RentedRepeatedly()
     {
         // arrange

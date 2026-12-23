@@ -61,21 +61,24 @@ internal sealed class OperationPlanContextPool : IDisposable
         }
     }
 
+    internal void Trim() => _bucket.Trim();
+
     public void Dispose() => _bucket.Dispose();
 
     private sealed class Bucket : IDisposable
     {
-        private readonly OperationPlanContext?[] _stores;
         private readonly int[] _levels;
         private readonly Timer _trimTimer;
+        private OperationPlanContext?[] _stores;
         private int _currentLevel;
         private int _inUse;
         private SpinLock _lock;
         private int _index;
+        private bool _disposed;
 
         internal Bucket(int[] levels, TimeSpan trimInterval)
         {
-            _stores = new OperationPlanContext?[levels[levels.Length - 1]];
+            _stores = new OperationPlanContext?[levels[0]];
             _levels = levels;
             _currentLevel = 0;
             _lock = new SpinLock(Debugger.IsAttached);
@@ -93,9 +96,24 @@ internal sealed class OperationPlanContextPool : IDisposable
             {
                 _lock.Enter(ref lockTaken);
 
+                if (_disposed)
+                {
+                    return null;
+                }
+
                 if (_index >= _levels[_currentLevel] && _currentLevel < _levels.Length - 1)
                 {
-                    _currentLevel++;
+                    var nextLevel = _currentLevel + 1;
+                    var nextLimit = _levels[nextLevel];
+
+                    // Trim uses a level that it read outside the lock, so the slots of a level
+                    // must stay until the bucket is disposed.
+                    if (_stores.Length < nextLimit)
+                    {
+                        Array.Resize(ref _stores, nextLimit);
+                    }
+
+                    _currentLevel = nextLevel;
                 }
 
                 if (_index < _levels[_currentLevel])
@@ -143,7 +161,7 @@ internal sealed class OperationPlanContextPool : IDisposable
             return accepted;
         }
 
-        private void Trim()
+        internal void Trim()
         {
             var currentLevel = _currentLevel;
 
@@ -167,6 +185,11 @@ internal sealed class OperationPlanContextPool : IDisposable
                 var currentLimit = _levels[currentLevel];
 
                 _lock.Enter(ref lockTaken);
+
+                if (_disposed)
+                {
+                    return;
+                }
 
                 for (var i = previousLimit; i < currentLimit; i++)
                 {
@@ -198,10 +221,30 @@ internal sealed class OperationPlanContextPool : IDisposable
         {
             _trimTimer.Dispose();
 
-            for (var i = 0; i < _stores.Length; i++)
+            OperationPlanContext?[] stores;
+            var lockTaken = false;
+
+            try
             {
-                _stores[i]?.Destroy();
-                _stores[i] = null;
+                _lock.Enter(ref lockTaken);
+
+                // With the index at zero, every context returned from now on is declined.
+                stores = _stores;
+                _stores = [];
+                _index = 0;
+                _disposed = true;
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    _lock.Exit(false);
+                }
+            }
+
+            foreach (var context in stores)
+            {
+                context?.Destroy();
             }
         }
     }

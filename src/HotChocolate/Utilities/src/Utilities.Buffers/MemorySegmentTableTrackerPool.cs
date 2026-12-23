@@ -14,9 +14,11 @@ internal static class MemorySegmentTableTrackerPool
     private const int TrackerCapacity = 48;
 
     // One tracker is live per open arena, so the bucket retains more than the concurrent arena count
-    // to keep returns from being dropped. Slots fill lazily, so an unused slot costs nothing beyond
-    // the empty slot array.
+    // to keep returns from being dropped.
     private const int BucketCapacity = 4096;
+
+    // The number of slots the bucket starts with. The slots double on demand up to the capacity.
+    private const int InitialSlotCount = 64;
 
     private static readonly Bucket s_bucket = new(TrackerCapacity, BucketCapacity);
 
@@ -51,20 +53,22 @@ internal static class MemorySegmentTableTrackerPool
     // A bounded LIFO stack of trackers of one fixed capacity. Modelled on
     // MemorySegmentTablePool.Bucket: a single SpinLock guards a slot array, slots are filled
     // lazily, and a rent on an empty bucket returns null so the caller can allocate.
-    private sealed class Bucket
+    internal sealed class Bucket
     {
         private readonly int _trackerCapacity;
-        private readonly MemorySegment[][]?[] _trackers;
+        private readonly int _capacity;
+        private MemorySegment[][]?[] _trackers;
         private SpinLock _lock;
         private int _index;
 
         public Bucket(int trackerCapacity, int capacity)
         {
             Debug.Assert(trackerCapacity > 0, "Tracker capacity must be positive.");
-            Debug.Assert(capacity > 0, "Capacity must be positive.");
+            Debug.Assert(capacity >= InitialSlotCount);
 
             _trackerCapacity = trackerCapacity;
-            _trackers = new MemorySegment[capacity][][];
+            _capacity = capacity;
+            _trackers = new MemorySegment[InitialSlotCount][][];
             _lock = new SpinLock(Debugger.IsAttached);
             _index = 0;
         }
@@ -107,7 +111,7 @@ internal static class MemorySegmentTableTrackerPool
             {
                 _lock.Enter(ref lockTaken);
 
-                if (_index < _trackers.Length)
+                if (_index < _trackers.Length || TryGrow())
                 {
                     _trackers[_index++] = tracker;
                 }
@@ -122,6 +126,19 @@ internal static class MemorySegmentTableTrackerPool
                     _lock.Exit(false);
                 }
             }
+        }
+
+        // Doubles the slots and returns false when the bucket is at its capacity. The caller must
+        // hold the lock.
+        private bool TryGrow()
+        {
+            if (_trackers.Length >= _capacity)
+            {
+                return false;
+            }
+
+            Array.Resize(ref _trackers, Math.Min(_trackers.Length * 2, _capacity));
+            return true;
         }
     }
 }
