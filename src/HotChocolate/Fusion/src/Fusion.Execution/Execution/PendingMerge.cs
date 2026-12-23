@@ -57,7 +57,7 @@ internal readonly struct PendingMerge
     /// representation merge are created from its representation when they are read.
     /// </summary>
     public ImmutableArray<VariableValues> VariableValueSets
-        => _kind is PendingMergeKind.Representation
+        => _kind is PendingMergeKind.Representation or PendingMergeKind.RepresentationDocument
             ? _representation.ToVariableValues()
             : _variableValueSets;
 
@@ -100,6 +100,26 @@ internal readonly struct PendingMerge
             containsErrors,
             PendingMergeKind.Representation,
             primary: result,
+            secondary: null,
+            count: 1,
+            representation);
+
+    public static PendingMerge RepresentationDocument(
+        ExecutionNode node,
+        string schemaName,
+        SelectionPath sourcePath,
+        ResultSelectionSet resultSelectionSet,
+        RepresentationValue representation,
+        SourceResultDocument document)
+        => new(
+            node,
+            schemaName,
+            sourcePath,
+            resultSelectionSet,
+            variableValueSets: [],
+            containsErrors: false,
+            PendingMergeKind.RepresentationDocument,
+            primary: document,
             secondary: null,
             count: 1,
             representation);
@@ -201,6 +221,14 @@ internal readonly struct PendingMerge
                     ContainsErrors);
                 break;
 
+            case PendingMergeKind.RepresentationDocument:
+                context.AddRepresentationResultNoErrors(
+                    SourcePath,
+                    Unsafe.As<SourceResultDocument>(_primary)!,
+                    _representation,
+                    ResultSelectionSet);
+                break;
+
             case PendingMergeKind.Multiple:
                 var buffer = Unsafe.As<SourceSchemaResult[]>(_primary)!;
                 try
@@ -262,10 +290,11 @@ internal readonly struct PendingMerge
                 break;
 
             case PendingMergeKind.Representation:
+            case PendingMergeKind.RepresentationDocument:
                 // TODO(apollo-representations): the successful merge path
                 // (FetchResultStore.AddRepresentationResult) returns the representation's pooled
                 // CompactPath segments to the store's local path pool via
-                // ReturnRepresentationPathSegments(_representation) in its finally block. On this
+                // ReturnRepresentationPathSegments(_representation) once it has completed. On this
                 // cancel/error path those segments (every EntityResultPath.Path and its
                 // AdditionalPaths in _representation.ResultPaths) are not returned to the pool and
                 // are only reclaimed later when the FetchResultStore is disposed. Returning them
@@ -274,7 +303,7 @@ internal readonly struct PendingMerge
                 // handle, and DisposeUnmerged also runs from ExecutionState.ClearPendingMerges
                 // where no OperationPlanContext or FetchResultStore is available. Plumbing a store
                 // handle through PendingMerge belongs to the broader in-flight execution refactor.
-                Unsafe.As<SourceSchemaResult>(_primary)?.Dispose();
+                (_primary as IDisposable)?.Dispose();
                 break;
 
             case PendingMergeKind.Multiple:
@@ -308,6 +337,7 @@ internal readonly struct PendingMerge
         Single,
         SingleDocument,
         Representation,
+        RepresentationDocument,
         Multiple,
         SharedDocumentBatch
     }
