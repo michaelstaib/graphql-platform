@@ -1544,7 +1544,7 @@ TryCompleteList_MoveNext:
                 continue;
             }
 
-            var rowOffset = (selection.Id - selectionSetId) * 2;
+            var rowOffset = selection.Id - selectionSetId;
             var propertyValueSnapshot = properties.Value;
             var propertyValueKind = propertyValueSnapshot.ValueKind;
 

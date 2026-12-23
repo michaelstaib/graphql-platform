@@ -55,7 +55,7 @@ public sealed partial class CompositeResultDocument
                 continue;
             }
 
-            var valueCursor = cursor + (memo.PropertyRowIndex + 1);
+            var valueCursor = cursor + memo.PropertyRowIndex;
             var rawRow = _metaDb.Get(valueCursor);
             var tokenType = rawRow.TokenType;
 
@@ -137,7 +137,7 @@ public sealed partial class CompositeResultDocument
 
         if (selectionSet.TryGetSelection(fieldName, out var selection))
         {
-            memo.PropertyRowIndex = ((selection.Id - selectionSet.Id - 1) * 2) + 1;
+            memo.PropertyRowIndex = selection.Id - selectionSet.Id;
             memo.Hit = true;
             var unwrappedKind = selection.UnwrappedKind;
             memo.IsFlatList = unwrappedKind is TypeKind.List

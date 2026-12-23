@@ -132,8 +132,7 @@ public readonly partial struct CompositeResultElement
                 return null;
             }
 
-            // note: the selection is stored on the property not on the value.
-            return _parent.GetSelection(_cursor - 1);
+            return _parent.GetSelection(_cursor);
         }
     }
 
