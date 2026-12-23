@@ -34,13 +34,24 @@ public sealed partial class CompositeResultDocument
     }
 
     /// <summary>
-    /// The first row of an object that a selection set describes, the ID of that selection set
-    /// and whether the object is invalidated.
+    /// The first row of an object that a selection set describes, the ID of that selection set,
+    /// whether the object is invalidated and the producer that was found for the object.
     /// </summary>
-    internal readonly struct SelectionSetObject(Cursor startCursor, int selectionSetId, bool isInvalidated)
+    internal struct SelectionSetObject(Cursor startCursor, int selectionSetId, bool isInvalidated)
     {
+        // The sign bit marks an invalidated object. Selection set IDs are never negative.
+        private readonly int _idAndInvalidated =
+            isInvalidated ? selectionSetId | int.MinValue : selectionSetId;
+
         public readonly Cursor StartCursor = startCursor;
-        public readonly int SelectionSetId = selectionSetId;
-        public readonly bool IsInvalidated = isInvalidated;
+
+        /// <summary>
+        /// The index of the producer that fills the object, or <c>-1</c> if the object has no key.
+        /// </summary>
+        public int ProducerIndex;
+
+        public readonly int SelectionSetId => _idAndInvalidated & int.MaxValue;
+
+        public readonly bool IsInvalidated => _idAndInvalidated < 0;
     }
 }

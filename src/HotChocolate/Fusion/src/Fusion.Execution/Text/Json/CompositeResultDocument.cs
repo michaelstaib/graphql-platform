@@ -25,6 +25,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     private NullMarkerState _nullMarkerState;
     private int _layoutVersion;
     private int _shapeVersion;
+    private int _valueVersion;
     private int _disposed;
 
     internal CompositeResultDocument(
@@ -80,6 +81,12 @@ public sealed partial class CompositeResultDocument : IDisposable
     /// field path from the root reaches the same objects.
     /// </summary>
     internal int ShapeVersion => _shapeVersion;
+
+    /// <summary>
+    /// Gets a version that changes whenever a value that was set is replaced or an object is
+    /// invalidated. While it is unchanged, every value that was set stays the same.
+    /// </summary>
+    internal int ValueVersion => _valueVersion;
 
     /// <summary>
     /// Stops this document from renting path segment arrays from the request scoped pool.
@@ -437,6 +444,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         if (row.TokenType is ElementTokenType.StartObject)
         {
             _metaDb.SetFlags(current, row.Flags | ElementFlags.Invalidated);
+            _valueVersion++;
             return;
         }
 
@@ -945,7 +953,16 @@ public sealed partial class CompositeResultDocument : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
     {
-        if (_metaDb.GetElementTokenType(target, resolveReferences: false)
+        var tokenType = _metaDb.GetElementTokenType(target, resolveReferences: false);
+
+        if (tokenType is ElementTokenType.None)
+        {
+            return;
+        }
+
+        _valueVersion++;
+
+        if (tokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _layoutVersion++;

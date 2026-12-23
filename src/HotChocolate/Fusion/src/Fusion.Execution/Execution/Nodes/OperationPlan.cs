@@ -47,11 +47,7 @@ public sealed partial record OperationPlan : IOperationPlan
         UsesBatchNodes = usesBatchNodes;
         Policies = policies;
         _incrementalPlanIndexes = CreateIncrementalPlanIndexes(incrementalPlans);
-
-        if (EntityReuseCandidateMap.Create(this) is { } entityReuseCandidateMap)
-        {
-            operation.Features.Set(entityReuseCandidateMap);
-        }
+        EntityReuseCandidateMap = EntityReuseCandidateMap.Create(this);
     }
 
     /// <summary>
@@ -120,6 +116,12 @@ public sealed partial record OperationPlan : IOperationPlan
     internal bool UsesDynamicSchemaNames { get; }
 
     internal bool UsesBatchNodes { get; }
+
+    /// <summary>
+    /// Gets the reuse candidate map of this plan, or <c>null</c> if no lookup of the plan has
+    /// reuse candidates.
+    /// </summary>
+    internal EntityReuseCandidateMap? EntityReuseCandidateMap { get; }
 
     /// <summary>
     /// Gets the policy requirements of the operation and its incremental plans,
