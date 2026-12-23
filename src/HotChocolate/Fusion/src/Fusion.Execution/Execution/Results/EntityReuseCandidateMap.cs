@@ -106,8 +106,7 @@ internal sealed partial class EntityReuseCandidateMap
                             definition,
                             definition.SourceText,
                             definition.LookupTypeName,
-                            representationShape: default,
-                            node.Id))
+                            representationShape: default))
                         {
                             return null;
                         }
@@ -149,8 +148,7 @@ internal sealed partial class EntityReuseCandidateMap
                             apolloBatch.Operations[i],
                             apolloLookup.Operation,
                             apolloLookup.EntityTypeName,
-                            apolloLookup.RepresentationShape,
-                            node.Id))
+                            apolloLookup.RepresentationShape))
                         {
                             return null;
                         }
@@ -187,7 +185,17 @@ internal sealed partial class EntityReuseCandidateMap
             }
         }
 
-        return candidatesById is null ? null : new EntityReuseCandidateMap(candidatesById);
+        if (candidatesById is null)
+        {
+            return null;
+        }
+
+        foreach (var lookup in lookups)
+        {
+            LinkPreviousLookup(nodesById, lookup, lookups, writers, candidatesById);
+        }
+
+        return new EntityReuseCandidateMap(candidatesById);
     }
 
     /// <summary>
@@ -351,6 +359,90 @@ internal sealed partial class EntityReuseCandidateMap
             producerSelectionSets);
 
         return new EntityReuseCandidateList([.. producerPaths], responseNames, requirementFields, layouts);
+    }
+
+    // Links a lookup to the last lookup of the same targets that runs before it and after which
+    // the targets that were filled from one entity have equal keys for the lookup. The result can
+    // still change in between, so the result store checks that every value stayed the same.
+    private static void LinkPreviousLookup(
+        Dictionary<int, ExecutionNode> nodesById,
+        Lookup lookup,
+        List<Lookup> lookups,
+        Dictionary<(string Path, string ResponseName), HashSet<int>> writers,
+        EntityReuseCandidateList?[] candidatesById)
+    {
+        if (candidatesById[lookup.Id] is not { Layouts.IsEmpty: false } candidates)
+        {
+            return;
+        }
+
+        var dependencies = CollectTransitiveDependencies(nodesById, lookup.Dependencies);
+
+        if (dependencies is null)
+        {
+            return;
+        }
+
+        for (var i = lookups.Count - 1; i >= 0; i--)
+        {
+            var previous = lookups[i];
+
+            if (!dependencies.Contains(previous.Id)
+                || candidatesById[previous.Id] is not { Layouts.IsEmpty: false } previousCandidates
+                || !previous.TargetKeys.AsSpan().SequenceEqual(lookup.TargetKeys))
+            {
+                continue;
+            }
+
+            var allowedWriters = CollectTransitiveDependencies(nodesById, previous.Dependencies);
+
+            if (allowedWriters is null)
+            {
+                continue;
+            }
+
+            allowedWriters.Add(previous.Id);
+
+            if (DeterminesKey(
+                previousCandidates,
+                candidates,
+                lookup.TargetKeys,
+                writers,
+                allowedWriters))
+            {
+                candidates.LinkTo(previousCandidates);
+                return;
+            }
+        }
+    }
+
+    // Determines whether every key field of a lookup is a key field or a reused field of the
+    // previous lookup that only the allowed writers write at the targets.
+    private static bool DeterminesKey(
+        EntityReuseCandidateList previousCandidates,
+        EntityReuseCandidateList candidates,
+        string[] targetKeys,
+        Dictionary<(string Path, string ResponseName), HashSet<int>> writers,
+        HashSet<int> allowedWriters)
+    {
+        foreach (var fieldName in candidates.KeyResponseNames)
+        {
+            if (!previousCandidates.KeyResponseNames.Contains(fieldName)
+                && !previousCandidates.ResponseNames.Contains(fieldName))
+            {
+                return false;
+            }
+
+            foreach (var targetKey in targetKeys)
+            {
+                if (!IsWrittenOnlyBy(writers, targetKey, fieldName, allowedWriters))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     // Creates the row layouts of the target and producer selection sets, or returns an empty
@@ -554,8 +646,9 @@ internal sealed partial class EntityReuseCandidateMap
         return true;
     }
 
-    // Collects the execution nodes that complete before a lookup executes, or returns null
-    // when a dependency is not part of the plan. Optional dependencies complete first as well.
+    // Collects the execution nodes, and the operations of batch nodes, that complete before a
+    // lookup executes, or returns null when a dependency is not part of the plan. Optional
+    // dependencies complete first as well.
     private static HashSet<int>? CollectTransitiveDependencies(
         Dictionary<int, ExecutionNode> nodesById,
         IOperationPlanNode[] dependencies)
@@ -587,6 +680,8 @@ internal sealed partial class EntityReuseCandidateMap
 
             foreach (var operation in GetBatchOperations(node))
             {
+                visited.Add(operation.Id);
+
                 foreach (var next in operation.Dependencies)
                 {
                     stack.Push(next);
@@ -609,8 +704,7 @@ internal sealed partial class EntityReuseCandidateMap
         OperationDefinition definition,
         OperationSourceText sourceText,
         string? lookupTypeName,
-        ImmutableArray<RepresentationShapeNode> representationShape,
-        int nodeId)
+        ImmutableArray<RepresentationShapeNode> representationShape)
     {
         if (GetTargets(definition) is not { } targets)
         {
@@ -622,7 +716,7 @@ internal sealed partial class EntityReuseCandidateMap
         for (var i = 0; i < targets.Length; i++)
         {
             if (!TryGetPathKey(targets[i], out var key)
-                || !TryAddWriters(writers, key, sourceText, definition.Source, nodeId))
+                || !TryAddWriters(writers, key, sourceText, definition.Source, definition.Id))
             {
                 return false;
             }
