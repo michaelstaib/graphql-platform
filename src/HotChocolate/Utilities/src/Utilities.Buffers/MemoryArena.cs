@@ -238,6 +238,27 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     }
 
     /// <summary>
+    /// Rents a slab of <paramref name="size"/> bytes from the current page, or from the first page
+    /// when the arena has none. Returns <c>false</c> when the current page has no room for it.
+    /// </summary>
+    /// <param name="size">The number of bytes to rent. Must not exceed the page size.</param>
+    /// <param name="segment">The rented slab, or the default value when nothing was rented.</param>
+    internal bool TryRentFromCurrentPage(int size, out MemorySegment segment)
+    {
+        while (!TryClaim(size, out segment, out var pageIndex))
+        {
+            if (pageIndex >= 0)
+            {
+                return false;
+            }
+
+            RollOver(pageIndex);
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Rents a cleared <see cref="MemorySegment"/> table of at least
     /// <paramref name="minLength"/> entries.
     /// The table's lifetime is bound to the arena: the arena reclaims it when it is disposed, so the

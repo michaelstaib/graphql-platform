@@ -227,7 +227,6 @@ public sealed class GraphQLHttpResponseArenaReadTests
     public async Task ReadAsResult_Should_ReadToEndOfBody_When_ContentLengthIsDeclared(int fragmentLength)
     {
         // arrange
-        // a declared length above 16 KiB is read into the data chunks of the document
         var payload = CreatePayload(20_000);
         var bytes = Encoding.UTF8.GetBytes(payload);
         var stream = new FragmentedStream(bytes, fragmentLength, asynchronous: false)
@@ -285,6 +284,361 @@ public sealed class GraphQLHttpResponseArenaReadTests
         // assert
         Assert.Equal(payload, document.Root.GetRawText());
         Assert.Equal(0, stream.ZeroByteReads);
+    }
+
+    [Theory]
+    [InlineData(128, 0, int.MaxValue)]
+    [InlineData(128, 1, int.MaxValue)]
+    [InlineData(40_000, 3_071, 4096)]
+    [InlineData(40_000, 3_072, 4096)]
+    [InlineData(40_000, 39_999, int.MaxValue)]
+    [InlineData(40_000, 39_999, 137)]
+    [InlineData(150_000, 20_000, 4096)]
+    [InlineData(140_000, 131_071, int.MaxValue)]
+    public async Task ReadAsResult_Should_PreservePayload_When_BodyIsLongerThanDeclared(
+        int payloadLength,
+        int contentLength,
+        int fragmentLength)
+    {
+        // arrange
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, fragmentLength, asynchronous: false);
+        using var response = CreateResponse(stream, contentLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(payloadLength, stream.BytesRead);
+        Assert.True(stream.IsDisposed);
+    }
+
+    [Theory]
+    [InlineData(16 * 1024)]
+    [InlineData((16 * 1024) + 1)]
+    [InlineData(JsonMemory.BufferSize - 1)]
+    [InlineData(JsonMemory.BufferSize)]
+    [InlineData(JsonMemory.BufferSize + 1)]
+    public async Task ReadAsResult_Should_PreservePayload_When_DeclaredLengthIsNearALimit(
+        int payloadLength)
+    {
+        // arrange
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(payloadLength, stream.BytesRead);
+        Assert.True(stream.IsDisposed);
+    }
+
+    [Theory]
+    [InlineData(200)]
+    [InlineData(20_000)]
+    [InlineData(100_000)]
+    [InlineData(JsonMemory.BufferSize - 1)]
+    public async Task ReadAsResult_Should_ReadBodyWithOneRead_When_ContentLengthIsDeclared(
+        int payloadLength)
+    {
+        // arrange
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        // the first read takes the whole body and the second read finds the end of the body
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(2, stream.ReadCount);
+    }
+
+    [Theory]
+    [InlineData(200)]
+    [InlineData(100_000)]
+    public async Task ReadAsResult_Should_RentOneByteMoreThanDeclared_When_ContentLengthIsDeclared(
+        int payloadLength)
+    {
+        // arrange
+        var bytes = Encoding.UTF8.GetBytes(CreatePayload(payloadLength));
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        var rentedBytes = arena.Rent(1).Offset;
+        arena.Seal();
+
+        // assert
+        // the token rows of the document take 1024 bytes
+        Assert.Equal(payloadLength + 1 + 1024, rentedBytes);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public async Task ReadAsResult_Should_RentOnlyDataChunks_When_ArenaHasNoCurrentPage()
+    {
+        // arrange
+        var payload = CreatePayload(100_000);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, bytes.Length, "utf-8");
+        using var arena = new MemoryArena();
+        var recordingArena = new RecordingMemoryArena(arena);
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            recordingArena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        // the last rental holds the token rows of the document
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(
+            [1024, 2048, 4096, 8192, 16_384, 32_768, 32_768, 32_768, 1024],
+            recordingArena.RentedSizes);
+    }
+
+    [Fact]
+    public async Task ReadAsResult_Should_UseRestOfPage_When_ResultsShareAnArena()
+    {
+        // arrange
+        // only one result of this length fits on an arena page in one piece
+        var payload = CreatePayload(70 * 1024);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        using var arena = new MemoryArena();
+        var results = new List<string>();
+
+        // act
+        for (var i = 0; i < 5; i++)
+        {
+            var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+            using var response = CreateResponse(stream, bytes.Length, "utf-8");
+            using var document = await response.ReadAsResultAsync(
+                arena,
+                TestContext.Current.CancellationToken);
+            results.Add(document.Root.GetRawText());
+        }
+
+        arena.Seal();
+
+        // assert
+        Assert.All(results, result => Assert.Equal(payload, result));
+        Assert.Equal(4, arena.RentedPageCount);
+    }
+
+    [Theory]
+    [InlineData(16 * 1024, (16 * 1024) + 1 + 1024)]
+    [InlineData((16 * 1024) + 1, 8192 + 16_384 + 1024)]
+    public async Task ReadAsResult_Should_KeepOnlySmallResultWhole_When_PageHasNoRoom(
+        int payloadLength,
+        int expectedBytesOnNewPage)
+    {
+        // arrange
+        // the rest of the page has room for the first three data chunks but not for the result
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+        arena.Rent(JsonMemory.BufferSize - 8192);
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        var bytesOnNewPage = arena.Rent(1).Offset;
+        arena.Seal();
+
+        // assert
+        // the last 1024 bytes hold the token rows of the document
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(expectedBytesOnNewPage, bytesOnNewPage);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(3073)]
+    public async Task ReadAsResult_Should_NotReadStream_When_CanceledDuringRental(
+        int? contentLength)
+    {
+        // arrange
+        using var cancellation = new CancellationTokenSource();
+        var bytes = Encoding.UTF8.GetBytes(CreatePayload(3073));
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false)
+        {
+            IgnoreCancellation = true
+        };
+        using var response = CreateResponse(stream, contentLength, "utf-8");
+        using var arena = new MemoryArena();
+        var cancelingArena = new RecordingMemoryArena(arena) { AfterRent = cancellation.Cancel };
+
+        // act
+        var exception = await Record.ExceptionAsync(async () =>
+            await response.ReadAsResultAsync(cancelingArena, cancellation.Token));
+        arena.Seal();
+
+        // assert
+        Assert.IsType<OperationCanceledException>(exception);
+        Assert.Single(cancelingArena.RentedSizes);
+        Assert.Equal(0, stream.ReadCount);
+        Assert.True(stream.IsDisposed);
+    }
+
+    [Fact]
+    public async Task ReadAsResult_Should_NotRentMemory_When_RequestIsAlreadyCanceled()
+    {
+        // arrange
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var bytes = Encoding.UTF8.GetBytes(CreatePayload(200));
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, bytes.Length, "utf-8");
+        using var arena = new MemoryArena();
+        var recordingArena = new RecordingMemoryArena(arena);
+
+        // act
+        var exception = await Record.ExceptionAsync(async () =>
+            await response.ReadAsResultAsync(recordingArena, cancellation.Token));
+
+        // assert
+        Assert.IsType<OperationCanceledException>(exception, exactMatch: false);
+        Assert.Empty(recordingArena.RentedSizes);
+    }
+
+    [Theory]
+    [InlineData(1025, null)]
+    [InlineData(1024, 1023)]
+    [InlineData(1024, 1024)]
+    [InlineData(1024, 1500)]
+    [InlineData(5000, 2000)]
+    public async Task ReadAsResult_Should_KeepOnlyTheBody_When_RentedMemoryHoldsOtherBytes(
+        int payloadLength,
+        int? contentLength)
+    {
+        // arrange
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+        using var response = CreateResponse(stream, contentLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            new RecordingMemoryArena(arena),
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.ToString());
+    }
+
+    [Fact]
+    public async Task ReadAsResult_Should_RentOnlyDataChunks_When_DeclaredBodyIsTranscoded()
+    {
+        // arrange
+        // one character takes a byte more in UTF-8 than in ISO-8859-1, and a UTF-8 body of this
+        // length is read as a whole into any arena
+        var payload = "{\"data\":{\"value\":\"é" + new string('a', 4_980) + "\"}}";
+        var bytes = Encoding.Latin1.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, bytes.Length, "iso-8859-1");
+        using var arena = new MemoryArena();
+        var recordingArena = new RecordingMemoryArena(arena);
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            recordingArena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        // the last rental holds the token rows of the document
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal([1024, 2048, 4096, 1024], recordingArena.RentedSizes);
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(6_000)]
+    [InlineData(10_000)]
+    [InlineData(50_000)]
+    public async Task ReadAsResult_Should_TranscodePayload_When_DeclaredLengthIsWrong(
+        int contentLength)
+    {
+        // arrange
+        // every declared length differs from the ISO-8859-1 body and from the UTF-8 payload
+        var payload = "{\"data\":{\"value\":\"" + new string('é', 4096) + "\"}}";
+        var bytes = Encoding.Latin1.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, contentLength, "iso-8859-1");
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(bytes.Length, stream.BytesRead);
+        Assert.True(stream.IsDisposed);
+    }
+
+    [Theory]
+    [InlineData("utf-16", 4096)]
+    [InlineData("iso-8859-1", 4096)]
+    [InlineData("iso-8859-1", 100_000)]
+    public async Task ReadAsResult_Should_TranscodePayload_When_DecodedLengthIsNotTheDeclaredLength(
+        string charset,
+        int valueLength)
+    {
+        // arrange
+        // the UTF-8 payload is shorter than the UTF-16 body and longer than the ISO-8859-1 body
+        var value = new string('é', valueLength);
+        var payload = "{\"data\":{\"value\":\"" + value + "\"}}";
+        var bytes = Encoding.GetEncoding(charset).GetBytes(payload);
+        var stream = new FragmentedStream(bytes, 4096, asynchronous: false);
+        using var response = CreateResponse(stream, bytes.Length, charset);
+        using var arena = new MemoryArena();
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(bytes.Length, stream.BytesRead);
+        Assert.True(stream.IsDisposed);
     }
 
     [Theory]
@@ -357,8 +711,11 @@ public sealed class GraphQLHttpResponseArenaReadTests
         Assert.True(stream.IsDisposed);
     }
 
-    [Fact]
-    public async Task ReadAsResult_Should_ObserveCancellation_When_StreamIgnoresToken()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(3073)]
+    public async Task ReadAsResult_Should_ObserveCancellation_When_StreamIgnoresToken(
+        int? contentLength)
     {
         // arrange
         using var cancellation = new CancellationTokenSource();
@@ -367,7 +724,7 @@ public sealed class GraphQLHttpResponseArenaReadTests
             IgnoreCancellation = true,
             AfterRead = _ => cancellation.Cancel()
         };
-        using var response = CreateResponse(stream, contentLength: null, "utf-8");
+        using var response = CreateResponse(stream, contentLength, "utf-8");
         using var arena = new MemoryArena();
 
         // act
@@ -382,6 +739,40 @@ public sealed class GraphQLHttpResponseArenaReadTests
         Assert.Equal(cancellation.Token, canceled.CancellationToken);
         Assert.Equal(137, stream.BytesRead);
         Assert.True(stream.IsDisposed);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3073)]
+    public async Task ReadAsResult_Should_ObserveReadFailure_When_DeclaredBodyHasArrived(
+        int contentLength)
+    {
+        // arrange
+        var bytes = Encoding.UTF8.GetBytes(CreatePayload(3073));
+        var expected = new IOException("The final body read failed.");
+        var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false)
+        {
+            BeforeRead = position =>
+            {
+                if (position == bytes.Length)
+                {
+                    throw expected;
+                }
+            }
+        };
+        using var response = CreateResponse(stream, contentLength, "utf-8");
+        using var arena = new MemoryArena();
+
+        // act
+        var exception = await Record.ExceptionAsync(async () =>
+            await response.ReadAsResultAsync(arena, TestContext.Current.CancellationToken));
+        var rental = arena.Rent(16);
+        arena.Seal();
+
+        // assert
+        Assert.Same(expected, exception);
+        Assert.True(stream.IsDisposed);
+        Assert.Equal(16, rental.Length);
     }
 
     [Fact]
@@ -481,7 +872,12 @@ public sealed class GraphQLHttpResponseArenaReadTests
     {
         const string prefix = "{\"data\":{\"value\":\"";
         const string suffix = "\"}}";
-        return prefix + new string('a', length - prefix.Length - suffix.Length) + suffix;
+
+        // neighboring bytes differ, so a lost, repeated or shifted byte changes the payload
+        var value = Enumerable
+            .Range(0, length - prefix.Length - suffix.Length)
+            .Select(i => (char)('a' + (i % 23)));
+        return prefix + string.Concat(value) + suffix;
     }
 
     private static GraphQLHttpResponse CreateResponse(Stream stream, long? contentLength, string charset)
@@ -596,6 +992,29 @@ public sealed class GraphQLHttpResponseArenaReadTests
         public MemorySegment[] RentSegmentTable(int minLength) => new MemorySegment[minLength];
 
         public void GrowSegmentTable(ref MemorySegment[] table) => Array.Resize(ref table, table.Length * 2);
+    }
+
+    private sealed class RecordingMemoryArena(IMemoryArena inner) : IMemoryArena
+    {
+        public List<int> RentedSizes { get; } = [];
+
+        public Action? AfterRent { get; init; }
+
+        public MemorySegment Rent(int size)
+        {
+            RentedSizes.Add(size);
+            var segment = inner.Rent(size);
+
+            // a page from the pool still holds the bytes of its previous user
+            segment.Span.Fill((byte)'x');
+            AfterRent?.Invoke();
+            return segment;
+        }
+
+        public MemorySegment[] RentSegmentTable(int minLength) => inner.RentSegmentTable(minLength);
+
+        public void GrowSegmentTable(ref MemorySegment[] table)
+            => inner.GrowSegmentTable(ref table);
     }
 
     private sealed class CapacityReadStream(long capacity, IOException exception) : Stream

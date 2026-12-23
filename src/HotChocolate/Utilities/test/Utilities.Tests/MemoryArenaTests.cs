@@ -54,6 +54,102 @@ public sealed class MemoryArenaTests
         Assert.Equal(2, arena.RentedPageCount);
     }
 
+    [Theory]
+    [InlineData(0, JsonMemory.BufferSize, true)]
+    [InlineData(100, JsonMemory.BufferSize - 100, true)]
+    [InlineData(100, JsonMemory.BufferSize - 99, false)]
+    public void TryRentFromCurrentPage_Should_RentOnlyRestOfPage_When_BytesAreRented(
+        int rentedBytes,
+        int size,
+        bool expected)
+    {
+        // arrange
+        using var arena = new MemoryArena();
+
+        if (rentedBytes > 0)
+        {
+            arena.Rent(rentedBytes);
+        }
+
+        // act
+        var isRented = arena.TryRentFromCurrentPage(size, out var segment);
+
+        // assert
+        Assert.Equal(expected, isRented);
+        Assert.Equal(expected ? size : 0, segment.Length);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(JsonMemory.BufferSize + 1)]
+    public void TryRentFromCurrentPage_Should_KeepCursor_When_SizeIsInvalid(int size)
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        arena.Rent(100);
+
+        // act
+        void Act() => arena.TryRentFromCurrentPage(size, out _);
+
+        // assert
+        Assert.Throws<ArgumentOutOfRangeException>(Act);
+        Assert.Equal(100, arena.Rent(1).Offset);
+    }
+
+    [Fact]
+    public void TryRentFromCurrentPage_Should_Decline_When_CompetingRentalTakesTheRoom()
+    {
+        // arrange
+        // the competing rental runs after the first one has found no page and before it gets one
+        const int size = 90 * 1024;
+        using var arena = new MemoryArena();
+        bool? isCompetingRented = null;
+        using var listener = new PageRentedListener(
+            () =>
+            {
+                if (isCompetingRented is null)
+                {
+                    isCompetingRented = false;
+                    isCompetingRented = arena.TryRentFromCurrentPage(size, out _);
+                }
+            });
+        listener.ThreadId = Environment.CurrentManagedThreadId;
+
+        // act
+        var isRented = arena.TryRentFromCurrentPage(size, out _);
+
+        // assert
+        Assert.True(isCompetingRented);
+        Assert.False(isRented);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void TryRentFromCurrentPage_Should_FillOnePage_When_Concurrent()
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        const int size = 1000;
+        var rentedCount = 0;
+
+        // act
+        Parallel.For(
+            0,
+            4000,
+            _ =>
+            {
+                if (arena.TryRentFromCurrentPage(size, out var _))
+                {
+                    Interlocked.Increment(ref rentedCount);
+                }
+            });
+
+        // assert
+        Assert.Equal(JsonMemory.BufferSize / size, rentedCount);
+        Assert.Equal(1, arena.RentedPageCount);
+    }
+
     [Fact]
     public void Rent_Should_Throw_When_SizeExceedsPage()
     {
