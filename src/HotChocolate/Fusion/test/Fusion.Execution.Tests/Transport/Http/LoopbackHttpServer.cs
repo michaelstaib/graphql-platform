@@ -12,13 +12,18 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
 {
     private readonly TcpListener _listener;
     private readonly Func<NetworkStream, string, bool> _handler;
+    private readonly bool _readBody;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _closedConnections = new(0);
     private readonly Task _acceptLoop;
     private int _acceptedConnections;
 
-    public LoopbackHttpServer(Func<NetworkStream, string, bool> handler)
+    public LoopbackHttpServer(
+        Func<NetworkStream, string, bool> handler,
+        bool readBody = true)
     {
         _handler = handler;
+        _readBody = readBody;
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -49,6 +54,13 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
         return true;
     }
 
+    public async Task WaitForClosedConnectionAsync(
+        TimeSpan limit,
+        CancellationToken cancellationToken)
+        => Assert.True(
+            await _closedConnections.WaitAsync(limit, cancellationToken),
+            "The server did not close a connection.");
+
     private async Task AcceptLoopAsync()
     {
         while (!_cts.IsCancellationRequested)
@@ -65,7 +77,17 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
             }
 
             Interlocked.Increment(ref _acceptedConnections);
-            _ = Task.Run(() => HandleClientAsync(client));
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleClientAsync(client);
+                }
+                finally
+                {
+                    _closedConnections.Release();
+                }
+            });
         }
     }
 
@@ -74,6 +96,8 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
         using (client)
         {
             await using var stream = client.GetStream();
+            // Ends a handler that still writes when the server is disposed.
+            await using var registration = _cts.Token.Register(client.Dispose);
             var buffer = new byte[16 * 1024];
 
             while (!_cts.IsCancellationRequested)
@@ -95,7 +119,7 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
                 }
 
                 var headerText = Encoding.ASCII.GetString(buffer, 0, headerEnd + 4);
-                var contentLength = ParseContentLength(headerText);
+                var contentLength = _readBody ? ParseContentLength(headerText) : 0;
                 var bodyHave = total - (headerEnd + 4);
 
                 while (bodyHave < contentLength)
@@ -120,7 +144,8 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
                     CapturedRequests.Add(fullRequest);
                 }
 
-                var keepOpen = _handler(stream, fullRequest);
+                // A handler may block, so it runs on a thread that completes no sockets.
+                var keepOpen = await Task.Run(() => _handler(stream, fullRequest));
                 await stream.FlushAsync(_cts.Token);
 
                 if (!keepOpen)

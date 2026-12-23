@@ -193,6 +193,17 @@ internal static class ThrowHelper
     public static InvalidOperationException DeliveryPathSelectionSetMissing(string segmentName)
         => new($"Selection path segment '{segmentName}' has no selection set.");
 
+    public static HttpRequestException UnexpectedReceiveOnNewConnection(string host, int port)
+        => new(
+            $"The server '{host}:{port}' sent data or closed the connection "
+            + "before a request was sent.");
+
+    public static HttpRequestException ResponseHeadersEndedPrematurely()
+        => new("The response ended prematurely while reading HTTP headers.");
+
+    public static HttpRequestException ResponseHeadersTooLarge()
+        => new("The HTTP response headers exceeded the maximum allowed size.");
+
     public static InvalidOperationException OperationPlanTaskCompletedWithoutResult()
         => new("The operation plan task completed without a result.");
 
