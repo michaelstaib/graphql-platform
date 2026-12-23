@@ -190,6 +190,74 @@ public sealed partial class CompositeResultDocument
         return TryGetNamedPropertyValue(startCursor, propertyName, out value);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetSelectionSetPropertyValue(
+        Cursor objectStartCursor,
+        int selectionSetId,
+        string propertyName,
+        ref PropertyLookupMemo memo,
+        out CompositeResultElement value)
+    {
+        if (memo.Valid && memo.LastSelectionSetId == selectionSetId)
+        {
+            if (!memo.Hit)
+            {
+                value = default;
+                return false;
+            }
+
+            var memoizedPropertyCursor = objectStartCursor + memo.PropertyRowIndex;
+            Debug.Assert(
+                _metaDb.GetElementTokenType(memoizedPropertyCursor)
+                    is ElementTokenType.PropertyName);
+            Debug.Assert(
+                _metaDb.Get(memoizedPropertyCursor).OperationReferenceId
+                    == selectionSetId + ((memo.PropertyRowIndex + 1) / 2));
+            value = new CompositeResultElement(this, memoizedPropertyCursor + 1);
+            return true;
+        }
+
+        return TryGetSelectionSetPropertyValueSlow(
+            objectStartCursor,
+            selectionSetId,
+            propertyName,
+            ref memo,
+            out value);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetSelectionSetPropertyValueSlow(
+        Cursor objectStartCursor,
+        int selectionSetId,
+        string propertyName,
+        ref PropertyLookupMemo memo,
+        out CompositeResultElement value)
+    {
+        var selectionSet = _operation.GetSelectionSetById(selectionSetId);
+        memo.LastSelectionSetId = selectionSetId;
+        memo.Valid = true;
+
+        if (selectionSet.TryGetSelection(propertyName, out var selection))
+        {
+            var propertyIndex = selection.Id - selectionSet.Id - 1;
+            var propertyRowIndex = (propertyIndex * 2) + 1;
+            var propertyCursor = objectStartCursor + propertyRowIndex;
+
+            memo.PropertyRowIndex = propertyRowIndex;
+            memo.Hit = true;
+
+            Debug.Assert(_metaDb.GetElementTokenType(propertyCursor) is ElementTokenType.PropertyName);
+            Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selection.Id);
+            value = new CompositeResultElement(this, propertyCursor + 1);
+            return true;
+        }
+
+        memo.PropertyRowIndex = 0;
+        memo.Hit = false;
+        value = default;
+        return false;
+    }
+
     internal bool TryGetNamedPropertyValue(
         Cursor startCursor,
         ReadOnlySpan<byte> propertyName,
