@@ -26,6 +26,49 @@ internal static class AliasBatchResponseSplitter
     /// there are items.
     /// </param>
     /// <returns>How the response relates to the items of the request.</returns>
+    /// <summary>
+    /// Attempts to split an error-free response document directly into <paramref name="results"/>
+    /// without allocating <see cref="SourceSchemaResult"/> wrappers or a ref-counted owner.
+    /// Returns <c>false</c> when the response carries errors or does not have a valid data object,
+    /// so the caller can fall back to <see cref="TrySplit"/>.
+    /// </summary>
+    public static bool TrySplitNoErrors(
+        SourceResultDocument document,
+        ReadOnlySpan<AliasBatchItem> items,
+        AliasBatchMergeItem[] results)
+    {
+        if (document.Root.TryGetProperty(ErrorsProperty, out var errors)
+            && errors.ValueKind is JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        if (!document.Root.TryGetProperty(DataProperty, out var data)
+            || data.ValueKind is not JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < items.Length; i++)
+        {
+            var variables = items[i].Variables;
+            results[i] = new AliasBatchMergeItem(variables.Path, variables.AdditionalPaths, default);
+        }
+
+        foreach (var property in data.EnumerateObject())
+        {
+            if (!TryResolveItem(property.NameSpan, items, out var index))
+            {
+                return false;
+            }
+
+            var variables = items[index].Variables;
+            results[index] = new AliasBatchMergeItem(variables.Path, variables.AdditionalPaths, property.Value);
+        }
+
+        return true;
+    }
+
     public static AliasBatchSplitStatus TrySplit(
         SourceResultDocument document,
         ReadOnlySpan<AliasBatchItem> items,
