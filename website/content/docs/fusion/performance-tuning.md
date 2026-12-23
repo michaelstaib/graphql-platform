@@ -221,9 +221,9 @@ If executions routinely time out at the gate, that is a signal to scale out or r
 
 `HotChocolate.Fusion.AspNetCore` ships a static profile-guided optimization (PGO) profile. When you publish the gateway with `PublishAot` set to `true`, the package passes this profile to the Native AOT compiler, which uses it to decide how to inline and lay out the code of the Hot Chocolate, Fusion, and .NET library methods that a gateway runs. The profile has no data for the methods of your own code, and builds without `PublishAot` are compiled as before.
 
-Each package version ships a profile recorded from that version. The profile does not change `OptimizationPreference` or any other publish setting. Together with the profile, the package passes `--codegenopt:JitObjectStackAllocationConditionalEscape=0` to the Native AOT compiler, a workaround for [dotnet/runtime#137063](https://github.com/dotnet/runtime/issues/137063).
+Each package version ships a profile recorded from that version. The profile does not change `OptimizationPreference`. Together with the profile, the package passes `--codegenopt:JitObjectStackAllocationConditionalEscape=0` to the Native AOT compiler, a workaround for [dotnet/runtime#137063](https://github.com/dotnet/runtime/issues/137063). This option applies to the whole program, including your own code.
 
-To publish without the profile, set `HotChocolateFusionStaticPgo` to `disable` in the gateway project:
+To publish without the profile and without this compiler option, set `HotChocolateFusionStaticPgo` to `disable` in the gateway project:
 
 ```xml
 <PropertyGroup>

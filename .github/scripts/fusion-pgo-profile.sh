@@ -144,6 +144,17 @@ with zipfile.ZipFile(sys.argv[1]) as source, zipfile.ZipFile(sys.argv[2], "w", z
 PY
 }
 
+# check_requests <k6_summary.json>: fails unless k6 sent requests and all of them succeeded.
+check_requests() {
+  python3 -I - "$1" <<'PY'
+import json, sys
+requests = json.load(open(sys.argv[1]))["metrics"]["success_rate"]["values"]
+passes, fails = requests["passes"], requests["fails"]
+if passes == 0 or fails != 0:
+    sys.exit(f"{fails} of {passes + fails} requests failed.")
+PY
+}
+
 # record <name> <flavor> <gateway.far>: one traced gateway run under the load of the benchmark in $K6_DIR/<flavor>,
 # converted to <name>.mibc.
 record() {
@@ -167,9 +178,13 @@ record() {
     exit 1
   fi
 
-  k6 run --quiet -e MODE=constant -e BENCH_OVER_TIME="${DURATION}s" \
-    -e GATEWAY_ENDPOINT="http://localhost:$GATEWAY_PORT/graphql" \
-    "$K6_DIR/$flavor/deep-recursion.js" > "$run_dir/k6.log" 2>&1
+  if ! k6 run --quiet -e MODE=constant -e BENCH_OVER_TIME="${DURATION}s" \
+      -e GATEWAY_ENDPOINT="http://localhost:$GATEWAY_PORT/graphql" -e SUMMARY_PATH="$run_dir" \
+      "$K6_DIR/$flavor/deep-recursion.js" > "$run_dir/k6.log" 2>&1 \
+    || ! check_requests "$run_dir/k6_summary.json"; then
+    echo "The load of $name did not succeed, see $run_dir/k6.log" >&2
+    exit 1
+  fi
 
   pid="$(lsof -ti "tcp:$GATEWAY_PORT" -sTCP:LISTEN)"
   kill -TERM "$pid"
@@ -209,8 +224,8 @@ python3 -I - "$WORK_DIR/merged.json" <<'PY'
 import json, sys
 methods = json.load(open(sys.argv[1]))["Methods"]
 with_data = [m["Method"] for m in methods if m.get("InstrumentationData")]
-own = sum(1 for m in with_data if "]HotChocolate." in m)
-libraries = len(with_data) - own
+own = sum(1 for m in with_data if m.startswith("[HotChocolate."))
+libraries = sum(1 for m in with_data if m.startswith(("[S.P.", "[System.", "[Microsoft.")))
 print(f"{len(methods)} methods, with instrumentation data: {own} from HotChocolate, {libraries} from the .NET libraries")
 if own == 0 or libraries == 0:
     sys.exit("The profile has no instrumentation data for HotChocolate or for the .NET libraries.")
