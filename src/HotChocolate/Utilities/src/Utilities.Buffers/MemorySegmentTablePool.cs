@@ -22,9 +22,11 @@ internal static class MemorySegmentTablePool
 
     // The number of tables a single bucket retains. The live working set per hot length is on the
     // order of a thousand across concurrent scopes, so each bucket is sized well above that to keep
-    // returns from being dropped. Slots are filled lazily, so an unused bucket costs only the empty
-    // slot array.
+    // returns from being dropped.
     private const int BucketCapacity = 4096;
+
+    // The number of slots a bucket starts with. The slots double on demand up to the capacity.
+    private const int InitialSlotCount = 64;
 
     // The first bucket index. Bucket i holds tables of length (MinLength << i).
     private static readonly Bucket[] s_buckets = CreateBuckets();
@@ -306,17 +308,19 @@ internal static class MemorySegmentTablePool
     private sealed class Bucket
     {
         private readonly int _tableLength;
-        private readonly MemorySegment[]?[] _tables;
+        private readonly int _capacity;
+        private MemorySegment[]?[] _tables;
         private SpinLock _lock;
         private int _index;
 
         public Bucket(int tableLength, int capacity)
         {
             Debug.Assert(tableLength > 0, "Table length must be positive.");
-            Debug.Assert(capacity > 0, "Capacity must be positive.");
+            Debug.Assert(capacity >= InitialSlotCount);
 
             _tableLength = tableLength;
-            _tables = new MemorySegment[capacity][];
+            _capacity = capacity;
+            _tables = new MemorySegment[InitialSlotCount][];
             _lock = new SpinLock(Debugger.IsAttached);
             _index = 0;
         }
@@ -360,7 +364,7 @@ internal static class MemorySegmentTablePool
             {
                 _lock.Enter(ref lockTaken);
 
-                if (_index < _tables.Length)
+                if (_index < _tables.Length || TryGrow())
                 {
                     _tables[_index++] = table;
                 }
@@ -406,7 +410,7 @@ internal static class MemorySegmentTablePool
                         table.Length == _tableLength,
                         "A table returned to a bucket must match the bucket length.");
 
-                    if (_index < _tables.Length)
+                    if (_index < _tables.Length || TryGrow())
                     {
                         _tables[_index++] = table;
                     }
@@ -435,6 +439,19 @@ internal static class MemorySegmentTablePool
                     }
                 }
             }
+        }
+
+        // Doubles the slots and returns false when the bucket is at its capacity. The caller must
+        // hold the lock.
+        private bool TryGrow()
+        {
+            if (_tables.Length >= _capacity)
+            {
+                return false;
+            }
+
+            Array.Resize(ref _tables, Math.Min(_tables.Length * 2, _capacity));
+            return true;
         }
     }
 }

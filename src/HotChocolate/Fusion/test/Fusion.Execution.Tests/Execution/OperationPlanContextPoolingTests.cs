@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
+using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Policies;
 using HotChocolate.Fusion.Types;
@@ -120,6 +122,201 @@ public sealed class OperationPlanContextPoolingTests : FusionTestBase
         var dependent = Assert.Single(recovered.Context.GetDependentsToExecute(smallNode));
         Assert.Same(smallDependent, dependent);
     }
+
+    [Fact]
+    public async Task Return_Should_KeepContextsUpToHighestLevel_When_PoolHasGrown()
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        using var pool = fixture.CreateContextPool([2, 4, 8]);
+        var first = RentContexts(pool, 9);
+
+        // act
+        ReturnContexts(pool, first);
+        var second = RentContexts(pool, 9);
+
+        try
+        {
+            // assert
+            Assert.True(AreSameContexts(first.Take(8), second.Take(8)));
+            Assert.NotSame(first[8], second[8]);
+        }
+        finally
+        {
+            ReturnContexts(pool, second);
+        }
+    }
+
+    [Fact]
+    public async Task Rent_Should_ReuseContexts_When_PoolGrowsAgainAfterTrim()
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        using var pool = fixture.CreateContextPool([2, 4, 8]);
+        var first = RentContexts(pool, 8);
+        ReturnContexts(pool, first);
+        pool.Trim();
+        pool.Trim();
+
+        // act
+        var second = RentContexts(pool, 8);
+        ReturnContexts(pool, second);
+        var third = RentContexts(pool, 8);
+
+        try
+        {
+            // assert
+            Assert.Equal(2, second.Intersect(first, ReferenceEqualityComparer.Instance).Count());
+            Assert.True(AreSameContexts(second, third));
+        }
+        finally
+        {
+            ReturnContexts(pool, third);
+        }
+    }
+
+    [Fact]
+    public async Task Rent_Should_PreserveExclusiveOwnership_When_PoolGrowsConcurrently()
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        using var pool = fixture.CreateContextPool([2, 4, 8, 16, 32, 64]);
+        var active = new ConcurrentDictionary<OperationPlanContext, byte>(
+            ReferenceEqualityComparer.Instance);
+        var conflicts = 0;
+
+        // act
+        Parallel.For(0, 8, _ =>
+        {
+            for (var iteration = 0; iteration < 100; iteration++)
+            {
+                var contexts = RentContexts(pool, 8);
+
+                foreach (var context in contexts)
+                {
+                    if (!active.TryAdd(context, 0))
+                    {
+                        Interlocked.Increment(ref conflicts);
+                    }
+                }
+
+                foreach (var context in contexts)
+                {
+                    active.TryRemove(context, out var __);
+                }
+
+                ReturnContexts(pool, contexts);
+            }
+        });
+
+        // assert
+        Assert.Equal(0, conflicts);
+        Assert.Empty(active);
+    }
+
+    [Fact]
+    public async Task Dispose_Should_DestroyOutstandingContexts_When_TheyAreReturned()
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        using var pool = fixture.CreateContextPool([2, 4, 8]);
+        var contexts = RentContexts(pool, 4);
+        pool.Return(contexts[0]);
+
+        // act
+        pool.Dispose();
+        var destroyedByDispose = contexts.Count(IsDestroyed);
+        ReturnContexts(pool, contexts[1..]);
+        pool.Trim();
+        var next = pool.Rent();
+        var nextIsDestroyed = IsDestroyed(next);
+        pool.Return(next);
+
+        // assert
+        Assert.Equal(1, destroyedByDispose);
+        Assert.False(nextIsDestroyed);
+        Assert.All(contexts.Append(next), static context => Assert.True(IsDestroyed(context)));
+    }
+
+    [Fact]
+    public async Task Dispose_Should_DestroyOnlyFreeContexts_When_PoolIsUsedConcurrently()
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        using var pool = fixture.CreateContextPool([2, 4, 8, 16, 32, 64]);
+        var contexts = new ConcurrentDictionary<OperationPlanContext, byte>(
+            ReferenceEqualityComparer.Instance);
+        var destroyedWhileRented = 0;
+
+        // act
+        Parallel.For(0, 8, worker =>
+        {
+            for (var iteration = 0; iteration < 40; iteration++)
+            {
+                var rented = RentContexts(pool, 8);
+
+                if (worker == 0)
+                {
+                    pool.Trim();
+                }
+
+                if (worker == 1 && iteration == 20)
+                {
+                    pool.Dispose();
+                }
+
+                foreach (var context in rented)
+                {
+                    contexts.TryAdd(context, 0);
+
+                    if (IsDestroyed(context))
+                    {
+                        Interlocked.Increment(ref destroyedWhileRented);
+                    }
+                }
+
+                ReturnContexts(pool, rented);
+            }
+        });
+
+        // assert
+        Assert.Equal(0, destroyedWhileRented);
+        Assert.All(contexts.Keys, static context => Assert.True(IsDestroyed(context)));
+    }
+
+    // A live store rejects the missing policy result, a destroyed store rejects every call.
+    private static bool IsDestroyed(OperationPlanContext context)
+        => Record.Exception(
+            () => context.GetResultStoreForChildDefer().FinalizeDeniedSelections(null!))
+            is ObjectDisposedException;
+
+    private static OperationPlanContext[] RentContexts(OperationPlanContextPool pool, int count)
+    {
+        var contexts = new OperationPlanContext[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            contexts[i] = pool.Rent();
+        }
+
+        return contexts;
+    }
+
+    private static void ReturnContexts(
+        OperationPlanContextPool pool,
+        OperationPlanContext[] contexts)
+    {
+        foreach (var context in contexts)
+        {
+            pool.Return(context);
+        }
+    }
+
+    private static bool AreSameContexts(
+        IEnumerable<OperationPlanContext> expected,
+        IEnumerable<OperationPlanContext> actual)
+        => new HashSet<OperationPlanContext>(expected, ReferenceEqualityComparer.Instance)
+            .SetEquals(actual);
 
     private static (
         OperationPlan Plan,
@@ -278,6 +475,18 @@ public sealed class OperationPlanContextPoolingTests : FusionTestBase
                 executor.Schema.Services.GetRequiredService<ObjectPool<PooledRequestContext>>(),
                 defaultOperation,
                 conditionalOperation);
+        }
+
+        public OperationPlanContextPool CreateContextPool(int[] levels)
+        {
+            var services = _executor.Schema.Services;
+
+            return new OperationPlanContextPool(
+                services.GetRequiredService<INodeIdParser>(),
+                services.GetRequiredService<IFusionExecutionDiagnosticEvents>(),
+                services.GetRequiredService<IErrorHandler>(),
+                levels,
+                trimInterval: TimeSpan.FromMinutes(1));
         }
 
         public ContextRental Rent()
