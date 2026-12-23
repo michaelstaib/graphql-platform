@@ -1676,8 +1676,9 @@ AddErrors_Next:
             }
         }
 
-        // Without two targets of one producer there is no match that a linked lookup can share.
-        if (candidates.IsPreviousLookup && filledEveryTarget && reusedCount < targets.Length)
+        // A linked lookup shares the matches if at least half of the targets repeat an earlier
+        // match.
+        if (candidates.IsPreviousLookup && filledEveryTarget && reusedCount <= targets.Length / 2)
         {
             KeepTargetGroupsUnsafe(targetObjects, candidates);
         }

@@ -421,7 +421,8 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             """
             {"key":"a","code":null,"flag":null,"name":null},
             {"key":"b","code":null,"flag":null,"name":null},
-            {"key":"a","code":null,"flag":null,"name":null}
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
             """,
             bars:
             """
@@ -451,6 +452,9 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 """,
                 """
                 {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":false,"name":"bar-b"}
                 """
             ]);
     }
@@ -597,7 +601,8 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             """
             {"key":"a","code":null,"flag":null,"name":null},
             {"key":"b","code":null,"flag":null,"name":null},
-            {"key":"a","code":null,"flag":null,"name":null}
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
             """,
             bars:
             """
@@ -624,6 +629,9 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 """,
                 """
                 {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":"bar-b"}
                 """
             ]);
     }
@@ -708,6 +716,85 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 """,
                 """
                 {"key":"a","code":1,"flag":false,"name":"is-true"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchOneTargetPerPreviousProducer_When_HalfOfTargetsRepeatMatch()
+    {
+        // arrange
+        // The plan analysis never links these lookups. The name of the second foo shows that its
+        // own key is not matched again.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
+            """,
+            BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-true"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_LessThanHalfOfTargetsRepeatMatch()
+    {
+        // arrange
+        // The name of the second foo shows that its own key is matched.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
+            """,
+            BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(3, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-false"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
                 """
             ]);
     }
@@ -916,32 +1003,31 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
     }
 
     [Fact]
-    public void CreateVariableValueSets_Should_SkipTarget_When_TargetWasInvalidatedAfterPreviousLookup()
+    public void CreateVariableValueSets_Should_MatchOtherTargets_When_TargetWasInvalidatedAfterPreviousLookup()
     {
         // arrange
         using var scenario = Scenario.Create(
             foos:
             """
-            {"key":"a","code":null,"flag":null,"name":null},
-            {"key":"a","code":null,"flag":null,"name":null}
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"a","code":null,"flag":true,"name":null}
             """,
-            bars:
-            """
-            {"key":"a","code":1,"flag":true,"name":"bar-a"}
-            """);
+            BarsWithDifferentFlags);
         var previous = scenario.CreateCandidates(["key"], ["code"]);
-        var candidates = scenario.CreateCandidates(["key", "code"], ["name"], previous);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
         scenario.CreateVariableValueSets(previous, out _);
-        scenario.InvalidateFoo(1);
+        scenario.InvalidateFoo(2);
 
         // act
         var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
 
         // assert
         Assert.Empty(remaining);
-        Assert.Equal(1, reusedCount);
-        Assert.Equal("\"bar-a\"", scenario.RenderFooName(0));
-        Assert.Equal("null", scenario.RenderFooName(1));
+        Assert.Equal(2, reusedCount);
+        Assert.Equal("\"is-true\"", scenario.RenderFooName(0));
+        Assert.Equal("\"is-false\"", scenario.RenderFooName(1));
+        Assert.Equal("null", scenario.RenderFooName(2));
     }
 
     [Fact]
@@ -953,7 +1039,8 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             """
             {"key":"a","code":null,"flag":true,"name":null},
             {"key":"b","code":null,"flag":true,"name":null},
-            {"key":"a","code":null,"flag":true,"name":null}
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
             """,
             bars:
             """
@@ -981,6 +1068,9 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 """,
                 """
                 {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
                 """
             ]);
     }
