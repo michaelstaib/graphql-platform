@@ -724,6 +724,97 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     }
 
     [Fact]
+    public async Task ExecuteBufferedAsync_Should_TrackTransport_When_TelemetryIsCollected()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":"a"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 1);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["""0 [0] {"field":"a"}"""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_TrackTransport_When_VariableSetsAreAliasBatched()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["0 [0] \"a\"", "0 [1] \"b\""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_TrackTransport_When_VariableSetsAreAliasBatched()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+
+        // act
+        var results = await ExecuteStreamedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["0 [0] \"a\"", "0 [1] \"b\""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_InvokeReceivedHook_When_CustomClientSetsHookWhileSending()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var graphQLClient = new LateHookGraphQLHttpClient("""{"data":{"field":"a"}}""");
+        await using var client = new HttpSourceSchemaClient(
+            graphQLClient,
+            new HttpSourceSchemaClientConfiguration(
+                "A",
+                new Uri("http://localhost:5000/graphql")));
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 1);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        results.MatchInlineSnapshots(["""0 [0] {"field":"a"}"""]);
+        Assert.Equal(System.Net.HttpStatusCode.OK, graphQLClient.ReceivedStatusCode);
+    }
+
+    [Fact]
     public async Task CanExecuteBuffered_Should_ReturnFalse_When_RequestNeedsIteratorPath()
     {
         // arrange
@@ -1179,6 +1270,48 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             content.Headers.TryAddWithoutValidation("Content-Type", contentType + "; charset=utf-8");
 
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content });
+        }
+    }
+
+    /// <summary>
+    /// Sets the state of a request before it delegates the send, and the received hook while the
+    /// inner client is sending.
+    /// </summary>
+    private sealed class LateHookGraphQLHttpClient : GraphQLHttpClient
+    {
+        private readonly DefaultGraphQLHttpClient _innerClient;
+        private GraphQLHttpRequest? _request;
+
+        public LateHookGraphQLHttpClient(string response)
+        {
+            var handler = new StaticResponseHandler(
+                () =>
+                {
+                    _request!.OnMessageReceived =
+                        (_, message, _) => ReceivedStatusCode = message.StatusCode;
+                    return new MemoryStream(Encoding.UTF8.GetBytes(response));
+                },
+                "application/json");
+            _innerClient = new DefaultGraphQLHttpClient(new HttpClient(handler));
+        }
+
+        public System.Net.HttpStatusCode? ReceivedStatusCode { get; private set; }
+
+        public override Task<GraphQLHttpResponse> SendAsync(
+            GraphQLHttpRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            request.State = new RequestCallbackState();
+            _request = request;
+            return _innerClient.SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _innerClient.Dispose();
+            }
         }
     }
 

@@ -202,6 +202,13 @@ public sealed partial class HttpSourceSchemaClient
         SourceSchemaResult[]? results = null;
         var resultCount = 0;
         var delivered = 0;
+        var requestToSend = httpRequest;
+
+        // Only the telemetry reads the HTTP request after it was sent.
+        if (!context.CollectTelemetry)
+        {
+            httpRequest = null!;
+        }
 
         try
         {
@@ -210,8 +217,10 @@ public sealed partial class HttpSourceSchemaClient
 
             try
             {
-                httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-                context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
+                httpResponse = await _client
+                    .SendAsync(requestToSend, cancellationToken)
+                    .ConfigureAwait(false);
+                context.TrackTransport(node, httpRequest?.Uri, httpResponse.RawContentType);
 
                 document = await httpResponse
                     .ReadAsResultAsync(context.Memory, resultShape, cancellationToken)
@@ -343,13 +352,15 @@ public sealed partial class HttpSourceSchemaClient
             itemCount,
             sharedVariables);
 
+        // Only the telemetry reads the HTTP request after it was sent.
+        var trackedRequest = context.CollectTelemetry ? httpRequest : null;
         GraphQLHttpResponse? httpResponse = null;
         var results = new SourceSchemaResult[itemCount];
 
         try
         {
             httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-            context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
+            context.TrackTransport(node, trackedRequest?.Uri, httpResponse.RawContentType);
 
             var document = await httpResponse
                 .ReadAsResultAsync(
@@ -431,7 +442,12 @@ public sealed partial class HttpSourceSchemaClient
             HasDeadline = context.HasExecutionDeadline
         };
 
-        SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, request.Node, _configuration);
+        SourceSchemaCallbackHelper.ConfigureCallbacks(
+            httpRequest,
+            context,
+            request.Node,
+            _configuration,
+            _client);
         return httpRequest;
     }
 

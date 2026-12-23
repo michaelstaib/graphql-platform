@@ -169,16 +169,31 @@ public sealed class DefaultGraphQLHttpClient : GraphQLHttpClient
             requestMessage.VersionPolicy = _http.DefaultVersionPolicy;
 
 #if FUSION
+            // A request with a deadline skips the timeout and cancellation setup of
+            // the HTTP client.
+            var invoker = _invoker is not null
+                && request.HasDeadline
+                && requestMessage.RequestUri is { IsAbsoluteUri: true }
+                    ? _invoker
+                    : null;
+
+            // The request is only read after the send to invoke the received hook.
+            if (request is { HasFinalCallbacks: true, OnMessageReceived: null })
+            {
+                request = null!;
+            }
+
             HttpResponseMessage responseMessage;
 
-            // A request with a deadline skips the timeout and cancellation setup of the HTTP client.
-            if (_invoker is not null && request.HasDeadline && requestMessage.RequestUri is { IsAbsoluteUri: true })
+            if (invoker is not null)
             {
-                responseMessage = await _invoker.SendAsync(requestMessage, ct).ConfigureAwait(false);
+                responseMessage = await invoker.SendAsync(requestMessage, ct).ConfigureAwait(false);
             }
             else
             {
-                responseMessage = await _http.SendAsync(requestMessage, ResponseHeadersRead, ct).ConfigureAwait(false);
+                responseMessage = await _http
+                    .SendAsync(requestMessage, ResponseHeadersRead, ct)
+                    .ConfigureAwait(false);
             }
 #else
             var responseMessage = await _http
@@ -187,7 +202,7 @@ public sealed class DefaultGraphQLHttpClient : GraphQLHttpClient
 #endif
 
 #if FUSION
-            if (request.State is { } receivedState)
+            if (request?.State is { } receivedState)
             {
                 request.OnMessageReceived?.Invoke(request, responseMessage, receivedState);
             }
