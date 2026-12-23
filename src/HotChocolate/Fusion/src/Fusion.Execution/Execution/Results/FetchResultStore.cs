@@ -238,8 +238,7 @@ internal sealed partial class FetchResultStore : IDisposable
                                 resultSelectionSet)
                             : SaveSafeResult(
                                 resultData,
-                                result.Path,
-                                result.AdditionalPaths,
+                                result,
                                 dataElementsSpan[i],
                                 errorTriesSpan[i],
                                 resultSelectionSet);
@@ -369,8 +368,7 @@ internal sealed partial class FetchResultStore : IDisposable
 
                         if (!SaveSafeResult(
                                 resultData,
-                                result.Path,
-                                result.AdditionalPaths,
+                                result,
                                 dataElementsSpan[i],
                                 errorTrie: null,
                                 resultSelectionSet))
@@ -477,8 +475,7 @@ internal sealed partial class FetchResultStore : IDisposable
 
                 return SaveSafeResult(
                     _result.Data,
-                    result.Path,
-                    result.AdditionalPaths,
+                    result,
                     dataElement,
                     errorTrie,
                     resultSelectionSet);
@@ -526,8 +523,7 @@ internal sealed partial class FetchResultStore : IDisposable
             {
                 return SaveSafeResult(
                     _result.Data,
-                    result.Path,
-                    result.AdditionalPaths,
+                    result,
                     dataElement,
                     errorTrie: null,
                     resultSelectionSet);
@@ -786,6 +782,59 @@ AddErrors_Next:
         {
             _valueCompletion.FinalizeDeniedSelections(_result.Data, policyResult);
         }
+    }
+
+    private bool SaveSafeResult(
+        CompositeResultElement resultData,
+        SourceSchemaResult result,
+        SourceResultElement dataElement,
+        ErrorTrie? errorTrie,
+        ResultSelectionSet resultSelectionSet)
+    {
+        if (result.PathSource is not { IsCurrent: true } source
+            || !ReferenceEquals(source.Document, _result))
+        {
+            return SaveSafeResult(
+                resultData,
+                result.Path,
+                result.AdditionalPaths,
+                dataElement,
+                errorTrie,
+                resultSelectionSet);
+        }
+
+        if (resultData.IsNullOrInvalidated)
+        {
+            return false;
+        }
+
+        var primary = source.GetElement(result.PathCursor);
+        var additionalTargets = new AdditionalTargets(this, result.AdditionalPaths);
+
+        if (additionalTargets.Length > 0 && errorTrie is null && !HasPocketedErrors)
+        {
+            return SaveSafeResultWithLeafCopy(
+                resultData,
+                primary,
+                additionalTargets,
+                dataElement,
+                resultSelectionSet);
+        }
+
+        if (!SaveSafeResult(resultData, primary, dataElement, errorTrie, resultSelectionSet))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < additionalTargets.Length; i++)
+        {
+            if (!SaveSafeResult(resultData, additionalTargets, i, dataElement, errorTrie, resultSelectionSet))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private bool SaveSafeResult(
@@ -2001,8 +2050,8 @@ AddErrors_Next:
         {
             var variableValues = entries[i];
 
-            if (TryFindProducerUnsafe(producerValueSets, variableValues.Values, out var producerPath)
-                && TryFillTargetsUnsafe(variableValues, GetStartResult(producerPath), responseNames))
+            if (TryFindProducerUnsafe(producerValueSets, variableValues.Values, out var producer)
+                && TryFillTargetsUnsafe(variableValues, producer, responseNames))
             {
                 reusedCount++;
                 continue;
@@ -2034,7 +2083,7 @@ AddErrors_Next:
     private bool TryFindProducerUnsafe(
         ImmutableArray<VariableValues> producerValueSets,
         JsonSegment values,
-        out CompactPath producerPath)
+        out CompositeResultElement producerElement)
     {
         if (producerValueSets.Length <= MaxLinearProducerScanLength)
         {
@@ -2042,18 +2091,19 @@ AddErrors_Next:
             {
                 if (producer.Values.Equals(values))
                 {
-                    producerPath = producer.Path;
+                    producerElement = GetStartResult(in producer);
                     return true;
                 }
             }
         }
         else if (_variableDedupTable.TryGet(producerValueSets, values, out var index))
         {
-            producerPath = producerValueSets[index].Path;
+            var producer = producerValueSets[index];
+            producerElement = GetStartResult(in producer);
             return true;
         }
 
-        producerPath = default;
+        producerElement = default;
         return false;
     }
 
@@ -2062,7 +2112,7 @@ AddErrors_Next:
         CompositeResultElement producer,
         ReadOnlySpan<string> responseNames)
     {
-        if (!TryFillTargetUnsafe(GetStartResult(variableValues.Path), producer, responseNames))
+        if (!TryFillTargetUnsafe(GetStartResult(in variableValues), producer, responseNames))
         {
             return false;
         }
@@ -3897,8 +3947,12 @@ AddErrors_Next:
         dedupIndex = nextIndex;
         _variableDedupTable.Add(hash, nextIndex, startPosition, length);
         return new VariableValues(
-            target.CompactPath,
-            JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)));
+            default,
+            JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)))
+        {
+            PathSource = GetTargetPathSourceUnsafe(),
+            PathCursor = target.Cursor.Value
+        };
     }
 
     private VariableValues? TryCreateVariableValuesUnsafe(
@@ -4612,6 +4666,17 @@ AddErrors_Next:
             $"The path segment '{parent}' does not exist in the data.");
     }
 
+    private CompositeResultElement GetStartResult(in VariableValues variableValues)
+    {
+        if (variableValues.PathSource is { IsCurrent: true } source
+            && ReferenceEquals(source.Document, _result))
+        {
+            return source.GetElement(variableValues.PathCursor);
+        }
+
+        return GetStartResult(variableValues.Path);
+    }
+
     private CompositeResultElement GetStartResult(CompactPath path)
     {
         var element = _result.Data;
@@ -4852,18 +4917,28 @@ AddErrors_Next:
             ReturnPathSegmentsUnsafe(results[i], _seenPaths);
         }
 
-        _seenPaths.Clear();
+        if (_seenPaths.Count > 0)
+        {
+            _seenPaths.Clear();
+        }
     }
 
     private void ReturnPathSegmentsUnsafe(SourceSchemaResult result)
     {
         ReturnPathSegmentsUnsafe(result, _seenPaths);
-        _seenPaths.Clear();
+
+        if (_seenPaths.Count > 0)
+        {
+            _seenPaths.Clear();
+        }
     }
 
     private void ReturnPathSegmentsUnsafe(SourceSchemaResult result, HashSet<int[]> seen)
     {
-        ReturnPathSegmentsUnsafe(result.Path, seen);
+        if (result.PathSource is null)
+        {
+            ReturnPathSegmentsUnsafe(result.RawPath, seen);
+        }
 
         // Paths created on first access are not rented from the path pool, so they are not returned.
         if (result.AdditionalPaths.Source is not null)

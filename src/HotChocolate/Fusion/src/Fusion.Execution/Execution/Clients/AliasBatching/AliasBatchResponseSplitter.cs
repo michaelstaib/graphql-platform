@@ -83,7 +83,7 @@ internal static class AliasBatchResponseSplitter
                 var itemErrors = routedErrors?[i];
 
                 results[i] = new SourceSchemaResult(
-                    variables.Path,
+                    in variables,
                     document,
                     documentOwner: documentOwner,
                     // An item whose field the response does not carry has no lookup data.
@@ -92,8 +92,7 @@ internal static class AliasBatchResponseSplitter
                         : new SourceResultElement(document, SourceResultDocument.Cursor.FromValue(rootCursor)),
                     errors: itemErrors is null
                         ? null
-                        : SourceSchemaErrors.Create(CollectionsMarshal.AsSpan(itemErrors)),
-                    additionalPaths: variables.AdditionalPaths);
+                        : SourceSchemaErrors.Create(CollectionsMarshal.AsSpan(itemErrors)));
             }
 
             return AliasBatchSplitStatus.Split;
