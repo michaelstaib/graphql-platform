@@ -1,3 +1,5 @@
+using System.Diagnostics.Tracing;
+
 namespace HotChocolate.Buffers;
 
 [Collection(MemorySegmentTablePoolCollection.Name)]
@@ -77,6 +79,31 @@ public sealed class MemoryArenaTests
 
         // assert
         Assert.Throws<ObjectDisposedException>(Act);
+    }
+
+    [Fact]
+    public async Task Rent_Should_Throw_When_ArenaIsDisposedDuringRental()
+    {
+        // arrange
+        // the arena is disposed after the rental has passed its first check and rents a page
+        var arena = new MemoryArena();
+        using var listener = new PageRentedListener(arena.Dispose);
+
+        // act
+        var rental = Task.Run(
+            () =>
+            {
+                listener.ThreadId = Environment.CurrentManagedThreadId;
+                return arena.Rent(1);
+            },
+            TestContext.Current.CancellationToken);
+
+        // assert
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => rental.WaitAsync(
+                TimeSpan.FromSeconds(30),
+                TestContext.Current.CancellationToken));
+        Assert.Equal(0, arena.RentedPageCount);
     }
 
     [Fact]
@@ -332,5 +359,31 @@ public sealed class MemoryArenaTests
             });
 
         Assert.False(overlaps);
+    }
+
+    /// <summary>
+    /// Runs an action whenever the thread <see cref="ThreadId"/> rents a page from the pool, before
+    /// the renter gets the page.
+    /// </summary>
+    private sealed class PageRentedListener : EventListener
+    {
+        private readonly Action _onPageRented;
+
+        public PageRentedListener(Action onPageRented)
+        {
+            _onPageRented = onPageRented;
+            EnableEvents(JsonMemoryEventSource.Log, EventLevel.Verbose);
+        }
+
+        public int ThreadId { get; set; }
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (eventData.EventName == nameof(JsonMemoryEventSource.BufferRented)
+                && Environment.CurrentManagedThreadId == ThreadId)
+            {
+                _onPageRented();
+            }
+        }
     }
 }
