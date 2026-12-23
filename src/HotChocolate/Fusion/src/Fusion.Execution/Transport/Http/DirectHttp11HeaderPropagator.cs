@@ -426,8 +426,8 @@ internal sealed class DirectHttp11HeaderPropagator
 
         public StringValues this[string key]
         {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
+            get => throw Execution.ThrowHelper.HeaderCaptureNotSupported();
+            set => throw Execution.ThrowHelper.HeaderCaptureNotSupported();
         }
 
         public ICollection<string> Keys => [];
@@ -438,11 +438,14 @@ internal sealed class DirectHttp11HeaderPropagator
 
         public bool IsReadOnly => true;
 
-        public void Add(string key, StringValues value) => throw new NotSupportedException();
+        public void Add(string key, StringValues value)
+            => throw Execution.ThrowHelper.HeaderCaptureNotSupported();
 
-        public void Add(KeyValuePair<string, StringValues> item) => throw new NotSupportedException();
+        public void Add(KeyValuePair<string, StringValues> item)
+            => throw Execution.ThrowHelper.HeaderCaptureNotSupported();
 
-        public void Clear() => throw new NotSupportedException();
+        public void Clear()
+            => throw Execution.ThrowHelper.HeaderCaptureNotSupported();
 
         public bool Contains(KeyValuePair<string, StringValues> item) => false;
 

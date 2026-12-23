@@ -632,7 +632,9 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             """);
         var medium = new string('m', 48);
         var large = new string('L', 2500);
-        var payload = $$$"""{"item":{"children":[{"id":"1","name":"{{{medium}}}","count":1},{"id":"2","name":"{{{large}}}","count":2}]}}""";
+        var payload =
+            $$$"""{"item":{"children":[{"id":"1","name":"{{{medium}}}","count":1}"""
+            + $$$""",{"id":"2","name":"{{{large}}}","count":2}]}}""";
         using var document = Materialize(operation, [payload], sourceSegmentSize: 1024);
 
         // act
@@ -678,7 +680,9 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
                     sb.Append(',');
                 }
 
-                sb.Append($$"""{"id":"s{{s}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{s}}_{{i}}","count":{{(s * 100) + i}}}""");
+                sb.Append(
+                    $$"""{"id":"s{{s}}_i{{i}}","name":"long_name_value_exceeding_block_size"""
+                    + $$"""_{{s}}_{{i}}","count":{{(s * 100) + i}}}""");
             }
 
             sources[s] = sb.Append("]}}").ToString();
@@ -696,7 +700,9 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             var sId = leaf++ % sourceCount;
             var sName = leaf++ % sourceCount;
             var sCount = leaf++ % sourceCount;
-            expected.Append($$"""{"id":"s{{sId}}_i{{i}}","name":"long_name_value_exceeding_block_size_{{sName}}_{{i}}","count":{{(sCount * 100) + i}}}""");
+            expected.Append(
+                $$"""{"id":"s{{sId}}_i{{i}}","name":"long_name_value_exceeding_block_size"""
+                + $$"""_{{sName}}_{{i}}","count":{{(sCount * 100) + i}}}""");
         }
 
         expected.Append("]}}");

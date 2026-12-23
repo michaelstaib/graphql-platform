@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Text;
+using HotChocolate.Fusion.Execution;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -54,7 +55,7 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
 
         if (!Utf8Formatter.TryFormat(bodyLength, lengthDigits, out var digitCount))
         {
-            throw new InvalidOperationException("The GraphQL HTTP request body is too large.");
+            throw ThrowHelper.RequestBodyTooLarge();
         }
 
         var exactHeaderLength = prefix.Length

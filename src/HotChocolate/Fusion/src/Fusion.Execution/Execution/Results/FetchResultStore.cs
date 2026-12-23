@@ -184,9 +184,7 @@ internal sealed partial class FetchResultStore : IDisposable
 
         if (items.Length == 0)
         {
-            throw new ArgumentException(
-                "The results span must contain at least one result.",
-                nameof(items));
+            throw ThrowHelper.ResultsEmpty(nameof(items));
         }
 
         var returnDataElements = items.Length > MaxRetainedDataElementStagingLength;
@@ -1755,10 +1753,10 @@ AddErrors_Next:
         var producerKeysLength = 0;
 
         const int maxShortKeys = 16;
-        Span<ShortSingleKey> producerShortKeys = isSingleKey
+        var producerShortKeys = isSingleKey
             ? stackalloc ShortSingleKey[maxShortKeys]
             : [];
-        Span<ShortMultiKey> producerShortMultiKeys = isShortMultiKey
+        var producerShortMultiKeys = isShortMultiKey
             ? stackalloc ShortMultiKey[maxShortKeys]
             : [];
         var useShortSingleKeys = isSingleKey;
@@ -2036,7 +2034,7 @@ AddErrors_Next:
         var allowLeafSharing = (_errors is null || _errors.Count == 0)
             && targets.Length >= 2
             && producerCount <= 64;
-        Span<int> canonicalLeafTargets = allowLeafSharing
+        var canonicalLeafTargets = allowLeafSharing
             ? stackalloc int[producerCount]
             : [];
 
@@ -2365,7 +2363,7 @@ AddErrors_Next:
         public ShortSingleKey K3;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly bool Equals(in ShortMultiKey other, int keyCount)
+        public readonly bool Equals(ref readonly ShortMultiKey other, int keyCount)
         {
             if (!K0.Equals(other.K0) || !K1.Equals(other.K1))
             {
@@ -2596,7 +2594,15 @@ AddErrors_Next:
 
             ulong payload = 0;
 
-            if (len > 0)
+            // The payload holds the bytes in little-endian order on every machine.
+            if (!BitConverter.IsLittleEndian)
+            {
+                for (var i = 0; i < len; i++)
+                {
+                    payload |= (ulong)value[i] << (i * 8);
+                }
+            }
+            else if (len > 0)
             {
                 ref var src = ref MemoryMarshal.GetReference(value);
 
@@ -5205,7 +5211,7 @@ AddErrors_Next:
                     break;
 
                 default:
-                    throw new NotImplementedException($"Segment kind {segment.Kind} is not supported.");
+                    throw ThrowHelper.SegmentKindNotSupported(segment.Kind);
             }
         }
 
@@ -5254,7 +5260,7 @@ AddErrors_Next:
                     break;
 
                 default:
-                    throw new NotImplementedException($"Segment kind {segment.Kind} is not supported.");
+                    throw ThrowHelper.SegmentKindNotSupported(segment.Kind);
             }
         }
 

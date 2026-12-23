@@ -987,7 +987,8 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         var childSelection = childSelectionSet.Selections[0];
         ref var metaDb = ref document._metaDb;
 
-        while (metaDb.NextCursor.Index < 5)
+        // Property 22 takes the last row of the first chunk, property 23 the first row of the next.
+        while (metaDb.NextCursor.Index < CompositeResultDocument.Cursor.RowsPerChunkFor(0) - 24)
         {
             metaDb.AppendNull(parentRow: 0);
         }

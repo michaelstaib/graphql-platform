@@ -246,8 +246,8 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         private int _overflowSourceLength;
 
         // Stack-backed cache of formatted JSON for leaf objects shared across multiple references.
-        private Span<byte> _sharedCacheBytes;
-        private Span<SharedObjectCacheEntry> _sharedCacheEntries;
+        private readonly Span<byte> _sharedCacheBytes;
+        private readonly Span<SharedObjectCacheEntry> _sharedCacheEntries;
         private int _sharedCacheBytePosition;
         private int _sharedCacheEntryCount;
 

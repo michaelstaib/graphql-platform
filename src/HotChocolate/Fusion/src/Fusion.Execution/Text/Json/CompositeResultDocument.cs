@@ -90,7 +90,9 @@ public sealed partial class CompositeResultDocument : IDisposable
 
         if (id == -1)
         {
-            Debug.Assert(!IsSourceRegistered(source), "The source document is marked as unbound but is already registered.");
+            Debug.Assert(
+                !IsSourceRegistered(source),
+                "The source document is marked as unbound but is already registered.");
             RegisterSource(source);
             id = source.Id;
         }
@@ -614,7 +616,7 @@ public sealed partial class CompositeResultDocument : IDisposable
 
         numberOfRows = selectionSet.Selections.Length + 1;
 
-        ref byte blockStart = ref template.ConditionalSelections.IsEmpty
+        ref var blockStart = ref template.ConditionalSelections.IsEmpty
             ? ref _metaDb.AppendObjectBlock(template.Rows, target.Value, excludedRowOffsets: [], out startCursor)
             : ref AppendConditionalObjectBlock(target, template, selectionSet.Selections, out startCursor);
 

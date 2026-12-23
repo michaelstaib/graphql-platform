@@ -358,8 +358,7 @@ internal sealed class DirectHttp11Client
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 EnsureSuccessStatusCode(parsedHeaders.StatusCode);
-                throw new InvalidOperationException(
-                    "Received a successful response with an unexpected content type.");
+                throw Execution.ThrowHelper.UnexpectedResponseContentType();
             }
 
             if (parsedHeaders.MediaKind == MediaKind.Json)
@@ -370,8 +369,7 @@ internal sealed class DirectHttp11Client
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 EnsureSuccessStatusCode(parsedHeaders.StatusCode);
-                throw new InvalidOperationException(
-                    "Received a successful response with an unexpected content type.");
+                throw Execution.ThrowHelper.UnexpectedResponseContentType();
             }
 
             var bodyStart = headerBlockEnd;
@@ -458,7 +456,7 @@ internal sealed class DirectHttp11Client
         }
         catch (SocketException ex)
         {
-            throw new HttpRequestException(ex.Message, ex);
+            throw Execution.ThrowHelper.SocketFailed(ex);
         }
         finally
         {
@@ -679,7 +677,7 @@ internal sealed class DirectHttp11Client
 
                 if (n == 0)
                 {
-                    throw new HttpRequestException("The response ended prematurely.");
+                    throw Execution.ThrowHelper.ResponseEndedPrematurely();
                 }
 
                 filled += n;
@@ -742,7 +740,7 @@ internal sealed class DirectHttp11Client
 
                 if (n == 0)
                 {
-                    throw new HttpRequestException("The response ended prematurely.");
+                    throw Execution.ThrowHelper.ResponseEndedPrematurely();
                 }
 
                 position += n;
@@ -757,7 +755,7 @@ internal sealed class DirectHttp11Client
 
                 if (n == 0)
                 {
-                    throw new HttpRequestException("The response ended prematurely.");
+                    throw Execution.ThrowHelper.ResponseEndedPrematurely();
                 }
 
                 AppendSpanToArena(
@@ -875,7 +873,7 @@ internal sealed class DirectHttp11Client
 
                     if (n == 0)
                     {
-                        throw new HttpRequestException("The chunked response ended prematurely.");
+                        throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
                     }
 
                     ScanRootEnd(ref scanner, ref rootEnded, current.Span.Slice(position, n));
@@ -890,7 +888,7 @@ internal sealed class DirectHttp11Client
 
                     if (bufEnd == 0)
                     {
-                        throw new HttpRequestException("The chunked response ended prematurely.");
+                        throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
                     }
 
                     var toCopy = (int)Math.Min(bufEnd, remainingInChunk);
@@ -1059,7 +1057,7 @@ internal sealed class DirectHttp11Client
 
                         if (bufEnd == 0)
                         {
-                            throw new HttpRequestException("The chunked response ended prematurely.");
+                            throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
                         }
                     }
 
@@ -1096,7 +1094,7 @@ internal sealed class DirectHttp11Client
 
                 if (n == 0)
                 {
-                    throw new HttpRequestException("The response ended prematurely.");
+                    throw Execution.ThrowHelper.ResponseEndedPrematurely();
                 }
 
                 recvBuf.AsSpan(0, n).CopyTo(rawWriter.GetSpan(n));
@@ -1186,7 +1184,7 @@ internal sealed class DirectHttp11Client
                     || consumed != line.Length
                     || size < 0)
                 {
-                    throw new HttpRequestException("Received an invalid HTTP chunk size.");
+                    throw Execution.ThrowHelper.InvalidChunkSize();
                 }
 
                 return (size, bufPos + crlfIndex + 2, bufEnd);
@@ -1212,7 +1210,7 @@ internal sealed class DirectHttp11Client
 
         if (recvBuf[bufPos] != (byte)'\r' || recvBuf[bufPos + 1] != (byte)'\n')
         {
-            throw new HttpRequestException("Received an invalid HTTP chunk terminator.");
+            throw Execution.ThrowHelper.InvalidChunkTerminator();
         }
 
         return (bufPos + 2, bufEnd);
@@ -1269,7 +1267,7 @@ internal sealed class DirectHttp11Client
 
         if (bufEnd == recvBuf.Length)
         {
-            throw new HttpRequestException("An HTTP chunk header or trailer line exceeded the buffer size.");
+            throw Execution.ThrowHelper.ChunkLineTooLong();
         }
 
         var n = await socket
@@ -1278,7 +1276,7 @@ internal sealed class DirectHttp11Client
 
         if (n == 0)
         {
-            throw new HttpRequestException("The chunked response ended prematurely.");
+            throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
         }
 
         return (0, bufEnd + n);
@@ -1362,7 +1360,7 @@ internal sealed class DirectHttp11Client
                 {
                     ErrorHandlingMode.Propagate => "PROPAGATE",
                     ErrorHandlingMode.Null => "NULL",
-                    _ => throw new ArgumentOutOfRangeException(nameof(onError))
+                    _ => throw Execution.ThrowHelper.ErrorHandlingModeOutOfRange(nameof(onError))
                 });
         }
 
@@ -1385,7 +1383,7 @@ internal sealed class DirectHttp11Client
 
         if (firstCrLf < 12)
         {
-            throw new HttpRequestException("Received a malformed HTTP status line.");
+            throw Execution.ThrowHelper.MalformedStatusLine();
         }
 
         var statusLine = headerBlock[..firstCrLf];
@@ -1393,14 +1391,14 @@ internal sealed class DirectHttp11Client
         if (!statusLine.StartsWith("HTTP/1."u8)
             || statusLine[8] != (byte)' ')
         {
-            throw new HttpRequestException("Received an unsupported HTTP response version.");
+            throw Execution.ThrowHelper.UnsupportedResponseVersion();
         }
 
         var isHttp11 = statusLine[7] == (byte)'1';
 
         if (!isHttp11 && statusLine[7] != (byte)'0')
         {
-            throw new HttpRequestException("Received an unsupported HTTP response version.");
+            throw Execution.ThrowHelper.UnsupportedResponseVersion();
         }
 
         var statusSlice = statusLine[9..];
@@ -1411,7 +1409,7 @@ internal sealed class DirectHttp11Client
             || !Utf8Parser.TryParse(codeSpan, out int statusCode, out var consumed)
             || consumed != 3)
         {
-            throw new HttpRequestException("Received a malformed HTTP status code.");
+            throw Execution.ThrowHelper.MalformedStatusCode();
         }
 
         var keepAlive = isHttp11;
@@ -1688,10 +1686,7 @@ internal sealed class DirectHttp11Client
     {
         if (statusCode is < 200 or >= 300)
         {
-            throw new HttpRequestException(
-                $"Response status code does not indicate success: {statusCode}.",
-                inner: null,
-                (HttpStatusCode)statusCode);
+            throw Execution.ThrowHelper.ResponseStatusCodeNotSuccessful(statusCode);
         }
     }
 

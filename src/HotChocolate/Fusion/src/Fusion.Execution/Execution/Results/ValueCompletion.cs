@@ -1389,7 +1389,14 @@ TryCompleteList_MoveNext:
         int sourceDocumentId)
     {
         AssertDepthAllowed(ref depth);
-        return TryCompleteNewObjectListCore(in source, target, selection, objectType, isNonNull, depth, sourceDocumentId);
+        return TryCompleteNewObjectListCore(
+            in source,
+            target,
+            selection,
+            objectType,
+            isNonNull,
+            depth,
+            sourceDocumentId);
     }
 
     [SkipLocalsInit]
@@ -1404,8 +1411,7 @@ TryCompleteList_MoveNext:
     {
         var targetEnumerator = target.InitializeArrayValue(source.GetArrayLength());
         var listObjectSelectionSet = selection.GetSelectionSet(objectType)
-            ?? throw new InvalidOperationException(
-                "Cannot initialize a result object without a selection set.");
+            ?? throw ThrowHelper.SelectionSetMissing();
         var shape = source._parent.Shape;
         var propagateItemNull = false;
         var cachedShapeNode = -1;
@@ -1463,7 +1469,6 @@ TryCompleteList_MoveNext:
             if (!TryCompleteNewObjectValue(
                 in elementSnapshot,
                 targetElement,
-                objectType,
                 depth,
                 listObjectSelectionSet,
                 elementSelections,
@@ -1485,7 +1490,6 @@ TryCompleteList_MoveNext:
     private bool TryCompleteNewObjectValue(
         in SourceResultElementSnapshot source,
         CompositeResultElement target,
-        IComplexTypeDefinition objectType,
         int depth,
         SelectionSet objectSelectionSet,
         Selection?[]? propertySelections,
@@ -1495,7 +1499,6 @@ TryCompleteList_MoveNext:
         return TryCompleteNewObjectValueCore(
             in source,
             target,
-            objectType,
             depth,
             objectSelectionSet,
             propertySelections,
@@ -1506,7 +1509,6 @@ TryCompleteList_MoveNext:
     private bool TryCompleteNewObjectValueCore(
         in SourceResultElementSnapshot source,
         CompositeResultElement target,
-        IComplexTypeDefinition objectType,
         int depth,
         SelectionSet objectSelectionSet,
         Selection?[]? propertySelections,
@@ -1581,13 +1583,11 @@ TryCompleteList_MoveNext:
                 var namedType = selection.NamedType;
                 var childObjectType = Unsafe.As<ITypeDefinition, IObjectTypeDefinition>(ref namedType);
                 var childSelectionSet = selection.GetSelectionSet(childObjectType)
-                    ?? throw new InvalidOperationException(
-                        "Cannot initialize a result object without a selection set.");
+                    ?? throw ThrowHelper.SelectionSetMissing();
 
                 if (!TryCompleteNewObjectValue(
                     in propertyValueSnapshot,
                     targetProperty,
-                    childObjectType,
                     depth,
                     childSelectionSet,
                     propertyValueSnapshot.GetPropertySelections(childSelectionSet),
@@ -1713,13 +1713,11 @@ TryCompleteList_MoveNext:
                 if (propertySelections is not null)
                 {
                     var childSelectionSet = selection.GetSelectionSet(childObjectType)
-                        ?? throw new InvalidOperationException(
-                            "Cannot initialize a result object without a selection set.");
+                        ?? throw ThrowHelper.SelectionSetMissing();
 
                     if (!TryCompleteNewObjectValue(
                         in propertyValueSnapshot,
                         targetProperty,
-                        childObjectType,
                         depth,
                         childSelectionSet,
                         propertyValueSnapshot.GetPropertySelections(childSelectionSet),
@@ -2065,7 +2063,6 @@ TryCompleteList_MoveNext:
                 return TryCompleteNewObjectValueCore(
                     in source,
                     target,
-                    objectType,
                     depth,
                     objectSelectionSet,
                     source.GetPropertySelections(objectSelectionSet),

@@ -9,7 +9,8 @@ namespace HotChocolate.Fusion.Transport.Http;
 
 public sealed class DirectHttp11ClientTests
 {
-    private const string DefaultAccept = "application/graphql-response+json; charset=utf-8, application/json; charset=utf-8";
+    private const string DefaultAccept =
+        "application/graphql-response+json; charset=utf-8, application/json; charset=utf-8";
     private const string Answer = """{"data":{"a":1}}""";
 
     [Fact]
@@ -195,8 +196,20 @@ public sealed class DirectHttp11ClientTests
         using var arena2 = new MemoryArena();
 
         // act
-        var first = await client.TryExecuteSingleAsync("{ a b }"u8.ToArray(), VariableValues.Empty, null, arena1, null, ct);
-        var second = await client.TryExecuteSingleAsync("{ a b }"u8.ToArray(), VariableValues.Empty, null, arena2, null, ct);
+        var first = await client.TryExecuteSingleAsync(
+            "{ a b }"u8.ToArray(),
+            VariableValues.Empty,
+            null,
+            arena1,
+            null,
+            ct);
+        var second = await client.TryExecuteSingleAsync(
+            "{ a b }"u8.ToArray(),
+            VariableValues.Empty,
+            null,
+            arena2,
+            null,
+            ct);
 
         // assert
         Assert.True(first.Handled);
@@ -611,7 +624,13 @@ public sealed class DirectHttp11ClientTests
         using var arena = new MemoryArena();
 
         // act
-        var outcome = await client.TryExecuteSingleAsync("{ x }"u8.ToArray(), VariableValues.Empty, null, arena, null, ct);
+        var outcome = await client.TryExecuteSingleAsync(
+            "{ x }"u8.ToArray(),
+            VariableValues.Empty,
+            null,
+            arena,
+            null,
+            ct);
         var next = await ExecuteAsync(client, "{ x }", arena, ct);
 
         // assert
@@ -704,7 +723,13 @@ public sealed class DirectHttp11ClientTests
         using var arena = new MemoryArena();
 
         // act
-        var outcome = await client.TryExecuteSingleAsync("{ x }"u8.ToArray(), VariableValues.Empty, null, arena, null, ct);
+        var outcome = await client.TryExecuteSingleAsync(
+            "{ x }"u8.ToArray(),
+            VariableValues.Empty,
+            null,
+            arena,
+            null,
+            ct);
 
         // assert
         Assert.True(outcome.Handled);

@@ -127,6 +127,9 @@
   <data name="TerminateConnectionMessageHandler_Message" xml:space="preserve">
     <value>Connection terminated by user.</value>
   </data>
+  <data name="ThrowHelper_ContextData_KeyNotFound" xml:space="preserve">
+    <value>The given key '{0}' was not present in the dictionary.</value>
+  </data>
   <data name="ThrowHelper_DefaultHttpRequestParser_MaxRequestSizeExceeded" xml:space="preserve">
     <value>Request size exceeds maximum allowed size.</value>
   </data>
@@ -135,6 +138,12 @@
   </data>
   <data name="ThrowHelper_DefaultHttpRequestParser_RequestIsEmpty" xml:space="preserve">
     <value>The GraphQL request is empty.</value>
+  </data>
+  <data name="ThrowHelper_FeatureCollection_ReadOnly" xml:space="preserve">
+    <value>The feature collection is read-only.</value>
+  </data>
+  <data name="ThrowHelper_FeatureCollection_ValueTypeNotFound" xml:space="preserve">
+    <value>{0} does not exist in the feature collection and because it is a struct the method can't return null. Use 'featureCollection[typeof({0})] is not null' to check if the feature exists.</value>
   </data>
   <data name="ThrowHelper_FileMapReader_FileKeyLengthExceeded" xml:space="preserve">
     <value>A file key in the 'map' field is longer than {0:N0} bytes.</value>

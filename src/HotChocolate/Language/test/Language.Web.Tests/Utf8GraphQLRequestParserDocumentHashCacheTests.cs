@@ -445,7 +445,8 @@ public sealed class Utf8GraphQLRequestParserDocumentHashCacheTests
     {
         // arrange
         const string request =
-            """{ "operationName": "GetA", "operationName": "", "operationName": null, "variables": null, "query": "query GetA {\n  a\n}" }""";
+            """{ "operationName": "GetA", "operationName": "", "operationName": null"""
+            + """, "variables": null, "query": "query GetA {\n  a\n}" }""";
         var context = new ParserContext();
         var remembered = context.ParseUntilRemembered(Request);
         var computed = context.HashProvider.Computed;

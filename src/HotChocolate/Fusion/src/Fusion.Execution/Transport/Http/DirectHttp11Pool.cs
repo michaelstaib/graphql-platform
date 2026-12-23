@@ -392,11 +392,19 @@ internal sealed class DirectHttp11Pool
         TaskCompletionSource<DirectHttp11Connection?> waiter,
         CancellationToken cancellationToken)
     {
-        await using var reg = cancellationToken.Register(
+        var registration = cancellationToken.Register(
             static state => ((TaskCompletionSource<DirectHttp11Connection?>)state!).TrySetCanceled(),
             waiter);
+        DirectHttp11Connection? conn;
 
-        var conn = await waiter.Task.ConfigureAwait(false);
+        try
+        {
+            conn = await waiter.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            await registration.DisposeAsync().ConfigureAwait(false);
+        }
 
         if (conn is not null)
         {
@@ -485,9 +493,7 @@ internal sealed class DirectHttp11Pool
             addresses = await GetAddressesAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
         }
 
-        throw new HttpRequestException(
-            $"Failed to connect to '{_host}:{_port}'.",
-            lastException);
+        throw ThrowHelper.ConnectFailed(_host, _port, lastException);
     }
 
     private async ValueTask<IPAddress[]> GetAddressesAsync(bool forceRefresh, CancellationToken cancellationToken)
@@ -513,7 +519,7 @@ internal sealed class DirectHttp11Pool
 
         if (resolved.Length == 0)
         {
-            throw new HttpRequestException($"No IP addresses resolved for host '{_host}'.");
+            throw ThrowHelper.NoAddressResolved(_host);
         }
 
         Volatile.Write(ref _cachedAddresses, resolved);

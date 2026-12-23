@@ -312,7 +312,9 @@ public sealed partial class CompositeResultDocument
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 4), 0);
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), length);
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 12), (length + 1) & 0x1FFFFFFF);
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 16), DbRow.PackSourceAndType(ElementTokenType.StartArray, 0));
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref dst, 16),
+                    DbRow.PackSourceAndType(ElementTokenType.StartArray, 0));
 
                 // Element rows (unset slots with parent pointing to StartArray)
                 ref var slot = ref Unsafe.Add(ref dst, DbRow.Size);
@@ -326,7 +328,9 @@ public sealed partial class CompositeResultDocument
 
                 // EndArray row
                 Unsafe.WriteUnaligned(ref slot, zero);
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref slot, 16), DbRow.PackSourceAndType(ElementTokenType.EndArray, 0));
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref slot, 16),
+                    DbRow.PackSourceAndType(ElementTokenType.EndArray, 0));
 
                 var endByteOffset = byteOffset + (int)bytesNeeded;
                 _next = endByteOffset + DbRow.Size <= _chunkBytes
@@ -806,8 +810,8 @@ public sealed partial class CompositeResultDocument
                 ref var canonicalRow = ref RowRef(canonicalStart + offset);
                 ref var targetRow = ref RowRef(expectedTarget + offset);
 
-                if (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
-                    != System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
+                if (Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
+                    != Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
                 {
                     return false;
                 }
