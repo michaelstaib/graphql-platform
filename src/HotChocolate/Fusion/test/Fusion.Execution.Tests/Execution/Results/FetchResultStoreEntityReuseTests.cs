@@ -529,6 +529,141 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             """{"foos":[{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":99,"flag":false,"name":"Alpha"}],"bars":[{"key":"1","code":10,"flag":true,"name":"Alpha"}]}""");
     }
 
+    [Theory]
+    [InlineData(1, 2, false)]
+    [InlineData(1, 3, true)]
+    [InlineData(1, 20, false)]
+    [InlineData(2, 2, false)]
+    [InlineData(2, 3, true)]
+    [InlineData(2, 20, false)]
+    public void CreateVariableValueSets_Should_ShareTargetsOfSameProducer_When_TargetsRepeatKeys(
+        int keyCount,
+        int producerCount,
+        bool isLastKeyLong)
+    {
+        // arrange
+        var ids = Enumerable.Range(1, producerCount).ToArray();
+        var bars = string.Join(",", ids.Select(i => RenderEntity(i, $"\"N{i}\"")));
+        var foos = string.Join(",", ids.Concat(ids).Select(i => RenderEntity(i, "null")));
+        using var scenario = Scenario.Create(foos, bars);
+        string[] keyFields = keyCount == 1 ? ["key"] : ["key", "code"];
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            keyFields,
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(producerCount, reusedCount);
+        Assert.Equal(producerCount, scenario.CountDistinctFooObjects());
+        Assert.Equal(
+            $$"""{"foos":[{{bars}},{{bars}}],"bars":[{{bars}}]}""",
+            scenario.RenderDocumentMinimized());
+
+        // A code that is no key is null, because only equal rows can be shared.
+        string RenderEntity(int id, string name)
+        {
+            var key = isLastKeyLong && id == producerCount ? "key-longer-than-8-bytes" : $"k{id}";
+            var code = keyCount == 1 ? "null" : id.ToString();
+            return $$"""{"key":"{{key}}","code":{{code}},"flag":null,"name":{{name}}}""";
+        }
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_KeepSelectionOfTarget_When_ValueIsReused()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos: """{"key":"a","code":1,"flag":true,"name":null}""",
+            bars: """{"key":"a","code":1,"flag":true,"name":"bar-a"}""");
+        var selectionId = scenario.GetFirstFooSelectionId("name");
+
+        // act
+        scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Equal(selectionId, scenario.GetFirstFooSelectionId("name"));
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillSingleShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","name":"N{{{i}}}"}"""));
+        var foos = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}"}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "[" + string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":null,"flag":null,"name":"N{{{i}}}"}""")) + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_ReuseMultiKeyEntities_When_ShortCompositeKeysMatch()
+    {
+        // arrange
+        const string bars =
+            """{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"2","code":20,"flag":false,"name":"Beta"}""";
+        const string foos =
+            """{"key":"1","code":10,"flag":true},{"key":"1","code":10,"flag":true},{"key":"2","code":20,"flag":false}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code", "flag"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"2","code":20,"flag":false,"name":"Beta"}]""");
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillMultiShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"name":"N{{{i}}}"}"""));
+        var foos = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}}}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "[" + string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"flag":null,"name":"N{{{i}}}"}""")) + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SkipTargetWithoutKey_When_MultiKeyHasLongFirstKeyAndNullNonNullSecondKey()
+    {
+        // arrange
+        const string bars = """{"key":"1","code":10,"name":"Alpha"}""";
+        const string foos = """{"key":"1","code":10},{"key":"very-long-identifier-exceeding-8-bytes","code":null}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount, nonNullKeys: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":null,"name":"Alpha"},{"key":"very-long-identifier-exceeding-8-bytes","code":null,"flag":null,"name":null}]""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);
@@ -605,6 +740,35 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             _store.Result.Data.GetProperty("foos").WriteTo(buffer);
             return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
+
+        /// <summary>
+        /// Counts the objects that the elements of the <c>foos</c> refer to. Elements that share
+        /// an object count once.
+        /// </summary>
+        public int CountDistinctFooObjects()
+        {
+            var startCursors = new HashSet<int>();
+
+            foreach (var foo in _store.Result.Data.GetProperty("foos").EnumerateArray())
+            {
+                Assert.True(
+                    _store.Result.TryGetSelectionSetObject(
+                        foo.Cursor,
+                        out var startCursor,
+                        out _,
+                        out _));
+                startCursors.Add(startCursor.Value);
+            }
+
+            return startCursors.Count;
+        }
+
+        public int GetFirstFooSelectionId(string responseName)
+            => _store.Result.Data
+                .GetProperty("foos")[0]
+                .GetProperty(responseName)
+                .AssertSelection()
+                .Id;
 
         public string RenderDocumentMinimized()
         {
@@ -698,6 +862,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             var operation = _plan.Operation;
             Assert.True(operation.RootSelectionSet.TryGetSelection(rootField, out var rootSelection));
             var selectionSet = operation.GetSelectionSet(rootSelection);
+            var keyRowOffsets = keyFields.Select(GetRowOffset).ToArray();
             var reusedOffset = GetRowOffset("name");
             int[] otherLeafRowOffsets;
 
@@ -709,7 +874,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 {
                     var offset = CompositeResultDocument.GetValueRowOffset(selectionSet, selection);
 
-                    if (offset != reusedOffset)
+                    if (offset != reusedOffset && !keyRowOffsets.Contains(offset))
                     {
                         offsets.Add(offset);
                     }
@@ -724,7 +889,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
 
             return new EntityReuseLayout(
                 selectionSet.Id,
-                keyFields.Select(GetRowOffset).ToArray(),
+                keyRowOffsets,
                 [reusedOffset],
                 isLeafOnlySelectionSet: enableLeafSharing,
                 otherLeafRowOffsets: otherLeafRowOffsets);

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -804,6 +805,55 @@ public sealed partial class CompositeResultDocument : IDisposable
     }
 
     /// <summary>
+    /// Assigns the leaf value rows <paramref name="fieldRows"/> to the slots at
+    /// <paramref name="fieldRowOffsets"/> of the object at <paramref name="startCursor"/>, each as
+    /// <see cref="AssignLeafValue"/> does. The slots lie within the first
+    /// <paramref name="requiredRows"/> rows of the object.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AssignLeafValues(
+        Cursor startCursor,
+        ReadOnlySpan<int> fieldRowOffsets,
+        ReadOnlySpan<DbRow> fieldRows,
+        int requiredRows)
+    {
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, requiredRows);
+
+        if (!Unsafe.IsNullRef(ref blockStart))
+        {
+            // Selects the selection metadata and the slot flags, which stay those of the target.
+            var slotMask = Vector128.Create(DbRow.PreserveSlotMask, 0, 0, 0).AsByte();
+
+            for (var j = 0; j < fieldRowOffsets.Length; j++)
+            {
+                ref readonly var source = ref fieldRows[j];
+                Debug.Assert(IsAssignableLeafValue(source));
+                Debug.Assert(!source.HasComplexChildren);
+
+                ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
+                TrackValueReplacement(
+                    DbRow.ReadTokenType(
+                        Unsafe.ReadUnaligned<int>(
+                            ref Unsafe.Add(ref dstRow, DbRow.SourceAndTypeOffset))));
+
+                ref var srcBytes = ref Unsafe.As<DbRow, byte>(ref Unsafe.AsRef(in source));
+                Vector128.ConditionalSelect(
+                    slotMask,
+                    Vector128.LoadUnsafe(ref dstRow, DbRow.SelectionAndFlagsOffset),
+                    Vector128.LoadUnsafe(ref srcBytes, DbRow.SelectionAndFlagsOffset))
+                    .StoreUnsafe(ref dstRow, DbRow.SelectionAndFlagsOffset);
+            }
+
+            return;
+        }
+
+        for (var j = 0; j < fieldRowOffsets.Length; j++)
+        {
+            AssignLeafValue(startCursor + fieldRowOffsets[j], fieldRows[j]);
+        }
+    }
+
+    /// <summary>
     /// Classifies the slot at <paramref name="cursor"/> for
     /// <see cref="TryAssignLeafValue(Cursor, Cursor)"/>.
     /// </summary>
@@ -974,8 +1024,12 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
+        => TrackValueReplacement(_metaDb.GetElementTokenType(target, resolveReferences: false));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TrackValueReplacement(ElementTokenType replacedTokenType)
     {
-        if (_metaDb.GetElementTokenType(target, resolveReferences: false)
+        if (replacedTokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _layoutVersion++;
