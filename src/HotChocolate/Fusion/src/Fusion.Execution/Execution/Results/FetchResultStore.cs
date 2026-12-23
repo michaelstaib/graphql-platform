@@ -4850,6 +4850,50 @@ AddErrors_Next:
         }
 
         /// <summary>
+        /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal
+        /// <paramref name="key"/>.
+        /// </summary>
+        public bool TryGet(
+            ArenaBufferWriter writer,
+            int hash,
+            ReadOnlySpan<byte> key,
+            out int existingIndex)
+        {
+            var bucket = GetBucket(hash);
+
+            for (var probe = 0; probe < ProbeCount; probe++)
+            {
+                var start = bucket * _bucketSize;
+                var end = start + _bucketSize;
+
+                for (var s = start; s < end; s++)
+                {
+                    ref var entry = ref _table[s];
+
+                    if (entry.Index == 0)
+                    {
+                        existingIndex = -1;
+                        return false;
+                    }
+
+                    if (entry.Hash == hash
+                        && entry.Length == key.Length
+                        && writer.SequenceEqual(key, entry.Location))
+                    {
+                        existingIndex = entry.Index - 1;
+                        return true;
+                    }
+                }
+
+                // a full bucket continues in its neighbor
+                bucket ^= 1;
+            }
+
+            existingIndex = -1;
+            return false;
+        }
+
+        /// <summary>
         /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal the
         /// <paramref name="length"/> bytes at <paramref name="location"/>.
         /// </summary>
@@ -4957,6 +5001,23 @@ AddErrors_Next:
             }
 
             _count++;
+        }
+
+        /// <summary>
+        /// Adds an entry without growing the table.
+        /// </summary>
+        /// <returns>
+        /// <c>false</c> if the bucket of the entry and the neighbor of that bucket are full.
+        /// </returns>
+        public bool TryAdd(int hash, int index, int location, int length)
+        {
+            if (!TryInsert(hash, index, location, length))
+            {
+                return false;
+            }
+
+            _count++;
+            return true;
         }
 
         /// <summary>

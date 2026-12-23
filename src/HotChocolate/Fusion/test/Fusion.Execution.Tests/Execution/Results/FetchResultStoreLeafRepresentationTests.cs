@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -382,6 +383,293 @@ public sealed class FetchResultStoreLeafRepresentationTests : FusionTestBase
             second);
     }
 
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_ShareRepresentation_When_DuplicateIsAtAnyPosition()
+    {
+        // arrange
+        // the second, the fourth and the last entity repeat an earlier one
+        using var scenario = Scenario.Create(
+            "{ foos { key code flag } }",
+            """
+            {"data":{"foos":[
+              {"key":"a","code":1,"flag":true},
+              {"key":"a","code":1,"flag":true},
+              {"key":"b","code":2,"flag":false},
+              {"key":"a","code":1,"flag":true},
+              {"key":"c","code":3,"flag":true},
+              {"key":"b","code":2,"flag":false}]}}
+            """);
+        string[][] keys = [["code"], ["flag", "key"], ["key", "code", "flag"]];
+
+        // act
+        var representations = keys
+            .Select(t => scenario.CreateRepresentation([s_foos], t))
+            .ToArray();
+
+        // assert
+        representations
+            .Select(scenario.RenderLines)
+            .MatchInlineSnapshots(
+            [
+                """
+                {"representations":[{"__typename":"Foo","code":1},
+                {"__typename":"Foo","code":2},
+                {"__typename":"Foo","code":3}]}
+                foos[0], foos[1], foos[3]
+                foos[2], foos[5]
+                foos[4]
+                """,
+                """
+                {"representations":[{"__typename":"Foo","flag":true,"key":"a"},
+                {"__typename":"Foo","flag":false,"key":"b"},
+                {"__typename":"Foo","flag":true,"key":"c"}]}
+                foos[0], foos[1], foos[3]
+                foos[2], foos[5]
+                foos[4]
+                """,
+                """
+                {"representations":[{"__typename":"Foo","key":"a","code":1,"flag":true},
+                {"__typename":"Foo","key":"b","code":2,"flag":false},
+                {"__typename":"Foo","key":"c","code":3,"flag":true}]}
+                foos[0], foos[1], foos[3]
+                foos[2], foos[5]
+                foos[4]
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_NotShareRepresentation_When_EqualKeysDifferInKind()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            "{ foos { key } }",
+            """
+            {"data":{"foos":[{"key":1},{"key":"1"},{"key":true},{"key":"true"},{"key":1}]}}
+            """);
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        scenario.RenderLines(representation).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","key":1},
+            {"__typename":"Foo","key":"1"},
+            {"__typename":"Foo","key":true},
+            {"__typename":"Foo","key":"true"}]}
+            foos[0], foos[4]
+            foos[1]
+            foos[2]
+            foos[3]
+            """);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(32)]
+    [InlineData(64)]
+    [InlineData(65)]
+    public void CreateRepresentationVariableValue_Should_WriteSameBytes_When_EntityReachesChunkBorder(
+        int firstKeyLength)
+    {
+        // arrange
+        // The first chunk holds 1024 bytes. The last representation takes 65 bytes from byte
+        // 959 + firstKeyLength on, and the last entity repeats it.
+        var lastKey = new string('z', 35);
+        string[] distinctKeys = [new string('x', firstKeyLength), .. CreateLongKeys(14), lastKey];
+        using var scenario = Scenario.Create(
+            "{ foos { key } }",
+            CreatePayload([.. distinctKeys, lastKey]));
+
+        // act
+        var representation = scenario.CreateRepresentation(
+            [s_foos],
+            ["key"],
+            requestVariables: [new ObjectFieldNode("first", new IntValueNode(5))]);
+
+        // assert
+        Assert.Equal(
+            $$"""{"representations":[{{CreateRepresentations(distinctKeys)}}],"first":5}""",
+            Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()));
+        Assert.Equal(16, representation.ResultPaths.Length);
+        Assert.Equal(1, representation.ResultPaths[15].AdditionalPaths.Length);
+    }
+
+    [Theory]
+    [InlineData(483)]
+    [InlineData(484)]
+    [InlineData(485)]
+    public void CreateRepresentationVariableValue_Should_WriteSameBytes_When_KeyIsLong(int keyLength)
+    {
+        // arrange
+        // a key of 483 characters makes a representation of 512 bytes
+        string[] distinctKeys = ["a", new string('x', keyLength)];
+        using var scenario = Scenario.Create(
+            "{ foos { key } }",
+            CreatePayload([.. distinctKeys, .. distinctKeys]));
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.Equal(
+            $$"""{"representations":[{{CreateRepresentations(distinctKeys)}}]}""",
+            Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()));
+        Assert.Equal(2, representation.ResultPaths.Length);
+        Assert.All(representation.ResultPaths, t => Assert.Equal(1, t.AdditionalPaths.Length));
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_WriteSameBytes_When_NullKeyFollowsManyEntities()
+    {
+        // arrange
+        // The entities in front of the null key fill more than one chunk. The first two are equal.
+        var keys = Enumerable.Range(1, 99).Select(i => $"\"k{i}\"").Append("null").ToArray();
+        var entities = string.Join(",", keys.Prepend(keys[0]).Select(t => $$"""{"key":{{t}}}"""));
+        var expected = string.Join(
+            ",",
+            keys.Select(t => $$"""{"__typename":"Foo","key":{{t}}}"""));
+        using var scenario = Scenario.Create(
+            "{ foos { key } }",
+            $$$"""{"data":{"foos":[{{{entities}}}]}}""");
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.Equal(
+            $$"""{"representations":[{{expected}}]}""",
+            Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()));
+        Assert.Equal(100, representation.ResultPaths.Length);
+        Assert.Equal(1, representation.ResultPaths[0].AdditionalPaths.Length);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_NotSendMoreEntities_When_HashCodesCollide()
+    {
+        // arrange
+        // The entity of bars has no key, so its lookup compares the entities by their key values.
+        var keys = CreateCollidingKeys(15);
+        var entities = string.Join(",", keys.Concat(keys).Select(t => $$"""{"key":"{{t}}"}"""));
+        using var scenario = Scenario.Create(
+            "{ foos { key } bars { name } }",
+            $$$"""{"data":{"foos":[{{{entities}}}],"bars":[{"name":"n"}]}}""");
+        var expected = scenario.CreateRepresentation([s_bars, s_foos], ["key"]);
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.Equal(scenario.Render(expected), scenario.Render(representation));
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_NotSendMoreEntities_When_HashCodesCollideInFullTable()
+    {
+        // arrange
+        // The last colliding key finds its buckets full while the 16 buckets of the table hold
+        // nine entries, which is when the table may grow.
+        string[] keys = ["c", .. CreateCollidingKeys(9)];
+        var entities = string.Join(
+            ",",
+            keys.Concat(keys[5..]).Select(t => $$"""{"key":"{{t}}"}"""));
+        using var scenario = Scenario.Create(
+            "{ foos { key } bars { name } }",
+            $$$"""{"data":{"foos":[{{{entities}}}],"bars":[{"name":"n"}]}}""");
+        var expected = scenario.CreateRepresentation([s_bars, s_foos], ["key"]);
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.Equal(scenario.Render(expected), scenario.Render(representation));
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_WriteBehindFirstBuild_When_SecondBuildFailed()
+    {
+        // arrange
+        // the missing variable name fails the build after the opening brace was written
+        using var scenario = Scenario.Create("{ foos { key } }", CreatePayload(["a"]));
+        var first = scenario.CreateRepresentation([s_foos], ["key"]);
+        Assert.Throws<ArgumentNullException>(
+            () => scenario.CreateRepresentation([s_foos], ["key"], variableName: null!));
+
+        // act
+        var third = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.True(StartsBehind(third, first));
+        Assert.Equal(scenario.Render(first), scenario.Render(third));
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_WriteBehindFirstBuild_When_CollisionIsAtChunkBorder()
+    {
+        // arrange
+        // The table has no room for the ninth key. Its representation takes the bytes 967 to 1079,
+        // and the first chunk holds 1024 bytes.
+        var suffix = new string('x', 74);
+        var keys = CreateCollidingKeys(9).Select(t => t + suffix).ToArray();
+        var entities = string.Join(",", keys.Select(t => $$"""{"key":"{{t}}"}"""));
+        using var scenario = Scenario.Create(
+            "{ foos { key } bars { key } }",
+            $$$"""{"data":{"foos":[{{{entities}}}],"bars":[{"key":"a"}]}}""");
+        var first = scenario.CreateRepresentation([s_bars], ["key"]);
+        var firstText = scenario.Render(first);
+        string[] expectedLines =
+        [
+            $$"""{"representations":[{{CreateRepresentations(keys)}}]}""",
+            .. Enumerable.Range(0, 9).Select(i => $"foos[{i}]")
+        ];
+
+        // act
+        var second = scenario.CreateRepresentation([s_foos], ["key"]);
+
+        // assert
+        Assert.True(StartsBehind(second, first));
+        Assert.Equal(string.Join(Environment.NewLine, expectedLines), scenario.Render(second));
+        Assert.Equal(firstText, scenario.Render(first));
+    }
+
+    // Gets whether the first byte of the value directly follows the last byte of the previous one.
+    private static bool StartsBehind(RepresentationValue value, RepresentationValue previous)
+    {
+        MemoryMarshal.TryGetArray(value.Value.AsSequence().First, out var bytes);
+        MemoryMarshal.TryGetArray(previous.Value.AsSequence().First, out var previousBytes);
+        return ReferenceEquals(bytes.Array, previousBytes.Array)
+            && bytes.Offset == previousBytes.Offset + previousBytes.Count;
+    }
+
+    // "Aa" and "BB" have the same hash code, so the representations of all keys have the same one.
+    private static string[] CreateCollidingKeys(int count)
+    {
+        string[] parts = ["Aa", "BB"];
+        var keys =
+            from a in parts
+            from b in parts
+            from c in parts
+            from d in parts
+            select a + b + c + d;
+        return keys.Take(count).ToArray();
+    }
+
+    private static string[] CreateLongKeys(int count)
+        => Enumerable.Range(10, count)
+            .Select(i => $"entity-key-of-thirty-five-letter-{i}")
+            .ToArray();
+
+    private static string CreatePayload(string[] keys)
+    {
+        var entities = string.Join(",", keys.Select(t => $$"""{"key":"{{t}}"}"""));
+        return $$$"""{"data":{"foos":[{{{entities}}}]}}""";
+    }
+
+    private static string CreateRepresentations(string[] keys)
+        => string.Join(",", keys.Select(t => $$"""{"__typename":"Foo","key":"{{t}}"}"""));
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan;
@@ -419,7 +707,8 @@ public sealed class FetchResultStoreLeafRepresentationTests : FusionTestBase
             bool nonNullKeys = false,
             string? keyAlias = null,
             string entityTypeName = "Foo",
-            ObjectFieldNode[]? requestVariables = null)
+            ObjectFieldNode[]? requestVariables = null,
+            string variableName = "representations")
         {
             var requirements = new OperationRequirement[keyFields.Length];
 
@@ -456,7 +745,7 @@ public sealed class FetchResultStoreLeafRepresentationTests : FusionTestBase
                 requirements,
                 RepresentationShapeBuilder.Build(lookupField, requirements, s_schema, "Foo"),
                 entityTypeName,
-                "representations");
+                variableName);
         }
 
         /// <summary>
@@ -483,6 +772,12 @@ public sealed class FetchResultStoreLeafRepresentationTests : FusionTestBase
 
             return output.ToString();
         }
+
+        /// <summary>
+        /// Renders the same text as <see cref="Render"/> with one line per representation.
+        /// </summary>
+        public string RenderLines(RepresentationValue representation)
+            => Render(representation).Replace("},{", "},\n{", StringComparison.Ordinal);
 
         public void Dispose()
         {

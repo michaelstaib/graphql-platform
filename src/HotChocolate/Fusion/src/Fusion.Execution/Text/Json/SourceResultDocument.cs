@@ -383,7 +383,22 @@ public sealed partial class SourceResultDocument : IDisposable
         writer.WriteRawValueEnd(tokenType);
     }
 
-    private void GatherRawValue(byte[] destination, int startChunkIndex, int offsetInStartChunk, int size)
+    /// <summary>
+    /// Copies raw data from the data chunks to the start of <paramref name="destination"/>, which
+    /// must have room for <paramref name="size"/> bytes.
+    /// </summary>
+    internal void CopyRawValueTo(int location, int size, Span<byte> destination)
+        => GatherRawValue(
+            destination,
+            location >>> DataOffsetBits,
+            location & DataOffsetMask,
+            size);
+
+    private void GatherRawValue(
+        Span<byte> destination,
+        int startChunkIndex,
+        int offsetInStartChunk,
+        int size)
     {
         var bytesRead = 0;
         var chunkIndex = startChunkIndex;
@@ -395,7 +410,7 @@ public sealed partial class SourceResultDocument : IDisposable
             var bytesToCopyFromThisChunk = Math.Min(size - bytesRead, seg.Length - offsetInChunk);
             var chunkSpan = seg.Buffer.AsSpan(seg.Offset + offsetInChunk, bytesToCopyFromThisChunk);
 
-            chunkSpan.CopyTo(destination.AsSpan(bytesRead));
+            chunkSpan.CopyTo(destination[bytesRead..]);
             bytesRead += bytesToCopyFromThisChunk;
             chunkIndex++;
             offsetInChunk = 0;
