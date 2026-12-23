@@ -146,6 +146,29 @@ public sealed class ArenaBufferWriterTests
         Assert.Equal((byte)'z', writer.Segments[1].Buffer[writer.Segments[1].Offset]);
     }
 
+    [Theory]
+    [InlineData("abcdefghij", true)]
+    [InlineData("abcdefghiX", false)]
+    [InlineData("Xbcdefghij", false)]
+    [InlineData("", true)]
+    public void SequenceEqual_Should_CompareBytesWithWrittenBytes_When_RangeSpansSegments(
+        string value,
+        bool expected)
+    {
+        // Arrange
+        using var arena = new MemoryArena();
+        using var writer = new ArenaBufferWriter(arena);
+        Write(writer, new byte[SourceResultDocument.GetDataChunkSize(0) - 4]);
+        var position = writer.Position;
+        Write(writer, "abcdefghij"u8.ToArray());
+
+        // Act
+        var matches = writer.SequenceEqual(Encoding.UTF8.GetBytes(value), position);
+
+        // Assert
+        Assert.Equal(expected, matches);
+    }
+
     [Fact]
     public void SequenceEqual_Should_CompareWrittenBytes_When_RangeSpansSegments()
     {

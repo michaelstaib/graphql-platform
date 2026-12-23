@@ -290,6 +290,29 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
     }
 
     /// <summary>
+    /// Compares <paramref name="bytes"/> with the same number of written bytes at
+    /// <paramref name="position"/>.
+    /// </summary>
+    public bool SequenceEqual(ReadOnlySpan<byte> bytes, int position)
+    {
+        var length = bytes.Length;
+
+        while (length > 0)
+        {
+            var written = Read(ref position, ref length);
+
+            if (!bytes[..written.Length].SequenceEqual(written))
+            {
+                return false;
+            }
+
+            bytes = bytes[written.Length..];
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Reads at most <paramref name="length"/> written bytes at <paramref name="start"/> from one
     /// segment and moves <paramref name="start"/> and <paramref name="length"/> past them.
     /// </summary>

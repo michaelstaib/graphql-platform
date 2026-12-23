@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Unicode;
 using HotChocolate.Text.Json;
 
@@ -77,13 +78,8 @@ public sealed partial class CompositeResultDocument
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
         var row = _metaDb.Get(cursor);
-        var tokenType = row.TokenType;
 
-        if (tokenType is not (ElementTokenType.String
-                or ElementTokenType.Number
-                or ElementTokenType.True
-                or ElementTokenType.False)
-            || row.IsNullMarker)
+        if (!IsNonNullLeafValue(row))
         {
             kind = 0;
             value = default;
@@ -91,10 +87,70 @@ public sealed partial class CompositeResultDocument
         }
 
         var isSourceResult = (row.Flags & ElementFlags.SourceResult) == ElementFlags.SourceResult;
-        kind = (byte)((byte)tokenType | (isSourceResult ? 0x80 : 0x00));
+        kind = (byte)((byte)row.TokenType | (isSourceResult ? 0x80 : 0x00));
         value = ReadRawValue(row);
         return true;
     }
+
+    /// <summary>
+    /// Gets the number of raw bytes of a non-null leaf value.
+    /// </summary>
+    /// <returns>
+    /// <c>false</c> if the value is null, a null marker, an object, a list or not yet set.
+    /// </returns>
+    internal bool TryGetLeafValueLength(Cursor cursor, out int length)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        var row = _metaDb.Get(cursor);
+
+        if (!IsNonNullLeafValue(row))
+        {
+            length = 0;
+            return false;
+        }
+
+        length = IsSourceStringOrNumber(row) ? row.SizeOrLength : ReadRawValue(row).Length;
+        return true;
+    }
+
+    /// <summary>
+    /// Copies the raw bytes of a non-null leaf value to the start of
+    /// <paramref name="destination"/>, which must have room for them, and returns their number.
+    /// </summary>
+    internal int CopyLeafValue(Cursor cursor, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        var row = _metaDb.Get(cursor);
+        Debug.Assert(IsNonNullLeafValue(row));
+
+        if (IsSourceStringOrNumber(row))
+        {
+            _sources[row.SourceDocumentId].CopyRawValueTo(
+                row.Location,
+                row.SizeOrLength,
+                destination);
+            return row.SizeOrLength;
+        }
+
+        var value = ReadRawValue(row);
+        value.CopyTo(destination);
+        return value.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSourceStringOrNumber(DbRow row)
+        => row.TokenType is ElementTokenType.String or ElementTokenType.Number
+            && (row.Flags & ElementFlags.SourceResult) == ElementFlags.SourceResult;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsNonNullLeafValue(DbRow row)
+        => row.TokenType is ElementTokenType.String
+                or ElementTokenType.Number
+                or ElementTokenType.True
+                or ElementTokenType.False
+            && !row.IsNullMarker;
 
     internal string GetRawValueAsString(Cursor cursor)
     {
