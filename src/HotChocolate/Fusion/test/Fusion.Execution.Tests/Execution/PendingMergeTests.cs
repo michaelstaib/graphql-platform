@@ -56,6 +56,33 @@ public sealed class PendingMergeTests : FusionTestBase
     }
 
     [Fact]
+    public void DrainPendingMerges_Should_DisposeRemainingMerges_When_ExceptionLeavesTheDrain()
+    {
+        // arrange
+        // Without a context the first merge fails, and so does the report of its failure. That
+        // cancels the execution, and the callback makes the cancellation throw.
+        using var arena = new MemoryArena();
+        using var cts = new CancellationTokenSource();
+        using var registration = cts.Token.Register(
+            static () => throw new InvalidOperationException("callback failed"));
+        using var applied = SourceResultDocument.Parse(arena, s_answer, s_answer.Length);
+        var remaining = SourceResultDocument.Parse(arena, s_answer, s_answer.Length);
+        var path = new CompactPath([1, 7]);
+        var state = new ExecutionState();
+        state.Initialize(collectTelemetry: false, cts);
+        state.EnqueueMergeBeforeCompletion(CreateRepresentationDocumentMerge(path, applied));
+        state.EnqueueMergeBeforeCompletion(CreateRepresentationDocumentMerge(path, remaining));
+
+        // act
+        void Drain() => state.DrainPendingMerges(context: null!);
+
+        // assert
+        Assert.Throws<AggregateException>(Drain);
+        Assert.Throws<ObjectDisposedException>(() => remaining.Root.GetProperty("data"));
+        Assert.False(state.TryDequeuePendingMerge(out _));
+    }
+
+    [Fact]
     public void VariableValueSets_Should_HoldEntityPaths_When_MergeHoldsRepresentationDocument()
     {
         // arrange
