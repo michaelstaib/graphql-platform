@@ -617,6 +617,46 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
         Assert.Equal(reference, nameTables);
     }
 
+    [Fact]
+    public void Write_Should_WriteSharedObjectInFull_When_BufferWriterReusesItsSpan()
+    {
+        // arrange
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        name
+                    }
+                }
+            }
+            """);
+
+        // The name fits into an empty span, but not behind the start of the shared object.
+        var name = new string('s', 2030);
+        var payload =
+            $$$"""{"item":{"children":[{"name":"{{{name}}}"},{"name":"{{{name}}}"}]}}""";
+        using var document = Materialize(operation, payload);
+        var children = document.Data.GetProperty("item").GetProperty("children");
+        var isShared = document.TryShareLeafEntity(
+            children[1].Cursor,
+            document.GetStartCursor(children[1].Cursor),
+            document.GetStartCursor(children[0].Cursor),
+            otherLeafRowOffsets: []);
+        var buffer = new ReusedSpanBufferWriter();
+        var writer = new JsonWriter(
+            buffer,
+            new JsonWriterOptions { Indented = false, SkipValidation = true });
+
+        // act
+        new CompositeResultDocument.MinimizedRawJsonFormatter(document, useNameTables: true)
+            .Write(writer);
+
+        // assert
+        Assert.True(isShared);
+        Assert.Equal(payload, Encoding.UTF8.GetString(buffer.ToArray()));
+    }
+
     private static Operation Compile(string operationText)
     {
         var document = Utf8GraphQLParser.Parse(operationText);
@@ -800,6 +840,27 @@ public class MinimizedRawJsonFormatterTests : FusionTestBase
         NameTables,
         PropertyRows,
         Reference
+    }
+
+    /// <summary>
+    /// A buffer writer that copies the committed bytes and returns the same memory every time.
+    /// </summary>
+    private sealed class ReusedSpanBufferWriter : IBufferWriter<byte>
+    {
+        private readonly byte[] _scratch = new byte[2048];
+        private readonly List<byte> _written = [];
+
+        public void Advance(int count) => _written.AddRange(_scratch.AsSpan(0, count));
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            Assert.InRange(sizeHint, 0, _scratch.Length);
+            return _scratch;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public byte[] ToArray() => [.. _written];
     }
 
     private sealed class Segment : ReadOnlySequenceSegment<byte>

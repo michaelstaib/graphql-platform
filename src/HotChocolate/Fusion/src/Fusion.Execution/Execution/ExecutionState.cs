@@ -381,6 +381,13 @@ internal sealed class ExecutionState
 
         while (_stack.TryPop(out var current))
         {
+            // A node is pushed once per path that skips it, but its dependents count it once.
+            if (current.Id < _nodeStates.Length
+                && _nodeStates[current.Id] == NodeStateSkipped)
+            {
+                continue;
+            }
+
             MarkNodeAsSkipped(current.Id);
 
             // When a batch node is skipped without executing, every operation

@@ -148,6 +148,57 @@ public sealed class ExecutionNodeCompletionTests : FusionTestBase
     }
 
     [Fact]
+    public async Task CompleteNode_Should_KeepOptionalDependentBlocked_When_SkipPathsConverge()
+    {
+        // arrange
+        // The skipped node reaches the converging node directly and through the intermediate node.
+        var skipped = new TestExecutionNode(0, TestOutcome.Skipped);
+        var writer = new TestExecutionNode(1, TestOutcome.Success);
+        var converging = new TestExecutionNode(2, TestOutcome.Success);
+        var intermediate = new TestExecutionNode(3, TestOutcome.Success);
+        var dependent = new TestExecutionNode(4, TestOutcome.Success);
+
+        skipped.AddDependent(converging);
+        skipped.AddDependent(intermediate);
+        intermediate.AddDependency(skipped);
+        intermediate.AddDependent(converging);
+        converging.AddDependency(skipped);
+        converging.AddDependency(intermediate);
+        converging.AddDependent(dependent);
+        writer.AddDependent(dependent);
+        dependent.AddOptionalDependency(writer);
+        dependent.AddOptionalDependency(converging);
+
+        TestExecutionNode[] nodes = [skipped, writer, converging, intermediate, dependent];
+
+        foreach (var node in nodes)
+        {
+            node.Seal();
+        }
+
+        await using var fixture = await ExecutionTestFixture.CreateAsync(false, nodes);
+        fixture.State.FillBacklog(fixture.Plan);
+
+        // act
+        var skippedResult = await ExecuteNodeAsync(fixture, skipped, CancellationToken.None);
+        fixture.State.CompleteNode(fixture.Plan, skipped, skippedResult);
+        fixture.State.EnqueueNextNodes(fixture.Context, CancellationToken.None);
+        var writerResult = await WaitForCompletedResultAsync(fixture.State);
+        var executionsBeforeWriterCompleted = dependent.ExecutionCount;
+        fixture.State.CompleteNode(fixture.Plan, writer, writerResult);
+        fixture.State.EnqueueNextNodes(fixture.Context, CancellationToken.None);
+        var dependentResult = await WaitForCompletedResultAsync(fixture.State);
+        fixture.State.CompleteNode(fixture.Plan, dependent, dependentResult);
+
+        // assert
+        Assert.Equal(0, executionsBeforeWriterCompleted);
+        Assert.Equal(writer.Id, writerResult.Id);
+        Assert.Equal(dependent.Id, dependentResult.Id);
+        Assert.Equal(1, dependent.ExecutionCount);
+        Assert.False(fixture.State.IsProcessing());
+    }
+
+    [Fact]
     public void ApplyPendingMergeFailure_Should_CopyStructWithFailureStatus_When_NodeHasPendingMergeFailure()
     {
         var state = new ExecutionState();

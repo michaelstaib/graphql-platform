@@ -39,6 +39,15 @@ public sealed partial class CompositeResultDocument
     internal bool AreLeafRowsPopulated(Cursor startCursor, ReadOnlySpan<int> rowOffsets)
         => _metaDb.AreLeafRowsPopulated(startCursor, rowOffsets);
 
+    /// <summary>
+    /// Lets the object at <paramref name="expectedTarget"/>, which
+    /// <paramref name="referenceSlot"/> refers to, share the formatted JSON of the object at
+    /// <paramref name="canonicalStart"/> until one of its values is replaced.
+    /// </summary>
+    /// <returns>
+    /// <c>true</c> if the values at <paramref name="otherLeafRowOffsets"/> are the same in both
+    /// objects; otherwise, <c>false</c> and nothing is shared.
+    /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryShareLeafEntity(
         Cursor referenceSlot,
