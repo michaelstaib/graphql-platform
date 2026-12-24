@@ -945,12 +945,20 @@ public sealed partial class CompositeResultDocument : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
     {
+        var replacedTokenType = _metaDb.GetElementTokenType(target, resolveReferences: false);
+
+        // An object that shares its formatted JSON has no empty slot.
+        if (replacedTokenType is ElementTokenType.None)
+        {
+            return;
+        }
+
         if (_hasSharedFormattedObjects)
         {
             _metaDb.ClearSharedFormattedBit(target);
         }
 
-        if (_metaDb.GetElementTokenType(target, resolveReferences: false)
+        if (replacedTokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _layoutVersion++;

@@ -203,6 +203,105 @@ public sealed class EntityReuseTargetSharingTests : FusionTestBase
             """);
     }
 
+    [Theory]
+    [InlineData(
+        """{ "data": { "foos": [{ "flag": true }, {}] } }""",
+        """
+        {
+          "foos": [
+            {
+              "key": "a",
+              "code": null,
+              "flag": true,
+              "name": "Alpha"
+            },
+            {
+              "key": "a",
+              "code": null,
+              "flag": null,
+              "name": "Alpha"
+            }
+          ],
+          "bars": [
+            {
+              "key": "a",
+              "name": "Alpha"
+            }
+          ]
+        }
+        """)]
+    [InlineData(
+        """{ "data": { "foos": [{}, { "flag": true }] } }""",
+        """
+        {
+          "foos": [
+            {
+              "key": "a",
+              "code": null,
+              "flag": null,
+              "name": "Alpha"
+            },
+            {
+              "key": "a",
+              "code": null,
+              "flag": true,
+              "name": "Alpha"
+            }
+          ],
+          "bars": [
+            {
+              "key": "a",
+              "name": "Alpha"
+            }
+          ]
+        }
+        """)]
+    public void AddPartialResults_Should_ChangeOnlyWrittenDuplicate_When_FormattedJsonIsShared(
+        string runningResult,
+        string expectedResult)
+    {
+        // arrange
+        var root = CreateFetch(1, "{ foos { key code flag } bars { key name } }");
+        var running = CreateFetch(2, "{ __typename }");
+        var lookup = CreateLookup(LookupId, "name", root);
+        var plan = CreatePlan(root, running, lookup);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+        AddResult(
+            store,
+            sourceArena,
+            root,
+            """
+            {
+              "data": {
+                "foos": [
+                  { "key": "a", "code": null, "flag": null },
+                  { "key": "a", "code": null, "flag": null }
+                ],
+                "bars": [{ "key": "a", "name": "Alpha" }]
+              }
+            }
+            """);
+        store.CreateVariableValueSets(
+            [s_foos],
+            [],
+            lookup.Requirements,
+            GetCandidates(plan),
+            out _);
+        var document = store.Result;
+        var foos = document.Data.GetProperty("foos");
+        var firstStart = document.GetStartCursor(foos[0].Cursor).Value;
+        var sharedStart = document._metaDb.Get(foos[1].Cursor).SizeOrLength;
+
+        // act
+        AddResult(store, sourceArena, running, runningResult);
+
+        // assert
+        Assert.Equal(firstStart, sharedStart);
+        Render(store).MatchInlineSnapshot(expectedResult);
+    }
+
     [Fact]
     public void AddPartialResults_Should_NullOnlySecondDuplicate_When_LateValueViolatesNonNull()
     {
