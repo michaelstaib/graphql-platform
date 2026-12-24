@@ -1626,7 +1626,7 @@ AddErrors_Next:
         var allowLeafSharing = (_errors is null || _errors.Count == 0)
             && targets.Length >= 2
             && producerCount <= 64;
-        Span<int> canonicalLeafTargets = allowLeafSharing
+        var canonicalLeafTargets = allowLeafSharing
             ? stackalloc int[producerCount]
             : [];
 
@@ -1658,27 +1658,12 @@ AddErrors_Next:
                 layoutSelectionSetId = target.SelectionSetId;
                 var currentLayout = layouts[IndexOfLayout(layouts, layoutSelectionSetId)];
                 fieldRowOffsets = currentLayout.FieldRowOffsets;
-                canShareLayout = allowLeafSharing && currentLayout.IsLeafOnlySelectionSet;
+                canShareLayout = allowLeafSharing && currentLayout.CanShareTargets;
 
                 if (canShareLayout)
                 {
                     otherLeafRowOffsets = currentLayout.OtherLeafRowOffsets;
                     canonicalLeafTargets.Fill(-1);
-                }
-            }
-
-            if (canShareLayout)
-            {
-                var canonicalValue = canonicalLeafTargets[producerIndex];
-
-                if (canonicalValue >= 0
-                    && result.TryShareLeafEntity(
-                        new CompositeResultDocument.Cursor(targets[i]),
-                        target.StartCursor,
-                        new CompositeResultDocument.Cursor(canonicalValue),
-                        otherLeafRowOffsets))
-                {
-                    continue;
                 }
             }
 
@@ -1689,9 +1674,22 @@ AddErrors_Next:
                 result.AssignLeafValue(target.StartCursor + fieldRowOffsets[j], fieldRows[j]);
             }
 
-            if (canShareLayout
-                && canonicalLeafTargets[producerIndex] < 0
-                && result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
+            if (!canShareLayout)
+            {
+                continue;
+            }
+
+            var canonicalValue = canonicalLeafTargets[producerIndex];
+
+            if (canonicalValue >= 0)
+            {
+                result.TryShareLeafEntity(
+                    new CompositeResultDocument.Cursor(targets[i]),
+                    target.StartCursor,
+                    new CompositeResultDocument.Cursor(canonicalValue),
+                    otherLeafRowOffsets);
+            }
+            else if (result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
             {
                 canonicalLeafTargets[producerIndex] = target.StartCursor.Value;
             }

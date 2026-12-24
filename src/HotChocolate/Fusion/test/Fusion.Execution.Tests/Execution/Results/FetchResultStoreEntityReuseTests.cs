@@ -725,7 +725,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 selectionSet.Id,
                 keyFields.Select(GetRowOffset).ToArray(),
                 [reusedOffset],
-                isLeafOnlySelectionSet: enableLeafSharing,
+                canShareTargets: enableLeafSharing,
                 otherLeafRowOffsets: otherLeafRowOffsets);
 
             int GetRowOffset(string responseName)

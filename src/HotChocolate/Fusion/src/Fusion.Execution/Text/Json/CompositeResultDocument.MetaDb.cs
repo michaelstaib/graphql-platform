@@ -690,8 +690,8 @@ public sealed partial class CompositeResultDocument
                 ref var canonicalRow = ref RowRef(canonicalStart + offset);
                 ref var targetRow = ref RowRef(expectedTarget + offset);
 
-                if (System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
-                    != System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
+                if (Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
+                    != Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
                 {
                     return false;
                 }
@@ -706,24 +706,48 @@ public sealed partial class CompositeResultDocument
                 return false;
             }
 
-            ref var locationField = ref Unsafe.Add(ref slotRow, DbRow.LocationOrRowsOffset);
-            var currentLocation = DbRow.ReadLocationOrRows(Unsafe.ReadUnaligned<int>(ref locationField));
+            var currentLocation = DbRow.ReadLocationOrRows(
+                Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRow, DbRow.LocationOrRowsOffset)));
 
             if (currentLocation != expectedTarget.Value)
             {
                 return false;
             }
 
-            Unsafe.WriteUnaligned(ref locationField, canonicalStart.Value & 0x1FFFFFFF);
-
-            ref var canonicalStartLocation = ref Unsafe.Add(
-                ref RowRef(canonicalStart),
-                DbRow.LocationOrRowsOffset);
             Unsafe.WriteUnaligned(
-                ref canonicalStartLocation,
-                Unsafe.ReadUnaligned<int>(ref canonicalStartLocation) | DbRow.SharedFormattedBit);
+                ref Unsafe.Add(ref slotRow, DbRow.SizeOffset),
+                canonicalStart.Value);
+            SetSharedFormattedBit(canonicalStart);
+            SetSharedFormattedBit(expectedTarget);
 
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private readonly void SetSharedFormattedBit(Cursor startCursor)
+        {
+            ref var numberOfRows = ref Unsafe.Add(
+                ref RowRef(startCursor),
+                DbRow.LocationOrRowsOffset);
+            Unsafe.WriteUnaligned(
+                ref numberOfRows,
+                Unsafe.ReadUnaligned<int>(ref numberOfRows) | DbRow.SharedFormattedBit);
+        }
+
+        /// <summary>
+        /// Stops the object that holds the property value at <paramref name="valueCursor"/> from
+        /// sharing its formatted JSON.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal readonly void ClearSharedFormattedBit(Cursor valueCursor)
+        {
+            var startCursor = GetParentCursor(GetParentCursor(valueCursor));
+            ref var numberOfRows = ref Unsafe.Add(
+                ref RowRef(startCursor),
+                DbRow.LocationOrRowsOffset);
+            Unsafe.WriteUnaligned(
+                ref numberOfRows,
+                Unsafe.ReadUnaligned<int>(ref numberOfRows) & ~DbRow.SharedFormattedBit);
         }
 
         /// <summary>
