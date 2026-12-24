@@ -8,7 +8,7 @@ internal sealed class EntityReuseLayout(
     int selectionSetId,
     int[] keyRowOffsets,
     int[] fieldRowOffsets,
-    bool isLeafOnlySelectionSet,
+    bool canShareTargets,
     int[] otherLeafRowOffsets)
 {
     /// <summary>
@@ -28,13 +28,14 @@ internal sealed class EntityReuseLayout(
     public ReadOnlySpan<int> FieldRowOffsets => fieldRowOffsets;
 
     /// <summary>
-    /// Gets whether every selection of the selection set is an unconditional leaf field.
+    /// Gets whether targets with equal values can refer to one object. Every selection is an
+    /// unconditional leaf field, and no value is replaced once all of them are set.
     /// </summary>
-    public bool IsLeafOnlySelectionSet => isLeafOnlySelectionSet;
+    public bool CanShareTargets => canShareTargets;
 
     /// <summary>
     /// Gets the value row offsets of leaf selections outside <see cref="KeyRowOffsets"/> and
-    /// <see cref="FieldRowOffsets"/> when <see cref="IsLeafOnlySelectionSet"/> is <c>true</c>.
+    /// <see cref="FieldRowOffsets"/> when <see cref="CanShareTargets"/> is <c>true</c>.
     /// </summary>
     public ReadOnlySpan<int> OtherLeafRowOffsets => otherLeafRowOffsets;
 
