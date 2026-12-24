@@ -245,7 +245,9 @@ To publish without the code order file, set `HotChocolateFusionCodeOrder` to `di
 
 On Linux, the package can keep the type data of the gateway in the executable. By default the Native AOT compiler packs this data and unpacks all of it into memory at startup. With `HotChocolateFusionTypeDataInFile` set to `enable`, the data stays in the executable and only the parts in use are read into memory, which lowers the resident memory and the startup time of the gateway. The executable is larger on disk.
 
-The setting links the gateway for a fixed load address (`PositionIndependentExecutable` is `false`), so the code and data of the executable itself are no longer loaded at a random address. Shared libraries, the heap and the stacks keep their random addresses. The setting is off by default.
+The value `enable` links the gateway for a fixed load address (`PositionIndependentExecutable` is `false`), so the code and data of the executable itself are no longer loaded at a random address. Shared libraries, the heap and the stacks keep their random addresses. The setting is off by default.
+
+The value `relocate` also keeps the type data unpacked in the executable, but leaves the setting for the load address as it is. It lowers the resident memory by less than `enable`, because the type data is still brought into memory at startup. It has an effect for the runtime identifier `linux-x64` only. The gateway then needs glibc 2.36 or later where it runs. Publish it with GNU binutils 2.38 or later, or with lld 15 or later. An older GNU linker ignores the option that `relocate` passes to it, and the gateway then needs more memory than without the setting.
 
 ```xml
 <PropertyGroup>
