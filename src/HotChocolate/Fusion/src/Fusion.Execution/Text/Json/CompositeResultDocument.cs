@@ -1045,6 +1045,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target, ElementTokenType replacedTokenType)
     {
+        // An object that shares its formatted JSON has no empty slot.
         if (replacedTokenType is ElementTokenType.None)
         {
             return;
