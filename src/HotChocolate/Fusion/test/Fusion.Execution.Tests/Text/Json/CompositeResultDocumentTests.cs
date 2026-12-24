@@ -969,6 +969,7 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
     [Fact]
     public void WriteDataTo_Should_SkipInternalAndExcludedProperties_When_SkippedPairCrossesChunkBoundary()
     {
+        // arrange
         const int propertyCount = 30;
         var schema = CreateCompositeSchema();
         var plan = PlanOperation(
@@ -999,6 +1000,8 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
             propertyCount,
             CompositeResultDocument.ElementFlags.None);
 
+        var propertyRows = new CompositeResultDocument.Cursor[propertyCount];
+
         for (var i = 0; i < propertyCount; i++)
         {
             var flags = i switch
@@ -1008,7 +1011,7 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
                 _ => CompositeResultDocument.ElementFlags.None
             };
 
-            metaDb.AppendEmptyProperty(
+            propertyRows[i] = metaDb.AppendEmptyProperty(
                 objectStart.Value,
                 childSelection.Id,
                 flags);
@@ -1025,8 +1028,10 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
             buffer,
             new JsonWriterOptions { Indented = false, SkipValidation = true });
 
+        // act
         document.WriteDataTo(writer);
 
+        // assert
         var expected = new StringBuilder("{\"productBySlug\":{");
 
         for (var i = 0; i < propertyCount - 2; i++)
@@ -1040,6 +1045,12 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         }
 
         expected.Append("}}");
+        Assert.Equal(
+            CompositeResultDocument.Cursor.From(
+                0,
+                CompositeResultDocument.Cursor.RowsPerChunkFor(0) - 1),
+            propertyRows[22]);
+        Assert.Equal(CompositeResultDocument.Cursor.From(1, 0), propertyRows[23]);
         Assert.Equal(expected.ToString(), Encoding.UTF8.GetString(buffer.WrittenSpan));
     }
 
