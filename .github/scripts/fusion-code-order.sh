@@ -5,9 +5,11 @@
 # profile, and runs them under fusion-code-order-recorder.py with their source schemas: the composite gateway with the
 # default transport configuration and with alias batching, then the Apollo Federation gateway on the default host and
 # on the slim host of the Native AOT web API template. Every run is put under deep-recursion load. The first run also
-# stays idle for more than a minute and is put under load again, so that the periodic work of the gateway runs. The
-# file lists the names of the executed methods in the order of their first execution, a method that several runs
-# execute once. The methods that the file in the repository lists and no run executed follow them.
+# stays idle for more than a minute and is put under load again, so that the periodic work of the gateway runs.
+# Every run ends with a load of the warm gateway that is recorded as a part of its own. The file lists
+# the names of the executed methods once: first those of these parts, in the order in which a request
+# runs them, then all others in the order of their first execution. The methods that the file in the
+# repository lists and no run executed follow them.
 #
 # Usage: .github/scripts/fusion-code-order.sh [--output <file>] [--duration <seconds>]
 #
@@ -141,12 +143,28 @@ load() {
     -e GATEWAY_ENDPOINT="http://localhost:$GATEWAY_PORT/graphql" "$2" >> "$1/k6.log" 2>&1
 }
 
+# start_part <name> <number>: lets the recorder start the part <number> of <name>.order, counted from
+# 0, and waits until every method is armed again.
+start_part() {
+  local i
+  kill -USR1 "$RECORDER_PID"
+  for i in $(seq 1 60); do
+    if [ "$(grep -c '^$' "$WORK_DIR/$1.order")" -eq "$2" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "The recorder did not start part $2 of $1" >&2
+  return 1
+}
+
 # record <name> <flavor> <program> <gateway.far> <idle seconds>: one recorded run of the gateway published as <program>
 # under the load of the deep-recursion script of <flavor>, written to <name>.order.
 record() {
   local name=$1 flavor=$2 program="$WORK_DIR/publish-$3/eShop.Gateway" far=$4 idle=$5
   local run_dir="$WORK_DIR/$name"
   local script="$K6_DIR/$flavor/deep-recursion.js"
+  local status=0
   mkdir -p "$run_dir"
   cp "$far" "$run_dir/gateway.far"
   cp "$K6_DIR/$flavor/eShop.Gateway/appsettings.json" "$run_dir/"
@@ -169,12 +187,18 @@ record() {
     load "$run_dir" "$script" 10
   fi
 
+  # The last part keeps the shutdown out of the part with the requests.
+  start_part "$name" 1
+  load "$run_dir" "$script" 10
+  start_part "$name" 2
+
+  # The recorder returns the exit code of the gateway, which is 0 after SIGTERM.
   kill -TERM "$RECORDER_PID"
-  wait "$RECORDER_PID" || true
+  wait "$RECORDER_PID" || status=$?
   RECORDER_PID=""
   tail -n 1 "$run_dir/gateway.log"
-  if [ ! -s "$WORK_DIR/$name.order" ]; then
-    echo "The recorder wrote no methods for $name, see $run_dir/gateway.log" >&2
+  if [ "$status" -ne 0 ]; then
+    echo "The recording of $name ended with exit code $status, see $run_dir/gateway.log" >&2
     cat "$run_dir/gateway.log" >&2
     exit 1
   fi
@@ -223,24 +247,34 @@ python3 -I - "$WORK_DIR/merged.order" "$REPOSITORY_FILE" "$WORK_DIR/composite.or
 import os, sys
 
 
-def read(path, names):
+def read(path):
+    parts = [[]]
     with open(path) as file:
         for line in file:
             name = line.strip()
+            if not name:
+                parts.append([])
             # The methods of the benchmark gateways themselves are not part of a gateway that references the package.
-            if name and not name.startswith("eShop_Gateway"):
-                names.setdefault(name, None)
+            elif not name.startswith("eShop_Gateway"):
+                parts[-1].append(name)
+    return parts
 
 
-names = {}
-for path in sys.argv[3:]:
-    read(path, names)
+runs = [read(path) for path in sys.argv[3:]]
+for path, parts in zip(sys.argv[3:], runs):
+    if (len(parts) != 3 or len(parts[1]) < 500
+            or not any(name.startswith("HotChocolate_Fusion") for name in parts[1])):
+        sys.exit(f"{path} has no part with the methods of a request.")
+names = dict.fromkeys(name for _, request, _ in runs for name in request)
+requests = len(names)
+names.update(dict.fromkeys(name for start, _, stop in runs for name in start + stop))
 recorded = len(names)
 fusion = sum(1 for name in names if name.startswith("HotChocolate_Fusion"))
 if recorded < 1000 or fusion == 0 or any(" " in name for name in names):
     sys.exit("The recording is too small, has no Fusion methods or contains a name with a space.")
 if os.path.exists(sys.argv[2]):
-    read(sys.argv[2], names)
+    names.update(dict.fromkeys(name for part in read(sys.argv[2]) for name in part))
+print(f"{requests} methods in the block of the requests")
 print(f"{recorded} methods recorded, {fusion} of them from HotChocolate.Fusion assemblies, "
       f"{len(names) - recorded} more from the file in the repository")
 with open(sys.argv[1], "w") as merged:
