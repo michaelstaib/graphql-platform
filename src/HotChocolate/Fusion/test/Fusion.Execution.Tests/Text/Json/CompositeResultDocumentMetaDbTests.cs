@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static HotChocolate.Fusion.Text.Json.CompositeResultDocument;
 
@@ -1192,15 +1193,193 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
     }
 
     [Fact]
+    public void TryAppendArrayBlock_Should_AppendTheBlock_When_ChunkHasRoomForOneMoreRow()
+    {
+        // arrange
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an array of five elements has seven rows
+            FillToFreeSlots(ref reference, freeSlots: 8);
+            FillToFreeSlots(ref actual, freeSlots: 8);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendStartArray(parentRow: 11, length: 5, ElementFlags.None);
+            reference.AppendNullRange(refCursor.Value, count: 5);
+            reference.AppendEndArray();
+
+            // act
+            ref var blockStart = ref actual.TryAppendArrayBlock(
+                parentRow: 11,
+                length: 5,
+                out var cursor);
+
+            // assert
+            Assert.True(Unsafe.AreSame(ref blockStart, ref actual.RowRef(refCursor)));
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, 7);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(3)]
+    public void TryAppendArrayBlock_Should_AppendNothing_When_ChunkHasNoRoomForOneMoreRow(int freeSlots)
+    {
+        // arrange
+        var metaDb = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an array of five elements has seven rows, so seven free slots leave none after it
+            FillToFreeSlots(ref metaDb, freeSlots);
+            var next = metaDb.NextCursor;
+
+            // act
+            ref var blockStart = ref metaDb.TryAppendArrayBlock(parentRow: 11, length: 5, out _);
+
+            // assert
+            Assert.True(Unsafe.IsNullRef(ref blockStart));
+            Assert.Equal(next, metaDb.NextCursor);
+        }
+        finally
+        {
+            metaDb.Dispose();
+        }
+    }
+
+    [Fact]
+    public void TryAppendObjectBlock_Should_AppendTheBlock_When_ChunkHasRoomForOneMoreRow()
+    {
+        // arrange
+        const int selectionCount = 3;
+        var template = CreateObjectTemplate(selectionCount);
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an object of three selections has five rows
+            FillToFreeSlots(ref reference, freeSlots: 6);
+            FillToFreeSlots(ref actual, freeSlots: 6);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendObjectBlock(
+                template,
+                parentRow: 9,
+                excludedRowOffsets: []);
+
+            // act
+            ref var blockStart = ref actual.TryAppendObjectBlock(
+                template,
+                parentRow: 9,
+                selectionCount,
+                out var cursor);
+
+            // assert
+            Assert.True(Unsafe.AreSame(ref blockStart, ref actual.RowRef(refCursor)));
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, selectionCount + 2);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(3)]
+    public void TryAppendObjectBlock_Should_AppendNothing_When_ChunkHasNoRoomForOneMoreRow(int freeSlots)
+    {
+        // arrange
+        const int selectionCount = 3;
+        var template = CreateObjectTemplate(selectionCount);
+        var metaDb = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an object of three selections has five rows, so five free slots leave none after it
+            FillToFreeSlots(ref metaDb, freeSlots);
+            var next = metaDb.NextCursor;
+
+            // act
+            ref var blockStart = ref metaDb.TryAppendObjectBlock(
+                template,
+                parentRow: 9,
+                selectionCount,
+                out _);
+
+            // assert
+            Assert.True(Unsafe.IsNullRef(ref blockStart));
+            Assert.Equal(next, metaDb.NextCursor);
+        }
+        finally
+        {
+            metaDb.Dispose();
+        }
+    }
+
+    [Fact]
+    public void GetBlockRow_Should_ReturnTheRowAtTheOffset_When_BlockIsContiguous()
+    {
+        // arrange
+        var template = CreateObjectTemplate(selectionCount: 3);
+        var startCursor = _metaDb.AppendObjectBlock(template, parentRow: 9, excludedRowOffsets: []);
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows: 4);
+
+        // act
+        ref var row = ref MetaDb.GetBlockRow(ref blockStart, rowOffset: 2);
+
+        // assert
+        Assert.True(Unsafe.AreSame(ref row, ref _metaDb.RowRef(startCursor + 2)));
+    }
+
+    [Fact]
+    public void WriteReference_Should_PreserveSlotMetadata_When_ValueIsWritten()
+    {
+        // arrange
+        var template = CreateObjectTemplate(selectionCount: 3);
+        var startCursor = _metaDb.AppendObjectBlock(
+            template,
+            parentRow: 9,
+            excludedRowOffsets: [1]);
+        var value = _metaDb.AppendArrayBlock(parentRow: (startCursor + 1).Value, length: 0);
+
+        // act
+        MetaDb.WriteReference(ref _metaDb.RowRef(startCursor + 1), value);
+
+        // assert
+        var expected = new DbRow(
+            ElementTokenType.Reference,
+            location: value.Value,
+            parentRow: startCursor.Value,
+            operationReferenceId: 11,
+            operationReferenceType: OperationReferenceType.Selection,
+            flags: ElementFlags.IsNullable | ElementFlags.IsExcluded);
+        Assert.Equal(expected, _metaDb.Get(startCursor + 1));
+    }
+
+    [Fact]
     public void WriteNewObjectScalarLeaf_Should_PreserveSlotMetadata_When_ValueIsWritten()
     {
         // arrange
         var template = CreateObjectTemplate(selectionCount: 3);
-        ref var blockStart = ref _metaDb.AppendObjectBlock(
+        var startCursor = _metaDb.AppendObjectBlock(
             template,
             parentRow: 9,
-            excludedRowOffsets: [1],
-            out var startCursor);
+            excludedRowOffsets: [1]);
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows: 4);
 
         // act
         MetaDb.WriteNewObjectScalarLeaf(
