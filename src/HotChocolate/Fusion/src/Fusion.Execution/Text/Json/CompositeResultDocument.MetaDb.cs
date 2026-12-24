@@ -799,25 +799,41 @@ public sealed partial class CompositeResultDocument
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly bool TryShareLeafEntity(
+            ref RowReader rows,
+            ref RowReader canonicalRows,
             Cursor referenceSlot,
             Cursor expectedTarget,
             Cursor canonicalStart,
-            ReadOnlySpan<int> otherLeafRowOffsets)
+            scoped ReadOnlySpan<int> otherLeafRowOffsets)
         {
-            for (var i = 0; i < otherLeafRowOffsets.Length; i++)
-            {
-                var offset = otherLeafRowOffsets[i];
-                ref var canonicalRow = ref RowRef(canonicalStart + offset);
-                ref var targetRow = ref RowRef(expectedTarget + offset);
+            ref var canonicalStartRow = ref canonicalRows.GetRow(canonicalStart);
+            ref var targetStartRow = ref rows.GetRow(expectedTarget);
 
-                if (Vector128.LoadUnsafe(ref canonicalRow, DbRow.SelectionAndFlagsOffset)
-                    != Vector128.LoadUnsafe(ref targetRow, DbRow.SelectionAndFlagsOffset))
+            // The rows of both objects up to this length lie in the chunks of their first rows.
+            var availableBytes = Math.Min(
+                canonicalRows.GetRemainingBytes(canonicalStart),
+                rows.GetRemainingBytes(expectedTarget));
+
+            foreach (var offset in otherLeafRowOffsets)
+            {
+                var byteOffset = offset * DbRow.Size;
+
+                if (byteOffset + DbRow.Size <= availableBytes)
+                {
+                    if (!HasEqualValue(
+                        ref Unsafe.Add(ref canonicalStartRow, byteOffset),
+                        ref Unsafe.Add(ref targetStartRow, byteOffset)))
+                    {
+                        return false;
+                    }
+                }
+                else if (!HasEqualValue(canonicalStart, expectedTarget, offset))
                 {
                     return false;
                 }
             }
 
-            ref var slotRow = ref RowRef(referenceSlot);
+            ref var slotRow = ref rows.GetRow(referenceSlot);
             var sourceAndType = Unsafe.ReadUnaligned<int>(
                 ref Unsafe.Add(ref slotRow, DbRow.SourceAndTypeOffset));
 
@@ -837,18 +853,27 @@ public sealed partial class CompositeResultDocument
             Unsafe.WriteUnaligned(
                 ref Unsafe.Add(ref slotRow, DbRow.SizeOffset),
                 canonicalStart.Value);
-            SetSharedFormattedBit(canonicalStart);
-            SetSharedFormattedBit(expectedTarget);
+            SetSharedFormattedBit(ref canonicalStartRow);
+            SetSharedFormattedBit(ref targetStartRow);
 
             return true;
         }
 
+        // Compares the rows at one offset of two objects that can continue in another chunk.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private readonly bool HasEqualValue(Cursor firstStart, Cursor secondStart, int rowOffset)
+            => HasEqualValue(ref RowRef(firstStart + rowOffset), ref RowRef(secondStart + rowOffset));
+
+        // Compares everything behind the parent, which is the first field of a row.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private readonly void SetSharedFormattedBit(Cursor startCursor)
+        private static bool HasEqualValue(ref byte firstRow, ref byte secondRow)
+            => Vector128.LoadUnsafe(ref firstRow, DbRow.SelectionAndFlagsOffset)
+                == Vector128.LoadUnsafe(ref secondRow, DbRow.SelectionAndFlagsOffset);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void SetSharedFormattedBit(ref byte startRow)
         {
-            ref var numberOfRows = ref Unsafe.Add(
-                ref RowRef(startCursor),
-                DbRow.LocationOrRowsOffset);
+            ref var numberOfRows = ref Unsafe.Add(ref startRow, DbRow.LocationOrRowsOffset);
             Unsafe.WriteUnaligned(
                 ref numberOfRows,
                 Unsafe.ReadUnaligned<int>(ref numberOfRows) | DbRow.SharedFormattedBit);
@@ -862,9 +887,13 @@ public sealed partial class CompositeResultDocument
         internal readonly void ClearSharedFormattedBit(Cursor valueCursor)
         {
             var startCursor = GetParentCursor(valueCursor);
-            ref var numberOfRows = ref Unsafe.Add(
-                ref RowRef(startCursor),
-                DbRow.LocationOrRowsOffset);
+            ClearSharedFormattedBit(ref RowRef(startCursor));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearSharedFormattedBit(ref byte blockStart)
+        {
+            ref var numberOfRows = ref Unsafe.Add(ref blockStart, DbRow.LocationOrRowsOffset);
             Unsafe.WriteUnaligned(
                 ref numberOfRows,
                 Unsafe.ReadUnaligned<int>(ref numberOfRows) & ~DbRow.SharedFormattedBit);
@@ -923,6 +952,7 @@ public sealed partial class CompositeResultDocument
         /// Gets a reference to the first row of the chunk at <paramref name="chunkIndex"/>.
         /// <paramref name="length"/> is the size of the chunk in bytes.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly ref byte GetChunk(int chunkIndex, out int length)
         {
             var chunk = _chunks[chunkIndex];
@@ -1028,6 +1058,96 @@ public sealed partial class CompositeResultDocument
                 _rowsInChunk = segment.Length / DbRow.Size;
                 _segmentOffset = segment.Offset;
                 _chunkBase = ref MemoryMarshal.GetArrayDataReference(segment.Buffer);
+            }
+        }
+
+        /// <summary>
+        /// Gives access to rows in any order. Successive rows of one chunk share the lookup of
+        /// that chunk.
+        /// </summary>
+        internal ref struct RowReader
+        {
+            private readonly ref readonly MetaDb _metaDb;
+            private ref byte _chunk;
+            private int _chunkIndex;
+            private int _chunkLength;
+
+            internal RowReader(ref readonly MetaDb metaDb)
+            {
+                _metaDb = ref metaDb;
+                _chunk = ref Unsafe.NullRef<byte>();
+                _chunkIndex = -1;
+                _chunkLength = 0;
+            }
+
+            /// <summary>
+            /// Gets a reference to the first byte of the row at <paramref name="cursor"/>.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetRow(Cursor cursor)
+            {
+                _metaDb.AssertValidCursor(cursor);
+
+                var chunkIndex = cursor.Chunk;
+
+                if (chunkIndex != _chunkIndex)
+                {
+                    _chunk = ref _metaDb.GetChunk(chunkIndex, out var chunkLength);
+                    _chunkIndex = chunkIndex;
+                    _chunkLength = chunkLength;
+                }
+
+                return ref Unsafe.Add(ref _chunk, cursor.ByteOffset);
+            }
+
+            /// <summary>
+            /// Moves <paramref name="cursor"/>, whose row was read last, forward by
+            /// <paramref name="rowOffset"/> rows and gets a reference to the row there.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetRow(scoped ref Cursor cursor, int rowOffset)
+            {
+                Debug.Assert(cursor.Chunk == _chunkIndex && rowOffset >= 0);
+
+                var byteOffset = cursor.ByteOffset + (rowOffset * DbRow.Size);
+
+                if (byteOffset + DbRow.Size <= _chunkLength)
+                {
+                    cursor = new Cursor(cursor.Value + rowOffset);
+                    return ref Unsafe.Add(ref _chunk, byteOffset);
+                }
+
+                cursor += rowOffset;
+                return ref GetRow(cursor);
+            }
+
+            /// <summary>
+            /// Gets a reference to the row of the value at <paramref name="cursor"/>. A reference
+            /// is followed and <paramref name="cursor"/> moves to the row it refers to.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetValueRow(scoped ref Cursor cursor)
+            {
+                ref var row = ref GetRow(cursor);
+
+                if (DbRow.ReadTokenType(ref row) is ElementTokenType.Reference)
+                {
+                    cursor = new Cursor(DbRow.ReadLocationOrRows(ref row));
+                    row = ref GetRow(cursor);
+                }
+
+                return ref row;
+            }
+
+            /// <summary>
+            /// Gets the number of bytes from the row at <paramref name="cursor"/>, which was read
+            /// last, to the end of its chunk.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal readonly int GetRemainingBytes(Cursor cursor)
+            {
+                Debug.Assert(cursor.Chunk == _chunkIndex);
+                return _chunkLength - cursor.ByteOffset;
             }
         }
 

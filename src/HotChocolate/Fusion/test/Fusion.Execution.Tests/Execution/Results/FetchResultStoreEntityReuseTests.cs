@@ -1494,6 +1494,177 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             + """,{"key":"very-long-identifier-exceeding-8-bytes","code":null,"flag":null,"name":null}]""");
     }
 
+    [Theory]
+    [InlineData(20)]
+    [InlineData(21)]
+    [InlineData(22)]
+    [InlineData(23)]
+    [InlineData(24)]
+    [InlineData(25)]
+    public void CreateVariableValueSets_Should_FillAndShareEveryTarget_When_TargetsReachChunkBorder(
+        int fooCount)
+    {
+        // arrange
+        // A foo takes six rows and every further foo moves the first one by a row, so the end of
+        // the first chunk of the result falls on each row of a foo in one of the cases.
+        const string bars =
+            """{"key":"a","code":1,"flag":true,"name":"bar-a"},{"key":"b","code":2,"flag":false,"name":"bar-b"}""";
+        var indexes = Enumerable.Range(0, fooCount).ToArray();
+        var foos = string.Join(",", indexes.Select(i => RenderFoo(i, "null")));
+        var filledFoos = string.Join(",", indexes.Select(i => RenderFoo(i, $"\"bar-{GetKey(i)}\"")));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            ["key"],
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(2, scenario.CountSharingGroups());
+        Assert.Equal(
+            $$"""{"foos":[{{filledFoos}}],"bars":[{{bars}}],"others":null}""",
+            scenario.RenderDocumentMinimized());
+
+        static string GetKey(int index) => index % 2 == 0 ? "a" : "b";
+
+        // A code and a flag are null, because only equal rows can be shared.
+        static string RenderFoo(int index, string name)
+            => $$"""{"key":"{{GetKey(index)}}","code":null,"flag":null,"name":{{name}}}""";
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void CreateVariableValueSets_Should_CompareEveryKeyByte_When_NumberKeyHasLength(int keyLength)
+    {
+        // arrange
+        // The two keys differ in their last byte. A key of up to eight bytes is compared as one
+        // number of that size.
+        var first = new string('1', keyLength);
+        var second = new string('1', keyLength - 1) + "2";
+        using var scenario = Scenario.Create(
+            foos:
+            $$"""{"key":"x","code":{{second}},"flag":true,"name":null}"""
+            + $$""",{"key":"y","code":{{first}},"flag":true,"name":null}"""
+            + $$""",{"key":"z","code":{{second}},"flag":true,"name":null}""",
+            bars:
+            $$"""{"key":"p","code":{{first}},"flag":true,"name":"first"}"""
+            + $$""",{"key":"q","code":{{second}},"flag":true,"name":"second"}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["code"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(
+            $$"""[{"key":"x","code":{{second}},"flag":true,"name":"second"}"""
+            + $$""",{"key":"y","code":{{first}},"flag":true,"name":"first"}"""
+            + $$""",{"key":"z","code":{{second}},"flag":true,"name":"second"}]""",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FillTarget_When_KeyIsLastValueOfItsSource()
+    {
+        // arrange
+        // The key of the second foo comes from a fetch whose answer ends right behind the key, so
+        // the key cannot be read together with the bytes that follow it.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"b","code":1,"flag":true,"name":null},
+            {"code":2,"flag":true,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":7,"flag":true,"name":"bar-a"},
+            {"key":"b","code":8,"flag":true,"name":"bar-b"}
+            """);
+        scenario.AddFooResult(1, "{ key }", """{"data":{"key":"a"}}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(
+            """
+            [{"key":"b","code":1,"flag":true,"name":"bar-b"},{"key":"a","code":2,"flag":true,"name":"bar-a"}]
+            """,
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_KeepTargetWithLongKey_When_ProducerKeysAreShort()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":1,"flag":true,"name":null},
+            {"key":"key-longer-than-8-bytes","code":2,"flag":true,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":7,"flag":true,"name":"bar-a"}
+            """);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Equal(
+            """
+            {"__fusion_1_key":"key-longer-than-8-bytes"}
+            """,
+            Assert.Single(remaining));
+        Assert.Equal(
+            """[{"key":"a","code":1,"flag":true,"name":"bar-a"}"""
+            + """,{"key":"key-longer-than-8-bytes","code":2,"flag":true,"name":null}]""",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_TargetsHaveSeveralSelectionSets()
+    {
+        // arrange
+        // The foos and the bars are targets with a selection set each. The last bar has the key
+        // of the first one, which produces for it.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":null,"flag":null,"name":"bar-a"},
+            {"key":"b","code":null,"flag":null,"name":"bar-b"},
+            {"key":"a","code":null,"flag":null,"name":"other-a"}
+            """);
+
+        // act
+        var remaining = scenario.CreateVariableValueSetsOfFoosAndBars(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderDocumentMinimized().MatchInlineSnapshot(
+            """{"foos":[{"key":"a","code":null,"flag":null,"name":"bar-a"}"""
+            + """,{"key":"b","code":null,"flag":null,"name":"bar-b"}]"""
+            + ""","bars":[{"key":"a","code":null,"flag":null,"name":"bar-a"}"""
+            + """,{"key":"b","code":null,"flag":null,"name":"bar-b"}"""
+            + """,{"key":"a","code":null,"flag":null,"name":"bar-a"}],"others":null}""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);
@@ -1546,6 +1717,27 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 [],
                 CreateRequirements(candidates.KeyResponseNames.ToArray(), nonNullKeys),
                 candidates,
+                out reusedCount);
+
+            return remaining
+                .Select(t => Encoding.UTF8.GetString(t.Values.AsSequence().ToArray()))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Runs a lookup of the <c>foos</c> and the <c>bars</c> that takes the name of every
+        /// entity from the <c>bars</c>, and returns the variables of the entities that still
+        /// have to be fetched.
+        /// </summary>
+        public List<string> CreateVariableValueSetsOfFoosAndBars(
+            string[] keyFields,
+            out int reusedCount)
+        {
+            var remaining = _store.CreateVariableValueSets(
+                [s_foos, s_bars],
+                [],
+                CreateRequirements(keyFields, nonNullKeys: false),
+                CreateCandidates(keyFields, ["name"], enableLeafSharing: true),
                 out reusedCount);
 
             return remaining
