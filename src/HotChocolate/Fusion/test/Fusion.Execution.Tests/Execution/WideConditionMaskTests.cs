@@ -49,6 +49,23 @@ public sealed class WideConditionMaskTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateConditionFlags_Should_ReturnEmptyFlags_When_OperationHasNoConditions()
+    {
+        // arrange
+        var operation = PlanOperation(CreateSchema(), "{ foo }").Operation;
+
+        // act
+        var includeFlags = operation.CreateIncludeConditionFlags(VariableValueCollection.Empty);
+        var deferFlags = operation.CreateDeferConditionFlags(VariableValueCollection.Empty);
+
+        // assert
+        Assert.Equal(0ul, includeFlags.Word0);
+        Assert.Null(includeFlags.Overflow);
+        Assert.Equal(0ul, deferFlags.Word0);
+        Assert.Null(deferFlags.Overflow);
+    }
+
+    [Fact]
     public void Include_Condition_Ceiling_Produces_GraphQL_Error()
     {
         // arrange

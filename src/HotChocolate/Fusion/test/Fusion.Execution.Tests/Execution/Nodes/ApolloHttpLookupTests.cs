@@ -41,6 +41,15 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
         }
         """;
 
+    private const string DependentLookupsQuery =
+        """
+        {
+          brands { featured { name } }
+          stores { featured { name } }
+          regions { category { label } }
+        }
+        """;
+
     [Fact]
     public async Task ExecuteAsync_Should_MergeEntities_When_OperationAnswerHasNoErrors()
     {
@@ -394,6 +403,201 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
             ]);
     }
 
+    [Fact]
+    public async Task ExecuteAsync_Should_NotFetchProduct_When_AllDependenciesAreSkipped()
+    {
+        // arrange
+        var lookups = new List<string>();
+        var executor = await CreateDependentLookupsExecutorAsync(
+            """{"data":{"brands":[],"stores":[],"regions":[{"id":"1"}]}}""",
+            lookups);
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            DependentLookupsQuery,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(["Category"], lookups);
+        result.MatchInlineSnapshot(
+            """
+            {
+              "data": {
+                "brands": [],
+                "stores": [],
+                "regions": [
+                  {
+                    "category": {
+                      "label": "Chairs"
+                    }
+                  }
+                ]
+              }
+            }
+            """);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_FetchProduct_When_OneOfItsDependenciesIsSkipped()
+    {
+        // arrange
+        var lookups = new List<string>();
+        var executor = await CreateDependentLookupsExecutorAsync(
+            """{"data":{"brands":[],"stores":[{"id":"1"}],"regions":[{"id":"1"}]}}""",
+            lookups);
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            DependentLookupsQuery,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(["Category", "Product"], lookups.Order(StringComparer.Ordinal));
+        result.MatchInlineSnapshot(
+            """
+            {
+              "data": {
+                "brands": [],
+                "stores": [
+                  {
+                    "featured": {
+                      "name": "Table"
+                    }
+                  }
+                ],
+                "regions": [
+                  {
+                    "category": {
+                      "label": "Chairs"
+                    }
+                  }
+                ]
+              }
+            }
+            """);
+    }
+
+    [Theory]
+    [InlineData(false, "Category, Product")]
+    [InlineData(true, "Product")]
+    public async Task ExecuteAsync_Should_NotFetchAvailableEntity_When_DependencyIsMarkedSkipped(
+        bool skipRegionLookup,
+        string expectedLookups)
+    {
+        // arrange
+        // The region lookup delivers the category in both cases.
+        const string rootAnswer =
+            """{"data":{"brands":[],"stores":[{"id":"1"}],"regions":[{"id":"1"}]}}""";
+        var lookups = new List<string>();
+        var executor = await CreateDependentLookupsExecutorAsync(
+            rootAnswer,
+            lookups,
+            (context, node, _) =>
+            {
+                if (skipRegionLookup)
+                {
+                    TrackSkippedLookup(context, node, "Region");
+                }
+            });
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            DependentLookupsQuery,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(expectedLookups, string.Join(", ", lookups.Order(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_ReportOnlyMissingResult_When_ContextGroupsExceedRentedLength()
+    {
+        // arrange
+        // The lookup is one operation, for which the pool rents 16 entries. Every user has a
+        // currency of its own, so the lookup sends 17 requests.
+        const int userCount = 17;
+        const string users =
+            """
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+            type Query {
+              users: [User!]!
+            }
+
+            type User @key(fields: "id") {
+              id: ID!
+              currencyCode: String!
+              transactions: [Transaction!]!
+              pending: [Transaction!]!
+            }
+
+            type Transaction @key(fields: "id") {
+              id: ID!
+            }
+            """;
+        const string amounts =
+            """
+            extend schema
+              @link(
+                url: "https://specs.apollo.dev/federation/v2.8"
+                import: ["@key", "@external", "@context", "@fromContext"]
+              )
+
+            type User @key(fields: "id") @context(name: "userContext") {
+              id: ID!
+              currencyCode: String! @external
+            }
+
+            type Transaction @key(fields: "id") {
+              id: ID!
+              amount(currencyCode: String @fromContext(field: "$userContext { currencyCode }")): Int
+            }
+            """;
+        var userAnswers = Enumerable.Range(1, userCount).Select(
+            i => $$$"""
+                {
+                  "id": "{{{i}}}",
+                  "currencyCode": "{{{i}}}",
+                  "transactions": [{ "id": "{{{i}}}" }],
+                  "pending": []
+                }
+                """);
+        var rootAnswer = $$$"""{"data":{"users":[{{{string.Join(',', userAnswers)}}}]}}""";
+        var requestCount = 0;
+        var executor = await CreateExecutorAsync(
+            [users, amounts],
+            _ => Json(rootAnswer),
+            body => AnswerLookups(
+                body,
+                variables =>
+                {
+                    requestCount++;
+                    var currency = GetContextValue(variables);
+                    return currency is "17" ? null : $$"""{"amount":{{currency}}}""";
+                }),
+            []);
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            "{ users { transactions { amount } pending { amount } } }",
+            TestContext.Current.CancellationToken);
+
+        // assert
+        using var document = JsonDocument.Parse(result.ToJson());
+        var receivedAmounts = document.RootElement
+            .GetProperty("data")
+            .GetProperty("users")
+            .EnumerateArray()
+            .Select(user => user.GetProperty("transactions")[0].GetProperty("amount").GetRawText());
+        Assert.Equal(userCount, requestCount);
+        Assert.Equal(
+            [.. Enumerable.Range(1, userCount - 1).Select(i => i.ToString()), "null"],
+            receivedAmounts);
+        Assert.Equal(
+            ["users[16].transactions[0].amount: Unexpected Execution Error"],
+            FormatErrors(result));
+    }
+
     private static async Task<IExecutionResult> ExecuteAsync(
         string document,
         string rootAnswer,
@@ -409,6 +613,115 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
             onLookupResult);
 
         return await executor.ExecuteAsync(document, TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// Creates a gateway for <see cref="DependentLookupsQuery"/> and adds the entity type of every
+    /// product and category lookup to <paramref name="lookups"/>. The product lookup depends on the
+    /// brand and the store lookup, the category lookup depends on the region lookup.
+    /// </summary>
+    private static Task<IRequestExecutor> CreateDependentLookupsExecutorAsync(
+        string rootAnswer,
+        List<string> lookups,
+        Action<OperationPlanContext, ExecutionNode, SourceSchemaResult>? onResultB = null)
+    {
+        const string catalog =
+            """
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+            type Query {
+              brands: [Brand!]!
+              stores: [Store!]!
+              regions: [Region!]!
+            }
+
+            type Brand @key(fields: "id") {
+              id: ID!
+            }
+
+            type Store @key(fields: "id") {
+              id: ID!
+            }
+
+            type Region @key(fields: "id") {
+              id: ID!
+            }
+
+            type Product @key(fields: "id") {
+              id: ID!
+              name: String
+            }
+
+            type Category @key(fields: "id") {
+              id: ID!
+              label: String
+            }
+            """;
+        const string relations =
+            """
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+            type Brand @key(fields: "id") {
+              id: ID!
+              featured: Product!
+            }
+
+            type Store @key(fields: "id") {
+              id: ID!
+              featured: Product!
+            }
+
+            type Region @key(fields: "id") {
+              id: ID!
+              category: Category!
+            }
+
+            type Product @key(fields: "id") {
+              id: ID!
+            }
+
+            type Category @key(fields: "id") {
+              id: ID!
+            }
+            """;
+
+        return CreateExecutorAsync(
+            [catalog, relations],
+            body => body.Contains("representations", StringComparison.Ordinal)
+                ? AnswerLookups(
+                    body,
+                    variables =>
+                    {
+                        var typeName = GetEntityTypeName(variables);
+                        lookups.Add(typeName);
+                        return typeName is "Product"
+                            ? """{"name":"Table"}"""
+                            : """{"label":"Chairs"}""";
+                    })
+                : Json(rootAnswer),
+            body => AnswerLookups(
+                body,
+                variables => GetEntityTypeName(variables) is "Region"
+                    ? """{"category":{"id":"1"}}"""
+                    : """{"featured":{"id":"1"}}"""),
+            [],
+            onResultB);
+    }
+
+    private static void TrackSkippedLookup(
+        OperationPlanContext context,
+        ExecutionNode node,
+        string entityTypeName)
+    {
+        var batchNode = Assert.IsType<ApolloOperationBatchExecutionNode>(node);
+
+        for (var i = 0; i < batchNode.Lookups.Length; i++)
+        {
+            if (batchNode.Lookups[i].EntityTypeName == entityTypeName)
+            {
+                context.TrackSkippedDefinition(batchNode, batchNode.Operations[i]);
+            }
+        }
     }
 
     private static async Task<IRequestExecutor> CreateExecutorAsync(
@@ -440,6 +753,56 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
 
     private static StringContent Json(string answer)
         => new(answer, Encoding.UTF8, "application/json");
+
+    /// <summary>
+    /// Answers every lookup of a request with one entity per representation. A lookup for which
+    /// <paramref name="getEntity"/> returns <c>null</c> gets no result.
+    /// </summary>
+    private static StringContent AnswerLookups(string body, Func<JsonElement, string?> getEntity)
+    {
+        using var document = JsonDocument.Parse(body);
+
+        if (document.RootElement.ValueKind is not JsonValueKind.Array)
+        {
+            return Json($$"""{"data":{{FormatEntities(document.RootElement, getEntity)}}}""");
+        }
+
+        var results = new StringBuilder();
+        var requestIndex = 0;
+
+        foreach (var request in document.RootElement.EnumerateArray())
+        {
+            if (FormatEntities(request, getEntity) is { } data)
+            {
+                results
+                    .Append($$"""{"requestIndex":{{requestIndex}},"data":{{data}}}""")
+                    .Append('\n');
+            }
+
+            requestIndex++;
+        }
+
+        return new StringContent(results.ToString(), Encoding.UTF8, "application/jsonl");
+    }
+
+    private static string? FormatEntities(JsonElement request, Func<JsonElement, string?> getEntity)
+    {
+        var variables = request.GetProperty("variables");
+
+        if (getEntity(variables) is not { } entity)
+        {
+            return null;
+        }
+
+        var count = variables.GetProperty("representations").GetArrayLength();
+        return $$"""{"_entities":[{{string.Join(',', Enumerable.Repeat(entity, count))}}]}""";
+    }
+
+    private static string GetEntityTypeName(JsonElement variables)
+        => variables.GetProperty("representations")[0].GetProperty("__typename").GetString()!;
+
+    private static string GetContextValue(JsonElement variables)
+        => variables.EnumerateObject().Single(t => t.Name != "representations").Value.GetString()!;
 
     private static IEnumerable<string> FormatErrors(IExecutionResult result)
         => result.ExpectOperationResult().Errors

@@ -17,5 +17,26 @@ internal sealed record EventMessageResult(
 {
     public TimeSpan Duration => Stopwatch.GetElapsedTime(StartTimestamp, EndTimestamp);
 
+    /// <summary>
+    /// Creates the result with which the subscription node completes for this event.
+    /// </summary>
+    /// <param name="collectTelemetry">
+    /// Defines whether the result carries the telemetry of the event.
+    /// </param>
+    public ExecutionNodeResult ToNodeResult(bool collectTelemetry)
+        => new(
+            Id,
+            Status,
+            DependentsToExecute,
+            SkippedDefinitions: default,
+            collectTelemetry
+                ? new ExecutionNodeTelemetry
+                {
+                    Activity = Activity,
+                    Duration = Duration,
+                    VariableValueSets = VariableValueSets
+                }
+                : null);
+
     public void Dispose() => Scope.Dispose();
 }

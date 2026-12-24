@@ -1211,15 +1211,7 @@ internal static partial class OperationPlanExecutor
 
                         executionState.FillBacklog(plan);
                         executionState.EnqueueForCompletion(
-                            new ExecutionNodeResult(
-                                subscriptionNode.Id,
-                                eventArgs.Activity,
-                                eventArgs.Status,
-                                eventArgs.Duration,
-                                Exception: null,
-                                DependentsToExecute: eventArgs.DependentsToExecute,
-                                SkippedDefinitions: [],
-                                VariableValueSets: eventArgs.VariableValueSets));
+                            eventArgs.ToNodeResult(context.CollectTelemetry));
 
                         while (!eventToken.IsCancellationRequested && executionState.IsProcessing())
                         {

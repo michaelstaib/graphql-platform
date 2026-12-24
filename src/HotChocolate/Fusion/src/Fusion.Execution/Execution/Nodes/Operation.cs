@@ -325,6 +325,11 @@ public sealed class Operation : IOperation
     /// </summary>
     public ConditionFlags CreateIncludeConditionFlags(IVariableValueCollection variables)
     {
+        if (_includeConditions.Count == 0)
+        {
+            return default;
+        }
+
         var overflow = HasWideIncludeFlags
             ? new ulong[(_includeConditions.Count - 1) >> 6]
             : null;
@@ -356,6 +361,11 @@ public sealed class Operation : IOperation
     /// </summary>
     public ConditionFlags CreateDeferConditionFlags(IVariableValueCollection variables)
     {
+        if (_deferConditions.Count == 0)
+        {
+            return default;
+        }
+
         var overflow = HasWideDeferFlags
             ? new ulong[(_deferConditions.Count - 1) >> 6]
             : null;
