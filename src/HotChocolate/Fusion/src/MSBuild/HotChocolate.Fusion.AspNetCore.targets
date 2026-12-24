@@ -12,14 +12,26 @@
   </ItemGroup>
 
   <!--
-    Linux: keeps the type data of the gateway in the executable, so that only the parts in use are read into memory.
-    By default the Native AOT compiler packs this data and unpacks all of it into memory at startup. The data holds
-    addresses, which a program loaded at a random address would have to correct at startup, so the gateway is linked
-    for a fixed load address.
-    HotChocolateFusionTypeDataInFile: enable|disable
+    On Linux, enable keeps the type data of the gateway unpacked in the executable and links it for
+    a fixed load address. On linux-x64, relocate keeps the type data unpacked too, but leaves the
+    load address setting as it is and packs the relative relocations, which requires glibc 2.36 or
+    later at run time.
+    HotChocolateFusionTypeDataInFile: enable|relocate|disable
   -->
   <PropertyGroup Condition="'$(PublishAot)' == 'true' AND '$(HotChocolateFusionTypeDataInFile)' == 'enable' AND '$(RuntimeIdentifier)' != '' AND $(RuntimeIdentifier.StartsWith('linux'))">
     <IlcDehydrate>false</IlcDehydrate>
     <PositionIndependentExecutable>false</PositionIndependentExecutable>
   </PropertyGroup>
+  <PropertyGroup
+    Condition="'$(PublishAot)' == 'true'
+      AND '$(HotChocolateFusionTypeDataInFile)' == 'relocate'
+      AND '$(RuntimeIdentifier)' == 'linux-x64'">
+    <IlcDehydrate>false</IlcDehydrate>
+  </PropertyGroup>
+  <ItemGroup
+    Condition="'$(PublishAot)' == 'true'
+      AND '$(HotChocolateFusionTypeDataInFile)' == 'relocate'
+      AND '$(RuntimeIdentifier)' == 'linux-x64'">
+    <LinkerArg Include="-Wl,-z,pack-relative-relocs" />
+  </ItemGroup>
 </Project>
