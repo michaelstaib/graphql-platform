@@ -1,7 +1,10 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Text.Json;
 using HotChocolate.Buffers;
 
@@ -22,6 +25,10 @@ public sealed partial class SourceResultDocument
 
     // The number of white space bytes checked one at a time before the vectorized search.
     private const int ScalarWhiteSpaceScanLength = 4;
+
+    // The number of bytes of a number that a run of expected fields reads at most. A longer
+    // number is read by ReadNumber, so only these bytes are read twice.
+    private const int ShortNumberScanLength = 32;
 
     // The result of a string read that reaches the end of the window before the closing quote.
     private const int IncompleteString = -1;
@@ -138,17 +145,9 @@ public sealed partial class SourceResultDocument
         where TShape : struct, IShapeMode
     {
         Span<Container> containers = stackalloc Container[MaxSourceDepth];
-        var containerIsArrayBits = 0UL;
-        var containerHasComplexBits = 0UL;
         var stackIndex = 0;
 
-        // With an expected shape every open container tracks the shape node of its object (or of
-        // the objects of its elements) and the position of the next expected field inside
-        // Container. An object that had a property other than the expected one is marked in
-        // containerMismatchBits, an object that had an unexpected property in
-        // containerUnknownNameBits. pendingShape is the shape node of the value that is read next.
-        var containerMismatchBits = 0UL;
-        var containerUnknownNameBits = 0UL;
+        // The shape node of the value that is read next.
         var pendingShape = SourceResultShape.NoNode;
         scoped ReadOnlySpan<SourceResultShape.Node> shapeNodes = default;
         scoped ReadOnlySpan<SourceResultShape.Field> shapeFields = default;
@@ -228,24 +227,14 @@ ReadValue:
                     // The new container is a complex child of its parent.
                     if (stackIndex > 0)
                     {
-                        containerHasComplexBits |= 1UL << (stackIndex - 1);
+                        containers[stackIndex - 1].HasComplexChildren = true;
                     }
 
                     containers[stackIndex] = new Container(
                         rowWriter.Reserve(ref metaDb),
                         location,
-                        TShape.HasShape ? pendingShape : SourceResultShape.NoNode);
-                    containerHasComplexBits &= ~(1UL << stackIndex);
-
-                    if (TShape.HasShape)
-                    {
-                        containerMismatchBits &= ~(1UL << stackIndex);
-                        containerUnknownNameBits &= ~(1UL << stackIndex);
-                    }
-
-                    containerIsArrayBits = data[position] == (byte)'['
-                        ? containerIsArrayBits | (1UL << stackIndex)
-                        : containerIsArrayBits & ~(1UL << stackIndex);
+                        TShape.HasShape ? pendingShape : SourceResultShape.NoNode,
+                        isArray: data[position] == (byte)'[');
                     stackIndex++;
                     position++;
                     goto ContainerStart;
@@ -405,7 +394,7 @@ ContainerStart:
                 goto NextWindow;
             }
 
-            isArray = (containerIsArrayBits & (1UL << (stackIndex - 1))) != 0;
+            isArray = containers[stackIndex - 1].IsArray;
 
             if (data[position] == (isArray ? (byte)']' : (byte)'}'))
             {
@@ -465,7 +454,7 @@ AfterValue:
                 goto AfterComma;
             }
 
-            isArray = (containerIsArrayBits & (1UL << (stackIndex - 1))) != 0;
+            isArray = containers[stackIndex - 1].IsArray;
 
             if (data[position] != (isArray ? (byte)']' : (byte)'}'))
             {
@@ -475,7 +464,7 @@ AfterValue:
 EndContainer:
             stackIndex--;
             ref var closing = ref containers[stackIndex];
-            isArray = (containerIsArrayBits & (1UL << stackIndex)) != 0;
+            isArray = closing.IsArray;
             shapeNode = SourceResultShape.NoNode;
 
             // An object that had exactly the expected fields in the expected order is identified as
@@ -483,7 +472,7 @@ EndContainer:
             if (TShape.HasShape
                 && !isArray
                 && closing.ShapeNode >= 0
-                && (containerMismatchBits & (1UL << stackIndex)) == 0)
+                && !closing.HasMismatch)
             {
                 ref readonly var closedNode = ref shapeNodes[closing.ShapeNode];
 
@@ -501,7 +490,7 @@ EndContainer:
                 closing.StartLocation,
                 MapLocation(position, singleChunk, ref locationChunk, ref locationChunkStart, ref locationChunkEnd),
                 closing.ChildCount,
-                (containerHasComplexBits & (1UL << stackIndex)) != 0,
+                closing.HasComplexChildren,
                 shapeNode);
             position++;
 
@@ -528,7 +517,7 @@ AfterComma:
                 goto NextWindow;
             }
 
-            if ((containerIsArrayBits & (1UL << (stackIndex - 1))) != 0)
+            if (containers[stackIndex - 1].IsArray)
             {
                 ref var arrayContainer = ref containers[stackIndex - 1];
                 arrayContainer.ChildCount++;
@@ -557,10 +546,54 @@ ReadPropertyName:
 
                     if (shape!.StartsWithNameToken(data, position, in expectedField))
                     {
+                        location = MapLocation(
+                            position,
+                            singleChunk,
+                            ref locationChunk,
+                            ref locationChunkStart,
+                            ref locationChunkEnd);
+
+                        if (objectContainer.HasOnlyExpectedFields && rowWriter.FreeRows >= 2)
+                        {
+                            // A run reads the bytes of one data chunk, whose locations all have
+                            // the same distance to their positions.
+                            var chunkData = singleChunk
+                                ? data
+                                : data[..Math.Min(data.Length, locationChunkEnd)];
+
+                            if (chunkData.Length - position >= expectedField.MinMatchLength)
+                            {
+                                var locationOffset = location - position;
+
+                                // The array of element documents counts towards the depth limit.
+                                ReadExpectedFields(
+                                    chunkData,
+                                    position,
+                                    locationOffset,
+                                    shape,
+                                    TDocuments.IsArrayOfElements
+                                        ? containers[..(MaxSourceDepth - 1)]
+                                        : containers,
+                                    stackIndex,
+                                    rowWriter,
+                                    out var run);
+                                rowWriter.Advance(ref metaDb, run.RowCount);
+                                position = run.Position;
+                                stackIndex = run.StackIndex;
+                                pendingShape = run.PendingShape;
+                                stringStart = offset + run.StringStart;
+                                stringLocation = run.StringStart + locationOffset;
+                                stringIsPropertyName = false;
+                                stringEscaped = false;
+                                resumeStep = run.NextStep;
+                                goto Resume;
+                            }
+                        }
+
                         rowWriter.Append(
                             ref metaDb,
                             JsonTokenType.PropertyName,
-                            MapLocation(position, singleChunk, ref locationChunk, ref locationChunkStart, ref locationChunkEnd),
+                            location,
                             expectedField.TokenLength - 1,
                             numberOfRows: 1,
                             hasComplexChildren: false);
@@ -616,9 +649,8 @@ ReadPropertyName:
                         objectContainer.ShapeNode,
                         escaped ? default : data[position..end],
                         ref objectContainer.NextField,
-                        ref containerMismatchBits,
-                        ref containerUnknownNameBits,
-                        stackIndex - 1);
+                        ref objectContainer.HasMismatch,
+                        ref objectContainer.HasUnknownName);
             }
 
             position = end;
@@ -701,9 +733,8 @@ ContinueString:
                     resumedObjectContainer.ShapeNode,
                     default,
                     ref resumedObjectContainer.NextField,
-                    ref containerMismatchBits,
-                    ref containerUnknownNameBits,
-                    stackIndex - 1);
+                    ref resumedObjectContainer.HasMismatch,
+                    ref resumedObjectContainer.HasUnknownName);
             }
 
             goto AfterPropertyName;
@@ -836,6 +867,7 @@ NextWindow:
                 }
             }
 
+Resume:
             switch (resumeStep)
             {
                 case ResumeStep.Value:
@@ -864,6 +896,395 @@ NextWindow:
                 windows.ReturnStitch();
             }
         }
+    }
+
+    /// <summary>
+    /// Reads the expected fields of the innermost open object from <paramref name="position"/> on,
+    /// with their values and the containers that open and close behind them, up to the first token
+    /// that <see cref="ParseJson{TMode, TDocuments, TShape}"/> has to read.
+    /// </summary>
+    /// <param name="data">
+    /// The bytes of the window that lie in the data chunk of the position.
+    /// </param>
+    /// <param name="position">
+    /// The position of the name token of the next expected field of the object, which lies in
+    /// <paramref name="data"/> with the bytes that its comparison reads.
+    /// </param>
+    /// <param name="locationOffset">
+    /// The distance from a position to its packed data location.
+    /// </param>
+    /// <param name="shape">The expected shape of the input.</param>
+    /// <param name="containers">
+    /// The containers up to the maximum depth. The innermost open one is an object that has only
+    /// expected fields so far.
+    /// </param>
+    /// <param name="stackIndex">The number of open containers.</param>
+    /// <param name="rowWriter">
+    /// The writer whose next rows the run fills. Its current chunk takes at least two more rows.
+    /// </param>
+    /// <param name="run">The end of the run, where the parser continues.</param>
+    private static void ReadExpectedFields(
+        ReadOnlySpan<byte> data,
+        int position,
+        int locationOffset,
+        SourceResultShape shape,
+        Span<Container> containers,
+        int stackIndex,
+        MetaDb.RowWriter rowWriter,
+        out ExpectedFieldsRun run)
+    {
+        // The loop keeps its state in registers, so it calls only methods that are inlined.
+        var nodes = shape.Nodes;
+        var fields = shape.Fields;
+
+        Debug.Assert(rowWriter.FreeRows >= 2, "The chunk must take the rows of one property.");
+
+        // The next row and its cursor move together. Every step that writes rows starts at
+        // lastStart or before it and writes at most two.
+        ref var nextRow = ref rowWriter.NextRow;
+        ref var lastStart = ref Unsafe.Add(ref nextRow, (rowWriter.FreeRows - 2) * DbRow.Size);
+        var nextCursor = rowWriter.NextRowCursor;
+
+        ref var firstContainer = ref containers[0];
+        ref var lastContainer = ref containers[^1];
+
+        // The child count of the innermost container is also its next expected field.
+        ref var container = ref containers[stackIndex - 1];
+        ref readonly var node = ref nodes[container.ShapeNode];
+        var childCount = container.ChildCount;
+        ref readonly var field = ref fields[node.FirstField + childCount];
+        var stringStart = 0;
+        int pendingShape;
+        ResumeStep nextStep;
+        byte current;
+        int end;
+
+        // The caller has compared the first name of the run.
+        Debug.Assert(
+            data.Length - position >= field.MinMatchLength
+                && field.IsNameTokenAt(
+                    ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position)),
+            "The run must start with the name token of the next expected field.");
+        goto WriteName;
+
+ReadName:
+        if (Unsafe.IsAddressGreaterThan(ref nextRow, ref lastStart)
+            || (uint)childCount >= (uint)node.FieldCount)
+        {
+            goto UnmatchedName;
+        }
+
+        field = ref fields[node.FirstField + childCount];
+
+        if (data.Length - position < field.MinMatchLength
+            || !field.IsNameTokenAt(ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position)))
+        {
+            goto UnmatchedName;
+        }
+
+WriteName:
+        DbRow.Write(
+            ref nextRow,
+            JsonTokenType.PropertyName,
+            position + locationOffset,
+            field.TokenLength - 1,
+            numberOfRows: 1,
+            hasComplexChildren: false);
+        nextRow = ref Unsafe.Add(ref nextRow, DbRow.Size);
+        nextCursor++;
+        position += field.TokenLength;
+        pendingShape = field.Child;
+        childCount++;
+
+ReadValue:
+        if ((uint)position >= (uint)data.Length)
+        {
+            nextStep = ResumeStep.Value;
+            goto Stop;
+        }
+
+        current = data[position];
+
+        if (current == (byte)'"')
+        {
+            var closingQuote = SkipPlainStringBytes(data, position + 1);
+
+            // The scan stops before an escape sequence, a control character or the end of the
+            // data, where ParseJson reads the rest of the string.
+            if ((uint)closingQuote >= (uint)data.Length || data[closingQuote] != (byte)'"')
+            {
+                stringStart = position;
+                position = closingQuote;
+                nextStep = ResumeStep.StringRemainder;
+                goto Stop;
+            }
+
+            DbRow.Write(
+                ref nextRow,
+                JsonTokenType.String,
+                position + locationOffset,
+                closingQuote + 1 - position,
+                numberOfRows: 1,
+                hasComplexChildren: false);
+            nextRow = ref Unsafe.Add(ref nextRow, DbRow.Size);
+            nextCursor++;
+            position = closingQuote + 1;
+            goto AfterValue;
+        }
+
+        if (current is (byte)'{' or (byte)'[')
+        {
+            var isArray = current == (byte)'[';
+
+            // ParseJson rejects a container beyond the maximum depth, and reads an object that
+            // has no expected shape.
+            if (Unsafe.AreSame(ref container, ref lastContainer) || (!isArray && pendingShape < 0))
+            {
+                nextStep = ResumeStep.Value;
+                goto Stop;
+            }
+
+            container.HasComplexChildren = true;
+            container.ChildCount = childCount;
+            container.NextField = childCount;
+
+            container = ref Unsafe.Add(ref container, 1);
+            container = new Container(
+                Cursor.FromValue(nextCursor),
+                position + locationOffset,
+                pendingShape,
+                isArray);
+            childCount = 0;
+            nextRow = ref Unsafe.Add(ref nextRow, DbRow.Size);
+            nextCursor++;
+            position++;
+
+            if (!isArray)
+            {
+                node = ref nodes[pendingShape];
+                goto ReadName;
+            }
+
+            position = SkipWhiteSpaceBytes(data, position);
+
+            if ((uint)position >= (uint)data.Length)
+            {
+                nextStep = ResumeStep.ContainerStart;
+                goto Stop;
+            }
+
+            if (data[position] == (byte)']')
+            {
+                goto CloseContainer;
+            }
+
+            goto ReadElement;
+        }
+
+        JsonTokenType tokenType;
+
+        // Five bytes are readable, the length of the longest literal.
+        var literal = BitConverter.IsLittleEndian && data.Length - position > sizeof(uint)
+            ? Unsafe.ReadUnaligned<uint>(
+                ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position))
+            : 0;
+
+        if (literal == 0x65757274u)
+        {
+            tokenType = JsonTokenType.True;
+            end = position + 4;
+        }
+        else if (literal == 0x6C6C756Eu)
+        {
+            tokenType = JsonTokenType.Null;
+            end = position + 4;
+        }
+        else if (literal == 0x736C6166u && data[position + 4] == (byte)'e')
+        {
+            tokenType = JsonTokenType.False;
+            end = position + 5;
+        }
+        else
+        {
+            tokenType = JsonTokenType.Number;
+            end = ReadShortNumber(data, position);
+
+            if (end < 0)
+            {
+                end = SkipWhiteSpaceBytes(data, position);
+
+                if (end != position)
+                {
+                    position = end;
+                    goto ReadValue;
+                }
+
+                nextStep = ResumeStep.Value;
+                goto Stop;
+            }
+        }
+
+        DbRow.Write(
+            ref nextRow,
+            tokenType,
+            position + locationOffset,
+            end - position,
+            numberOfRows: 1,
+            hasComplexChildren: false);
+        nextRow = ref Unsafe.Add(ref nextRow, DbRow.Size);
+        nextCursor++;
+        position = end;
+
+AfterValue:
+        if ((uint)position >= (uint)data.Length)
+        {
+            nextStep = ResumeStep.AfterValue;
+            goto Stop;
+        }
+
+        current = data[position];
+
+        if (current == (byte)',')
+        {
+            position++;
+
+            if (container.IsArray)
+            {
+                goto ReadElement;
+            }
+
+            goto ReadName;
+        }
+
+        if (current != (container.IsArray ? (byte)']' : (byte)'}'))
+        {
+            end = SkipWhiteSpaceBytes(data, position);
+
+            if (end != position)
+            {
+                position = end;
+                goto AfterValue;
+            }
+
+            nextStep = ResumeStep.AfterValue;
+            goto Stop;
+        }
+
+CloseContainer:
+        if (Unsafe.AreSame(ref container, ref firstContainer)
+            || Unsafe.IsAddressGreaterThan(ref nextRow, ref lastStart)
+            || ((container.Start.Value ^ nextCursor) >> Cursor.ChunkShift) != 0)
+        {
+            // ParseJson closes the root and a container that starts in another row chunk.
+            nextStep = ResumeStep.AfterValue;
+            goto Stop;
+        }
+
+        var numberOfRows = (int)(nextCursor - container.Start.Value) + 1;
+
+        // The container can start before the first row of the run.
+        ref var startRow = ref Unsafe.Subtract(ref nextRow, (numberOfRows - 1) * DbRow.Size);
+
+        if (container.IsArray)
+        {
+            DbRow.Write(
+                ref startRow,
+                JsonTokenType.StartArray,
+                container.StartLocation,
+                childCount,
+                numberOfRows,
+                container.HasComplexChildren);
+            DbRow.Write(
+                ref nextRow,
+                JsonTokenType.EndArray,
+                position + locationOffset,
+                childCount,
+                numberOfRows,
+                hasComplexChildren: false);
+        }
+        else
+        {
+            var isIdentified = node.IsIdentified && childCount == node.FieldCount;
+
+            DbRow.Write(
+                ref startRow,
+                JsonTokenType.StartObject,
+                container.StartLocation,
+                childCount,
+                numberOfRows,
+                container.HasComplexChildren);
+            DbRow.Write(
+                ref nextRow,
+                JsonTokenType.EndObject,
+                position + locationOffset,
+                isIdentified ? container.ShapeNode : 0,
+                numberOfRows,
+                hasComplexChildren: isIdentified);
+        }
+
+        nextRow = ref Unsafe.Add(ref nextRow, DbRow.Size);
+        nextCursor++;
+        position++;
+        container = ref Unsafe.Subtract(ref container, 1);
+        childCount = container.ChildCount;
+
+        if (!container.IsArray)
+        {
+            // The counts of an object with unexpected properties stay as ParseJson left them.
+            if (!container.HasOnlyExpectedFields)
+            {
+                nextStep = ResumeStep.AfterValue;
+                goto End;
+            }
+
+            node = ref nodes[container.ShapeNode];
+        }
+
+        goto AfterValue;
+
+UnmatchedName:
+        end = SkipWhiteSpaceBytes(data, position);
+
+        if (end != position)
+        {
+            position = end;
+            goto ReadName;
+        }
+
+        // Only the first name can be replaced by the end of an empty object.
+        if (childCount == 0 && (uint)position < (uint)data.Length && data[position] == (byte)'}')
+        {
+            goto CloseContainer;
+        }
+
+        nextStep = childCount == 0 ? ResumeStep.ContainerStart : ResumeStep.AfterComma;
+        goto Stop;
+
+ReadElement:
+        if (Unsafe.IsAddressGreaterThan(ref nextRow, ref lastStart))
+        {
+            // The first element of an array is known to exist, so it resumes like a later one.
+            nextStep = ResumeStep.AfterComma;
+            goto Stop;
+        }
+
+        childCount++;
+        pendingShape = container.ShapeNode;
+        goto ReadValue;
+
+Stop:
+        container.ChildCount = childCount;
+        container.NextField = childCount;
+
+End:
+        var containerOffset = (int)Unsafe.ByteOffset(ref firstContainer, ref container);
+        run = new ExpectedFieldsRun(
+            nextStep,
+            position,
+            (containerOffset / Unsafe.SizeOf<Container>()) + 1,
+            pendingShape,
+            (int)(nextCursor - rowWriter.NextRowCursor),
+            stringStart);
     }
 
     /// <summary>
@@ -941,6 +1362,40 @@ NextWindow:
         return index == -1 ? data.Length : position + index;
     }
 
+    // Skips white space without a call, for ReadExpectedFields.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SkipWhiteSpaceBytes(ReadOnlySpan<byte> data, int position)
+    {
+        if ((uint)position < (uint)data.Length && data[position] > (byte)' ')
+        {
+            return position;
+        }
+
+        while (data.Length - position >= Vector128<byte>.Count)
+        {
+            var block = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(data), (nuint)position);
+            var whiteSpace = Vector128.Equals(block, Vector128.Create((byte)' '))
+                | Vector128.Equals(block, Vector128.Create((byte)'\n'))
+                | Vector128.Equals(block, Vector128.Create((byte)'\r'))
+                | Vector128.Equals(block, Vector128.Create((byte)'\t'));
+            var otherBits = (~whiteSpace).ExtractMostSignificantBits();
+
+            if (otherBits != 0)
+            {
+                return position + BitOperations.TrailingZeroCount(otherBits);
+            }
+
+            position += Vector128<byte>.Count;
+        }
+
+        while ((uint)position < (uint)data.Length && IsWhiteSpace(data[position]))
+        {
+            position++;
+        }
+
+        return position;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsWhiteSpace(byte value)
         => value is (byte)' ' or (byte)'\n' or (byte)'\r' or (byte)'\t';
@@ -975,6 +1430,82 @@ NextWindow:
         }
 
         return ReadStringRemainder(data, position, offset);
+    }
+
+    /// <summary>
+    /// Skips the bytes of a string from <paramref name="position"/> on that are not a quote, a
+    /// backslash or a control character. The returned position can lie before other bytes of the
+    /// string when less than one vector of <paramref name="data"/> is left.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SkipPlainStringBytes(ReadOnlySpan<byte> data, int position)
+    {
+        const int blockSize = 16;
+
+        while (data.Length - position >= blockSize)
+        {
+            ref var next = ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position);
+            var stopBits = GetStringStops(ref next, 0).ExtractMostSignificantBits();
+
+            if (stopBits != 0)
+            {
+                return position + BitOperations.TrailingZeroCount(stopBits);
+            }
+
+            position += blockSize;
+
+            // A string that does not end in its first block is mostly long.
+            while (data.Length - position >= 4 * blockSize)
+            {
+                next = ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position);
+
+                var stops0 = GetStringStops(ref next, 0);
+                var stops1 = GetStringStops(ref next, blockSize);
+                var stops2 = GetStringStops(ref next, 2 * blockSize);
+                var stops3 = GetStringStops(ref next, 3 * blockSize);
+
+                if ((stops0 | stops1 | stops2 | stops3).ExtractMostSignificantBits() != 0)
+                {
+                    var low = stops0.ExtractMostSignificantBits()
+                        | (stops1.ExtractMostSignificantBits() << blockSize);
+                    var high = stops2.ExtractMostSignificantBits()
+                        | (stops3.ExtractMostSignificantBits() << blockSize);
+
+                    return position
+                        + BitOperations.TrailingZeroCount(low | ((ulong)high << (2 * blockSize)));
+                }
+
+                position += 4 * blockSize;
+            }
+        }
+
+        return position;
+    }
+
+    /// <summary>
+    /// Marks the quotes, backslashes and control characters in the 16 bytes at
+    /// <paramref name="offset"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> GetStringStops(ref byte source, nuint offset)
+    {
+        var block = Vector128.LoadUnsafe(ref source, offset);
+
+        if (Ssse3.IsSupported)
+        {
+            // Clamp controls to 0x1F, then each stop byte has a distinct low nibble.
+            // Shuffle returns zero for non-ASCII bytes, which cannot match the clamped bytes.
+            var candidates = Vector128.Create(
+                0, 0, (byte)'"', 0, 0, 0, 0, 0,
+                0, 0, 0, 0, (byte)'\\', 0, 0, 0x1F);
+            var clamped = Vector128.Max(block, Vector128.Create((byte)0x1F));
+
+            return Vector128.Equals(clamped, Ssse3.Shuffle(candidates, clamped));
+        }
+
+        return Vector128.Equals(block, Vector128.Create((byte)'"'))
+            | Vector128.Equals(block, Vector128.Create((byte)'\\'))
+            | Vector128.Equals(Vector128.Min(block, Vector128.Create((byte)0x1F)), block);
     }
 
     /// <summary>
@@ -1257,6 +1788,66 @@ NextWindow:
     }
 
     /// <summary>
+    /// Reads the number that starts at <paramref name="start"/> and returns the position after it,
+    /// or -1 when it is not a valid number that is followed by a delimiter within the first
+    /// <see cref="ShortNumberScanLength"/> bytes from <paramref name="start"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReadShortNumber(ReadOnlySpan<byte> data, int start)
+    {
+        var number = MemoryMarshal.CreateReadOnlySpan(
+            ref MemoryMarshal.GetReference(data),
+            start + Math.Min(data.Length - start, ShortNumberScanLength));
+        var integer = data[start] == (byte)'-' ? start + 1 : start;
+        var position = SkipDigits(number, integer);
+
+        if (position == integer || (position > integer + 1 && data[integer] == (byte)'0'))
+        {
+            return -1;
+        }
+
+        if ((uint)position < (uint)number.Length && number[position] == (byte)'.')
+        {
+            var fraction = position + 1;
+            position = SkipDigits(number, fraction);
+
+            if (position == fraction)
+            {
+                return -1;
+            }
+        }
+
+        if ((uint)position >= (uint)number.Length)
+        {
+            return -1;
+        }
+
+        if (number[position] is (byte)',' or (byte)'}' or (byte)']')
+        {
+            return position;
+        }
+
+        if ((number[position] | 0x20) == (byte)'e')
+        {
+            var exponent = position + 1;
+
+            if ((uint)exponent < (uint)number.Length && number[exponent] is (byte)'+' or (byte)'-')
+            {
+                exponent++;
+            }
+
+            position = SkipDigits(number, exponent);
+
+            if (position == exponent || (uint)position >= (uint)number.Length)
+            {
+                return -1;
+            }
+        }
+
+        return IsNumberDelimiter(number[position]) ? position : -1;
+    }
+
+    /// <summary>
     /// Reads the number that starts at <paramref name="start"/> and ends with the input, and returns
     /// the end of <paramref name="data"/>.
     /// </summary>
@@ -1321,7 +1912,7 @@ NextWindow:
     }
 
     /// <summary>
-    /// The step of the parser that continues in the next window.
+    /// The step of the parser that continues in the next window or after a run of expected fields.
     /// </summary>
     private enum ResumeStep
     {
@@ -1450,7 +2041,7 @@ NextWindow:
     /// <summary>
     /// An open container of the parser.
     /// </summary>
-    private struct Container(Cursor start, int startLocation, int shapeNode)
+    private struct Container(Cursor start, int startLocation, int shapeNode, bool isArray)
     {
         public readonly Cursor Start = start;
 
@@ -1458,9 +2049,78 @@ NextWindow:
 
         public int ChildCount;
 
-        public int ShapeNode = shapeNode;
+        /// <summary>
+        /// The shape node of the object or of the objects in the array.
+        /// </summary>
+        public readonly int ShapeNode = shapeNode;
 
+        /// <summary>
+        /// The position of the next expected field of an object.
+        /// </summary>
         public int NextField;
+
+        public readonly bool IsArray = isArray;
+
+        /// <summary>
+        /// Whether a child is an object or an array.
+        /// </summary>
+        public bool HasComplexChildren;
+
+        /// <summary>
+        /// Whether the object had a property other than the expected one.
+        /// </summary>
+        public bool HasMismatch;
+
+        /// <summary>
+        /// Whether the object had a property that none of its later expected fields names.
+        /// </summary>
+        public bool HasUnknownName;
+
+        /// <summary>
+        /// Whether the properties of the object so far are its first expected fields, in order.
+        /// </summary>
+        public readonly bool HasOnlyExpectedFields
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => !HasMismatch && ChildCount == NextField;
+        }
+    }
+
+    /// <summary>
+    /// The end of a run of expected fields.
+    /// </summary>
+    private readonly struct ExpectedFieldsRun(
+        ResumeStep nextStep,
+        int position,
+        int stackIndex,
+        int pendingShape,
+        int rowCount,
+        int stringStart)
+    {
+        /// <summary>
+        /// The step of the parser that continues at <see cref="Position"/>.
+        /// </summary>
+        public readonly ResumeStep NextStep = nextStep;
+
+        public readonly int Position = position;
+
+        public readonly int StackIndex = stackIndex;
+
+        /// <summary>
+        /// The shape node of the value that is read next.
+        /// </summary>
+        public readonly int PendingShape = pendingShape;
+
+        /// <summary>
+        /// The number of rows that the run has written.
+        /// </summary>
+        public readonly int RowCount = rowCount;
+
+        /// <summary>
+        /// The position of the string value that continues at <see cref="Position"/> when the
+        /// next step is <see cref="ResumeStep.StringRemainder"/>.
+        /// </summary>
+        public readonly int StringStart = stringStart;
     }
 
     /// <summary>
