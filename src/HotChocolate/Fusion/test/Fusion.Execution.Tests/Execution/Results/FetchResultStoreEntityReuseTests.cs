@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -788,13 +789,13 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             linked ? previous : null,
             enableLeafSharing: true);
         scenario.CreateVariableValueSets(previous, out _);
-        var formattedFooCount = scenario.CountFormattedFoos();
+        var sharingGroupCount = scenario.CountSharingGroups();
 
         // act
         var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
 
         // assert
-        Assert.Equal(2, formattedFooCount);
+        Assert.Equal(2, sharingGroupCount);
         Assert.Empty(remaining);
         Assert.Equal(2, reusedCount);
         scenario.RenderEachFoo().MatchInlineSnapshots(
@@ -1342,7 +1343,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         // assert
         Assert.Empty(remaining);
         Assert.Equal(producerCount, reusedCount);
-        Assert.Equal(producerCount, scenario.CountFormattedFoos());
+        Assert.Equal(producerCount, scenario.CountSharingGroups());
         Assert.Equal(
             $$"""{"foos":[{{bars}},{{bars}}],"bars":[{{bars}}],"others":null}""",
             scenario.RenderDocumentMinimized());
@@ -1378,7 +1379,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         scenario.CreateVariableValueSets(["key"], out _, enableLeafSharing: true);
 
         // assert
-        Assert.Equal(1, scenario.CountFormattedFoos());
+        Assert.Equal(1, scenario.CountSharingGroups());
         Assert.Equal("\"new\"", scenario.RenderFooName(1));
         Assert.Equal(isReplaced, scenario.ValueVersion != valueVersion);
     }
@@ -1644,20 +1645,37 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         }
 
         /// <summary>
-        /// Counts the elements of the <c>foos</c> that are formatted on their own. Elements that
-        /// share their formatted JSON count once.
+        /// Counts the groups of <c>foos</c> that can share one formatted JSON. An element that
+        /// shares with no other one is a group of its own.
         /// </summary>
-        public int CountFormattedFoos()
+        public int CountSharingGroups()
         {
+            var document = _store.Result;
             var canonicalValues = new HashSet<int>();
+            var unsharedCount = 0;
 
-            foreach (var foo in _store.Result.Data.GetProperty("foos").EnumerateArray())
+            foreach (var foo in document.Data.GetProperty("foos").EnumerateArray())
             {
-                var row = _store.Result._metaDb.Get(foo.Cursor);
-                canonicalValues.Add(row.SizeOrLength == 0 ? row.Location : row.SizeOrLength);
+                var reference = document._metaDb.Get(foo.Cursor);
+                var start = document._metaDb.Get(
+                    new CompositeResultDocument.Cursor(reference.Location));
+                var startBytes = MemoryMarshal.AsBytes(
+                    new ReadOnlySpan<CompositeResultDocument.DbRow>(in start));
+                var locationOrRows = MemoryMarshal.Read<int>(
+                    startBytes[CompositeResultDocument.DbRow.LocationOrRowsOffset..]);
+
+                // The formatter ignores the canonical value of an object without the bit.
+                if ((locationOrRows & CompositeResultDocument.DbRow.SharedFormattedBit) == 0)
+                {
+                    unsharedCount++;
+                    continue;
+                }
+
+                canonicalValues.Add(
+                    reference.SizeOrLength == 0 ? reference.Location : reference.SizeOrLength);
             }
 
-            return canonicalValues.Count;
+            return unsharedCount + canonicalValues.Count;
         }
 
         public int GetFirstFooSelectionId(string responseName)
