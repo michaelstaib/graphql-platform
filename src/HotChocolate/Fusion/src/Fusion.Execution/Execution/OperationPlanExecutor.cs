@@ -52,12 +52,20 @@ internal static partial class OperationPlanExecutor
             switch (operationPlan.Operation.Definition.Operation)
             {
                 case OperationType.Query:
-                    await ExecuteQueryAsync(context, operationPlan, executionCts.Token)
+                    await ExecuteQueryAsync(
+                        context,
+                        operationPlan,
+                        executionCts.Token,
+                        registerSignalReset: false)
                         .ConfigureAwait(false);
                     break;
 
                 case OperationType.Mutation:
-                    await ExecuteMutationAsync(context, operationPlan, executionCts.Token)
+                    await ExecuteMutationAsync(
+                        context,
+                        operationPlan,
+                        executionCts.Token,
+                        registerSignalReset: false)
                         .ConfigureAwait(false);
                     break;
 
@@ -987,13 +995,16 @@ internal static partial class OperationPlanExecutor
     private static async Task ExecuteQueryAsync(
         OperationPlanContext context,
         IOperationPlan plan,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool registerSignalReset = true)
     {
         var executionState = context.ExecutionState;
 
-        var cancellationRegistration = cancellationToken.Register(
-            static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
-            executionState.Signal);
+        var cancellationRegistration = registerSignalReset
+            ? cancellationToken.Register(
+                static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
+                executionState.Signal)
+            : default;
 
         try
         {
@@ -1009,22 +1020,8 @@ internal static partial class OperationPlanExecutor
 
             while (!cancellationToken.IsCancellationRequested && executionState.IsProcessing())
             {
-                while (executionState.TryDequeuePendingMerge(out var merge))
-                {
-                    executionState.ApplyMerge(context, merge);
-                }
-
-                while (executionState.TryDequeueCompletedResult(out var result))
-                {
-                    while (executionState.TryDequeuePendingMerge(out var merge))
-                    {
-                        executionState.ApplyMerge(context, merge);
-                    }
-
-                    result = executionState.ApplyPendingMergeFailure(result);
-                    var node = plan.GetNodeById(result.Id);
-                    executionState.CompleteNode(plan, node, result);
-                }
+                executionState.DrainPendingMerges(context);
+                executionState.DrainCompletedResults(context, plan);
 
                 if (!cancellationToken.IsCancellationRequested)
                 {
@@ -1051,20 +1048,26 @@ internal static partial class OperationPlanExecutor
         }
         finally
         {
-            await cancellationRegistration.DisposeAsync().ConfigureAwait(false);
+            if (registerSignalReset)
+            {
+                await cancellationRegistration.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
     private static async Task ExecuteMutationAsync(
         OperationPlanContext context,
         IOperationPlan plan,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool registerSignalReset = true)
     {
         var executionState = context.ExecutionState;
 
-        var cancellationRegistration = cancellationToken.Register(
-            static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
-            executionState.Signal);
+        var cancellationRegistration = registerSignalReset
+            ? cancellationToken.Register(
+                static state => Unsafe.As<AsyncAutoResetEvent>(state)!.TryResetToIdle(),
+                executionState.Signal)
+            : default;
 
         try
         {
@@ -1089,22 +1092,8 @@ internal static partial class OperationPlanExecutor
                 while (!cancellationToken.IsCancellationRequested
                     && executionState.HasActiveNodes())
                 {
-                    while (executionState.TryDequeuePendingMerge(out var merge))
-                    {
-                        executionState.ApplyMerge(context, merge);
-                    }
-
-                    while (executionState.TryDequeueCompletedResult(out var result))
-                    {
-                        while (executionState.TryDequeuePendingMerge(out var merge))
-                        {
-                            executionState.ApplyMerge(context, merge);
-                        }
-
-                        result = executionState.ApplyPendingMergeFailure(result);
-                        var node = plan.GetNodeById(result.Id);
-                        executionState.CompleteNode(plan, node, result);
-                    }
+                    executionState.DrainPendingMerges(context);
+                    executionState.DrainCompletedResults(context, plan);
 
                     if (!cancellationToken.IsCancellationRequested)
                     {
@@ -1138,7 +1127,10 @@ internal static partial class OperationPlanExecutor
         }
         finally
         {
-            await cancellationRegistration.DisposeAsync().ConfigureAwait(false);
+            if (registerSignalReset)
+            {
+                await cancellationRegistration.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -1231,22 +1223,8 @@ internal static partial class OperationPlanExecutor
 
                         while (!eventToken.IsCancellationRequested && executionState.IsProcessing())
                         {
-                            while (executionState.TryDequeuePendingMerge(out var merge))
-                            {
-                                executionState.ApplyMerge(context, merge);
-                            }
-
-                            while (executionState.TryDequeueCompletedResult(out var nodeResult))
-                            {
-                                while (executionState.TryDequeuePendingMerge(out var merge))
-                                {
-                                    executionState.ApplyMerge(context, merge);
-                                }
-
-                                nodeResult = executionState.ApplyPendingMergeFailure(nodeResult);
-                                var node = plan.GetNodeById(nodeResult.Id);
-                                executionState.CompleteNode(plan, node, nodeResult);
-                            }
+                            executionState.DrainPendingMerges(context);
+                            executionState.DrainCompletedResults(context, plan);
 
                             if (!eventToken.IsCancellationRequested)
                             {
@@ -1380,11 +1358,7 @@ internal static partial class OperationPlanExecutor
         // the next request that reuses this context.
         while (executionState.HasActiveNodes())
         {
-            while (executionState.TryDequeueCompletedResult(out var result))
-            {
-                var node = plan.GetNodeById(result.Id);
-                executionState.CompleteNode(plan, node, result);
-            }
+            executionState.DrainCompletedResultsWithoutMerges(plan);
 
             if (!executionState.HasActiveNodes())
             {

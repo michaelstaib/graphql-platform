@@ -11,6 +11,7 @@ using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Language;
 using HotChocolate.Fusion.Policies;
@@ -90,10 +91,14 @@ internal sealed partial class FetchResultStore : IDisposable
     private int[] _reuseTargetCursors = [];
     private int[] _reuseProducerCursors = [];
     private CompositeResultDocument.SelectionSetObject[] _reuseTargetObjects = [];
-    private int[] _reuseMatches = [];
     private bool[] _reuseProducerHits = [];
     private CompositeResultDocument.DbRow[] _reuseProducerRows = [];
     private byte[] _reuseKeys = [];
+    private EntityReuseCandidateList? _previousLookup;
+    private CompositeResultDocument? _previousLookupDocument;
+    private int _previousLookupShapeVersion;
+    private int _previousLookupValueVersion;
+    private int[] _previousTargetGroups = [];
     private int[] _leafRowOffsets = [];
     private LeafRowOffsetEntry[] _leafRowOffsetEntries = [];
     private int _leafRowOffsetEntryCount;
@@ -135,6 +140,183 @@ internal sealed partial class FetchResultStore : IDisposable
         return containsErrors
             ? AddSinglePartialResult(sourcePath, result, resultSelectionSet)
             : AddSinglePartialResultNoErrors(sourcePath, result, resultSelectionSet);
+    }
+
+    public bool AddPartialResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+
+        document.Root.TryGetProperty("data"u8, out var rootData);
+        var dataElement = GetDataElement(sourcePath, rootData, firstSegment: 0);
+
+        lock (_lock)
+        {
+            _memory.Add(document);
+
+            try
+            {
+                return SaveSafeResult(
+                    _result.Data,
+                    path,
+                    additionalPaths,
+                    dataElement,
+                    errorTrie: null,
+                    resultSelectionSet);
+            }
+            finally
+            {
+                ReturnPathSegmentsUnsafe(path, additionalPaths);
+            }
+        }
+    }
+
+    public bool AddPartialResultsNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        IDisposable documentOwner,
+        ReadOnlySpan<AliasBatchMergeItem> items,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+
+        if (items.Length == 0)
+        {
+            throw ThrowHelper.ResultsEmpty(nameof(items));
+        }
+
+        var returnDataElements = items.Length > MaxRetainedDataElementStagingLength;
+        SourceResultElement[] dataElements;
+
+        if (returnDataElements)
+        {
+            dataElements = ArrayPool<SourceResultElement>.Shared.Rent(items.Length);
+        }
+        else
+        {
+            if (_dataElementStaging.Length < items.Length)
+            {
+                _dataElementStaging = CreateDataElementStaging(items.Length);
+            }
+
+            dataElements = _dataElementStaging;
+        }
+
+        var dataElementsSpan = dataElements.AsSpan(0, items.Length);
+
+        byte[]? rentedUtf8FieldNames = null;
+        int[]? rentedUtf8FieldNameEnds = null;
+        var asciiByteCount = ComputeAsciiFieldNameBytes(sourcePath);
+
+        var utf8FieldNames = asciiByteCount == 0
+            ? default
+            : asciiByteCount <= JsonConstants.StackallocByteThreshold
+                ? stackalloc byte[JsonConstants.StackallocByteThreshold]
+                : (rentedUtf8FieldNames = s_bytePool.Rent(asciiByteCount));
+
+        var utf8FieldNameEnds = sourcePath.Length == 0
+            ? default
+            : sourcePath.Length <= MaxStackAllocPathSegments
+                ? stackalloc int[MaxStackAllocPathSegments]
+                : (rentedUtf8FieldNameEnds = s_intPool.Rent(sourcePath.Length));
+
+        if (sourcePath.Length > 0)
+        {
+            TranscodeFieldSegments(sourcePath, utf8FieldNames, utf8FieldNameEnds);
+        }
+
+        SourceResultElement documentData = default;
+        var resolvedDocumentData = false;
+
+        try
+        {
+            for (var i = 0; i < items.Length; i++)
+            {
+                var lookupData = items[i].LookupData;
+
+                if (lookupData.ValueKind is not JsonValueKind.Undefined)
+                {
+                    dataElementsSpan[i] = GetDataElement(
+                        sourcePath,
+                        utf8FieldNames,
+                        utf8FieldNameEnds,
+                        lookupData,
+                        firstSegment: 1);
+                }
+                else
+                {
+                    if (!resolvedDocumentData)
+                    {
+                        document.Root.TryGetProperty("data"u8, out documentData);
+                        resolvedDocumentData = true;
+                    }
+
+                    dataElementsSpan[i] = GetDataElement(
+                        sourcePath,
+                        utf8FieldNames,
+                        utf8FieldNameEnds,
+                        documentData,
+                        firstSegment: 0);
+                }
+            }
+
+            lock (_lock)
+            {
+                _memory.Add(documentOwner);
+
+                try
+                {
+                    var resultData = _result.Data;
+
+                    for (var i = 0; i < items.Length; i++)
+                    {
+                        ref readonly var item = ref items[i];
+
+                        if (!SaveSafeResult(
+                                resultData,
+                                item.Path,
+                                item.AdditionalPaths,
+                                dataElementsSpan[i],
+                                errorTrie: null,
+                                resultSelectionSet))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    ReturnPathSegmentsUnsafe(items);
+                }
+            }
+        }
+        finally
+        {
+            dataElementsSpan.Clear();
+
+            if (returnDataElements)
+            {
+                ArrayPool<SourceResultElement>.Shared.Return(dataElements);
+            }
+
+            if (rentedUtf8FieldNames is not null)
+            {
+                s_bytePool.Return(rentedUtf8FieldNames);
+            }
+
+            if (rentedUtf8FieldNameEnds is not null)
+            {
+                s_intPool.Return(rentedUtf8FieldNameEnds);
+            }
+        }
     }
 
     public bool AddPartialResults(
@@ -238,8 +420,7 @@ internal sealed partial class FetchResultStore : IDisposable
                                 resultSelectionSet)
                             : SaveSafeResult(
                                 resultData,
-                                result.Path,
-                                result.AdditionalPaths,
+                                result,
                                 dataElementsSpan[i],
                                 errorTriesSpan[i],
                                 resultSelectionSet);
@@ -369,8 +550,7 @@ internal sealed partial class FetchResultStore : IDisposable
 
                         if (!SaveSafeResult(
                                 resultData,
-                                result.Path,
-                                result.AdditionalPaths,
+                                result,
                                 dataElementsSpan[i],
                                 errorTrie: null,
                                 resultSelectionSet))
@@ -477,8 +657,7 @@ internal sealed partial class FetchResultStore : IDisposable
 
                 return SaveSafeResult(
                     _result.Data,
-                    result.Path,
-                    result.AdditionalPaths,
+                    result,
                     dataElement,
                     errorTrie,
                     resultSelectionSet);
@@ -526,8 +705,7 @@ internal sealed partial class FetchResultStore : IDisposable
             {
                 return SaveSafeResult(
                     _result.Data,
-                    result.Path,
-                    result.AdditionalPaths,
+                    result,
                     dataElement,
                     errorTrie: null,
                     resultSelectionSet);
@@ -786,6 +964,59 @@ AddErrors_Next:
         {
             _valueCompletion.FinalizeDeniedSelections(_result.Data, policyResult);
         }
+    }
+
+    private bool SaveSafeResult(
+        CompositeResultElement resultData,
+        SourceSchemaResult result,
+        SourceResultElement dataElement,
+        ErrorTrie? errorTrie,
+        ResultSelectionSet resultSelectionSet)
+    {
+        if (result.PathSource is not { IsCurrent: true } source
+            || !ReferenceEquals(source.Document, _result))
+        {
+            return SaveSafeResult(
+                resultData,
+                result.Path,
+                result.AdditionalPaths,
+                dataElement,
+                errorTrie,
+                resultSelectionSet);
+        }
+
+        if (resultData.IsNullOrInvalidated)
+        {
+            return false;
+        }
+
+        var primary = source.GetElement(result.PathCursor);
+        var additionalTargets = new AdditionalTargets(this, result.AdditionalPaths);
+
+        if (additionalTargets.Length > 0 && errorTrie is null && !HasPocketedErrors)
+        {
+            return SaveSafeResultWithLeafCopy(
+                resultData,
+                primary,
+                additionalTargets,
+                dataElement,
+                resultSelectionSet);
+        }
+
+        if (!SaveSafeResult(resultData, primary, dataElement, errorTrie, resultSelectionSet))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < additionalTargets.Length; i++)
+        {
+            if (!SaveSafeResult(resultData, additionalTargets, i, dataElement, errorTrie, resultSelectionSet))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private bool SaveSafeResult(
@@ -1508,8 +1739,12 @@ AddErrors_Next:
         nonNullKeys = nonNullKeys[..requiredData.Length];
 
         var result = _result;
+        var keyCount = nonNullKeys.Length;
+        var isSingleKey = HasUniformKeyCount(layouts, 1) && keyCount == 1;
+        var isShortMultiKey = !isSingleKey
+            && keyCount is >= 2 and <= ShortMultiKey.MaxKeyCount
+            && HasUniformKeyCount(layouts, keyCount);
         var producerTable = _variableDedupTable;
-        producerTable.Initialize(producers.Length);
         var producerCount = 0;
 
         // The reused field rows of the producers, fieldCount rows per producer. Every layout has
@@ -1520,6 +1755,24 @@ AddErrors_Next:
         // The keys of the producers are kept back to back at the start of the key buffer; the
         // key of a target is written after them and compared in place.
         var producerKeysLength = 0;
+
+        const int maxShortKeys = 16;
+        var producerShortKeys = isSingleKey
+            ? stackalloc ShortSingleKey[maxShortKeys]
+            : [];
+        var producerShortMultiKeys = isShortMultiKey
+            ? stackalloc ShortMultiKey[maxShortKeys]
+            : [];
+        var useShortSingleKeys = isSingleKey;
+        var useShortMultiKeys = isShortMultiKey;
+        var producerTableInitialized = false;
+        var rawLeafReader = result.CreateRawLeafValueReader();
+
+        if (!isSingleKey && !isShortMultiKey)
+        {
+            producerTable.Initialize(producers.Length);
+            producerTableInitialized = true;
+        }
 
         // Only entities that hold a leaf value for every reused field and a key that is not
         // all null can produce. The first producer of a key wins.
@@ -1562,11 +1815,145 @@ AddErrors_Next:
                     return false;
             }
 
+            if (isSingleKey)
+            {
+                if (!rawLeafReader.TryGetRawLeafValue(
+                    startCursor + layout.KeyRowOffsets[0],
+                    out var tokenType,
+                    out var value))
+                {
+                    return false;
+                }
+
+                if (tokenType is ElementTokenType.None or ElementTokenType.Null)
+                {
+                    continue;
+                }
+
+                if (useShortSingleKeys)
+                {
+                    if (value.Length <= ShortSingleKey.MaxByteLength)
+                    {
+                        var shortKey = ShortSingleKey.Create(tokenType, value);
+                        var duplicate = false;
+
+                        for (var k = 0; k < producerCount; k++)
+                        {
+                            if (producerShortKeys[k].Equals(shortKey))
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+
+                        if (duplicate)
+                        {
+                            continue;
+                        }
+
+                        if (producerCount < maxShortKeys)
+                        {
+                            producerShortKeys[producerCount++] = shortKey;
+                            continue;
+                        }
+                    }
+
+                    // Spill the accumulated short keys into the hash table.
+                    producerTable.Initialize(producers.Length);
+                    producerTableInitialized = true;
+                    SpillShortSingleKeysUnsafe(
+                        producerShortKeys[..producerCount],
+                        producerTable,
+                        ref producerKeysLength);
+                    useShortSingleKeys = false;
+                }
+
+                if (!producerTableInitialized)
+                {
+                    producerTable.Initialize(producers.Length);
+                    producerTableInitialized = true;
+                }
+
+                var singleKeyLength = WriteSingleRawKeyUnsafe(producerKeysLength, tokenType, value);
+                var singleHash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, singleKeyLength));
+
+                if (producerTable.TryGet(_reuseKeys, singleHash, producerKeysLength, singleKeyLength, out _))
+                {
+                    continue;
+                }
+
+                producerTable.Add(singleHash, producerCount++, producerKeysLength, singleKeyLength);
+                producerKeysLength += singleKeyLength;
+                continue;
+            }
+
+            if (useShortMultiKeys)
+            {
+                var status = TryReadShortMultiKey(
+                    startCursor,
+                    layout.KeyRowOffsets,
+                    nonNullKeys,
+                    ref rawLeafReader,
+                    out var shortMultiKey,
+                    out var hasNonNullMultiKey);
+
+                if (status is ShortKeyReadStatus.Unsupported)
+                {
+                    return false;
+                }
+
+                if (status is ShortKeyReadStatus.NoKey || (status is ShortKeyReadStatus.Ok && !hasNonNullMultiKey))
+                {
+                    continue;
+                }
+
+                if (status is ShortKeyReadStatus.Ok)
+                {
+                    var duplicate = false;
+
+                    for (var k = 0; k < producerCount; k++)
+                    {
+                        if (producerShortMultiKeys[k].Equals(in shortMultiKey, keyCount))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+
+                    if (duplicate)
+                    {
+                        continue;
+                    }
+
+                    if (producerCount < maxShortKeys)
+                    {
+                        producerShortMultiKeys[producerCount++] = shortMultiKey;
+                        continue;
+                    }
+                }
+
+                producerTable.Initialize(producers.Length);
+                producerTableInitialized = true;
+                SpillShortMultiKeysUnsafe(
+                    producerShortMultiKeys[..producerCount],
+                    keyCount,
+                    producerTable,
+                    ref producerKeysLength);
+                useShortMultiKeys = false;
+            }
+
+            if (!producerTableInitialized)
+            {
+                producerTable.Initialize(producers.Length);
+                producerTableInitialized = true;
+            }
+
             if (!TryWriteRawKeyUnsafe(
                 startCursor,
                 layout.KeyRowOffsets,
                 nonNullKeys,
                 producerKeysLength,
+                ref rawLeafReader,
                 out var keyLength,
                 out var hasKey,
                 out var hasNonNullKeyValue))
@@ -1596,16 +1983,42 @@ AddErrors_Next:
         }
 
         EnsureLength(ref _reuseTargetObjects, targets.Length);
-        EnsureLength(ref _reuseMatches, targets.Length);
-
         var targetObjects = _reuseTargetObjects.AsSpan(0, targets.Length);
-        var matches = _reuseMatches.AsSpan(0, targets.Length);
+        var targetGroups = GetTargetGroupsUnsafe(targets.Length, candidates);
 
         // Every target with a key must have a producer before anything is written.
         if (!result.TryGetSelectionSetObjects(targets, targetObjects)
-            || !(HasSingleKey(layouts, nonNullKeys)
-                ? TryFindProducersBySingleKeyUnsafe(targetObjects, matches, layouts, nonNullKeys[0], producerKeysLength)
-                : TryFindProducersUnsafe(targetObjects, matches, layouts, nonNullKeys, producerKeysLength)))
+            || !(isSingleKey
+                ? (useShortSingleKeys
+                    ? TryFindProducersByShortSingleKeyUnsafe(
+                        targetObjects,
+                        targetGroups,
+                        layouts,
+                        nonNullKeys[0],
+                        producerShortKeys[..producerCount],
+                        ref rawLeafReader)
+                    : TryFindProducersBySingleKeyUnsafe(
+                        targetObjects,
+                        targetGroups,
+                        layouts,
+                        nonNullKeys[0],
+                        producerKeysLength,
+                        ref rawLeafReader))
+                : (useShortMultiKeys
+                    ? TryFindProducersByShortMultiKeyUnsafe(
+                        targetObjects,
+                        targetGroups,
+                        layouts,
+                        nonNullKeys,
+                        producerShortMultiKeys[..producerCount],
+                        ref rawLeafReader)
+                    : TryFindProducersUnsafe(
+                        targetObjects,
+                        targetGroups,
+                        layouts,
+                        nonNullKeys,
+                        producerKeysLength,
+                        ref rawLeafReader))))
         {
             return false;
         }
@@ -1613,17 +2026,29 @@ AddErrors_Next:
         EnsureLength(ref _reuseProducerHits, producerCount);
         var producerHits = _reuseProducerHits.AsSpan(0, producerCount);
         producerHits.Clear();
+        var filledEveryTarget = true;
 
         ReadOnlySpan<CompositeResultDocument.DbRow> producerRows = _reuseProducerRows;
         ReadOnlySpan<int> fieldRowOffsets = default;
+        ReadOnlySpan<int> otherLeafRowOffsets = default;
         var layoutSelectionSetId = -1;
+        var layoutRequiredRows = 0;
+        var canShareLayout = false;
+        var allowLeafSharing = (_errors is null || _errors.Count == 0)
+            && targets.Length >= 2
+            && producerCount <= 64;
+        var canonicalLeafTargets = allowLeafSharing
+            ? stackalloc int[producerCount]
+            : [];
 
-        for (var i = 0; i < matches.Length; i++)
+        for (var i = 0; i < targetObjects.Length; i++)
         {
-            var producerIndex = matches[i];
+            ref readonly var target = ref targetObjects[i];
+            var producerIndex = target.ProducerIndex;
 
             if (producerIndex < 0)
             {
+                filledEveryTarget = false;
                 continue;
             }
 
@@ -1631,12 +2056,18 @@ AddErrors_Next:
             {
                 producerHits[producerIndex] = true;
                 reusedCount++;
-            }
 
-            ref readonly var target = ref targetObjects[i];
+                if (candidates.IsPreviousLookup)
+                {
+                    // The producer cursors are not read again once every target has a producer,
+                    // so their buffer takes the first target of each producer.
+                    _reuseProducerCursors[producerIndex] = i;
+                }
+            }
 
             if (target.IsInvalidated)
             {
+                filledEveryTarget = false;
                 continue;
             }
 
@@ -1644,35 +2075,125 @@ AddErrors_Next:
             if (target.SelectionSetId != layoutSelectionSetId)
             {
                 layoutSelectionSetId = target.SelectionSetId;
-                fieldRowOffsets = layouts[IndexOfLayout(layouts, layoutSelectionSetId)].FieldRowOffsets;
+                var currentLayout = layouts[IndexOfLayout(layouts, layoutSelectionSetId)];
+                fieldRowOffsets = currentLayout.FieldRowOffsets;
+                layoutRequiredRows = currentLayout.MaxRowOffset + 1;
+                canShareLayout = allowLeafSharing && currentLayout.CanShareTargets;
+
+                if (canShareLayout)
+                {
+                    otherLeafRowOffsets = currentLayout.OtherLeafRowOffsets;
+                    canonicalLeafTargets.Fill(-1);
+                }
             }
 
             var fieldRows = producerRows.Slice(producerIndex * fieldCount, fieldCount);
+            result.AssignLeafValues(
+                target.StartCursor,
+                fieldRowOffsets,
+                fieldRows,
+                layoutRequiredRows);
 
-            for (var j = 0; j < fieldRowOffsets.Length; j++)
+            if (!canShareLayout)
             {
-                result.AssignLeafValue(target.StartCursor + fieldRowOffsets[j], fieldRows[j]);
+                continue;
             }
+
+            var canonicalValue = canonicalLeafTargets[producerIndex];
+
+            if (canonicalValue >= 0)
+            {
+                result.TryShareLeafEntity(
+                    new CompositeResultDocument.Cursor(targets[i]),
+                    target.StartCursor,
+                    new CompositeResultDocument.Cursor(canonicalValue),
+                    otherLeafRowOffsets);
+            }
+            else if (result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
+            {
+                canonicalLeafTargets[producerIndex] = target.StartCursor.Value;
+            }
+        }
+
+        // A linked lookup shares the matches if at least half of the targets repeat an earlier
+        // match.
+        if (candidates.IsPreviousLookup && filledEveryTarget && reusedCount <= targets.Length / 2)
+        {
+            KeepTargetGroupsUnsafe(targetObjects, candidates);
         }
 
         return true;
     }
 
     /// <summary>
-    /// Writes the index of the producer with the same key to <paramref name="matches"/> for every
-    /// target, or <c>-1</c> for a target without a key. The producer keys are the first
-    /// <paramref name="producerKeysLength"/> bytes of the key buffer.
+    /// Keeps, for every target of a lookup that filled all of them, the index of the first target
+    /// that was filled from the same producer. The producer cursor buffer holds the first target
+    /// of each producer that filled one.
+    /// </summary>
+    private void KeepTargetGroupsUnsafe(
+        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
+        EntityReuseCandidateList candidates)
+    {
+        if (_previousTargetGroups.Length < targets.Length)
+        {
+            // Growing to the length of the target buffer never rents more often than that buffer.
+            EnsureLength(ref _previousTargetGroups, _reuseTargetObjects.Length);
+        }
+
+        var targetGroups = _previousTargetGroups.AsSpan(0, targets.Length);
+        var firstTargets = _reuseProducerCursors;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            targetGroups[i] = firstTargets[targets[i].ProducerIndex];
+        }
+
+        _previousLookup = candidates;
+        _previousLookupDocument = _result;
+        _previousLookupShapeVersion = _result.ShapeVersion;
+        _previousLookupValueVersion = _result.ValueVersion;
+    }
+
+    /// <summary>
+    /// Gets, for every target, the index of the first target that the previous lookup of
+    /// <paramref name="candidates"/> filled from the same producer, or an empty span if that
+    /// lookup kept nothing or the result changed since.
+    /// </summary>
+    private ReadOnlySpan<int> GetTargetGroupsUnsafe(
+        int targetCount,
+        EntityReuseCandidateList candidates)
+    {
+        // Both lookups have the same target paths, which reach the same objects while the shape
+        // of the result is unchanged.
+        if (candidates.PreviousLookup is { } previousLookup
+            && ReferenceEquals(_previousLookup, previousLookup)
+            && ReferenceEquals(_previousLookupDocument, _result)
+            && _previousLookupShapeVersion == _result.ShapeVersion
+            && _previousLookupValueVersion == _result.ValueVersion)
+        {
+            return _previousTargetGroups.AsSpan(0, targetCount);
+        }
+
+        return [];
+    }
+
+    /// <summary>
+    /// Sets the index of the producer with the same key on every target, or <c>-1</c> on a target
+    /// without a key. The producer keys are the first <paramref name="producerKeysLength"/> bytes
+    /// of the key buffer. Unless <paramref name="targetGroups"/> is empty, it holds the index of
+    /// the first target with an equal key for every target.
     /// </summary>
     /// <returns>
     /// <c>false</c> if a target has no layout, a key that cannot be compared or no producer;
     /// otherwise, <c>true</c>.
     /// </returns>
     private bool TryFindProducersUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
-        ReadOnlySpan<bool> nonNullKeys,
-        int producerKeysLength)
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        int producerKeysLength,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
     {
         var producerTable = _variableDedupTable;
         ReadOnlySpan<int> keyRowOffsets = default;
@@ -1680,7 +2201,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             // The layout of the previous target applies while the selection set is the same.
             if (target.SelectionSetId != layoutSelectionSetId)
@@ -1696,11 +2217,18 @@ AddErrors_Next:
                 keyRowOffsets = layouts[layoutIndex].KeyRowOffsets;
             }
 
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
             if (!TryWriteRawKeyUnsafe(
                 target.StartCursor,
                 keyRowOffsets,
                 nonNullKeys,
                 producerKeysLength,
+                ref rawLeafReader,
                 out var keyLength,
                 out var hasKey,
                 out _))
@@ -1710,13 +2238,18 @@ AddErrors_Next:
 
             if (!hasKey)
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
             var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, keyLength));
 
-            if (!producerTable.TryGet(_reuseKeys, hash, producerKeysLength, keyLength, out matches[i]))
+            if (!producerTable.TryGet(
+                _reuseKeys,
+                hash,
+                producerKeysLength,
+                keyLength,
+                out target.ProducerIndex))
             {
                 return false;
             }
@@ -1725,18 +2258,359 @@ AddErrors_Next:
         return true;
     }
 
+    private static bool TryFindProducersByShortMultiKeyUnsafe(
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
+        ReadOnlySpan<EntityReuseLayout> layouts,
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        scoped ReadOnlySpan<ShortMultiKey> producerKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
+    {
+        var keyCount = nonNullKeys.Length;
+        ReadOnlySpan<int> keyRowOffsets = default;
+        var layoutSelectionSetId = -1;
+        var lastKey = producerKeys[0];
+        var lastProducerIndex = 0;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            ref var target = ref targets[i];
+
+            if (target.SelectionSetId != layoutSelectionSetId)
+            {
+                var layoutIndex = IndexOfLayout(layouts, target.SelectionSetId);
+
+                if (layoutIndex < 0)
+                {
+                    return false;
+                }
+
+                layoutSelectionSetId = target.SelectionSetId;
+                keyRowOffsets = layouts[layoutIndex].KeyRowOffsets;
+            }
+
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
+            var status = TryReadShortMultiKey(
+                target.StartCursor,
+                keyRowOffsets,
+                nonNullKeys,
+                ref rawLeafReader,
+                out var targetKey,
+                out _);
+
+            if (status is ShortKeyReadStatus.NoKey)
+            {
+                target.ProducerIndex = -1;
+                continue;
+            }
+
+            if (status is not ShortKeyReadStatus.Ok)
+            {
+                return false;
+            }
+
+            if (targetKey.Equals(in lastKey, keyCount))
+            {
+                target.ProducerIndex = lastProducerIndex;
+                continue;
+            }
+
+            var found = -1;
+
+            for (var p = 0; p < producerKeys.Length; p++)
+            {
+                if (producerKeys[p].Equals(in targetKey, keyCount))
+                {
+                    found = p;
+                    break;
+                }
+            }
+
+            if (found < 0)
+            {
+                return false;
+            }
+
+            lastKey = targetKey;
+            lastProducerIndex = found;
+            target.ProducerIndex = found;
+        }
+
+        return true;
+    }
+
+    private static ShortKeyReadStatus TryReadShortMultiKey(
+        CompositeResultDocument.Cursor startCursor,
+        ReadOnlySpan<int> keyRowOffsets,
+        scoped ReadOnlySpan<bool> nonNullKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader,
+        out ShortMultiKey key,
+        out bool hasNonNullKeyValue)
+    {
+        key = default;
+        hasNonNullKeyValue = false;
+        var overflow = false;
+
+        for (var i = 0; i < keyRowOffsets.Length; i++)
+        {
+            if (!rawLeafReader.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
+            {
+                return ShortKeyReadStatus.Unsupported;
+            }
+
+            if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKeys[i]))
+            {
+                return ShortKeyReadStatus.NoKey;
+            }
+
+            hasNonNullKeyValue |= tokenType is not ElementTokenType.Null;
+
+            if (value.Length > ShortSingleKey.MaxByteLength)
+            {
+                overflow = true;
+                continue;
+            }
+
+            if (!overflow)
+            {
+                var part = ShortSingleKey.Create(tokenType, value);
+
+                switch (i)
+                {
+                    case 0:
+                        key.K0 = part;
+                        break;
+                    case 1:
+                        key.K1 = part;
+                        break;
+                    case 2:
+                        key.K2 = part;
+                        break;
+                    default:
+                        key.K3 = part;
+                        break;
+                }
+            }
+        }
+
+        return overflow ? ShortKeyReadStatus.Overflow : ShortKeyReadStatus.Ok;
+    }
+
+    private void SpillShortMultiKeysUnsafe(
+        ReadOnlySpan<ShortMultiKey> producerKeys,
+        int keyCount,
+        VariableDedupTable producerTable,
+        ref int producerKeysLength)
+    {
+        Span<byte> bytes = stackalloc byte[ShortSingleKey.MaxByteLength];
+
+        for (var i = 0; i < producerKeys.Length; i++)
+        {
+            ref readonly var multiKey = ref producerKeys[i];
+            var start = producerKeysLength;
+
+            for (var k = 0; k < keyCount; k++)
+            {
+                var part = multiKey.GetPart(k);
+                var length = part.Length;
+                part.CopyBytesTo(bytes);
+                producerKeysLength += WriteSingleRawKeyUnsafe(
+                    producerKeysLength,
+                    part.TokenType,
+                    bytes[..length]);
+            }
+
+            var totalLength = producerKeysLength - start;
+            var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(start, totalLength));
+            producerTable.Add(hash, i, start, totalLength);
+        }
+    }
+
+    private enum ShortKeyReadStatus : byte
+    {
+        Ok = 0,
+        NoKey = 1,
+        Overflow = 2,
+        Unsupported = 3
+    }
+
+    private struct ShortMultiKey
+    {
+        public const int MaxKeyCount = 4;
+
+        public ShortSingleKey K0;
+        public ShortSingleKey K1;
+        public ShortSingleKey K2;
+        public ShortSingleKey K3;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool Equals(ref readonly ShortMultiKey other, int keyCount)
+        {
+            if (!K0.Equals(other.K0) || !K1.Equals(other.K1))
+            {
+                return false;
+            }
+
+            if (keyCount >= 3 && !K2.Equals(other.K2))
+            {
+                return false;
+            }
+
+            return keyCount < 4 || K3.Equals(other.K3);
+        }
+
+        public readonly ShortSingleKey GetPart(int index)
+            => index switch
+            {
+                0 => K0,
+                1 => K1,
+                2 => K2,
+                _ => K3
+            };
+    }
+
+    /// <summary>
+    /// Does what <see cref="TryFindProducersUnsafe"/> does for entities identified by one short key
+    /// when all producer keys fit in the inline table.
+    /// </summary>
+    private static bool TryFindProducersByShortSingleKeyUnsafe(
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
+        ReadOnlySpan<EntityReuseLayout> layouts,
+        bool nonNullKey,
+        scoped ReadOnlySpan<ShortSingleKey> producerKeys,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
+    {
+        var layoutSelectionSetId = -1;
+        var keyRowOffset = 0;
+        var lastKey = producerKeys[0];
+        var lastProducerIndex = 0;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            ref var target = ref targets[i];
+
+            if (target.SelectionSetId != layoutSelectionSetId)
+            {
+                var layoutIndex = IndexOfLayout(layouts, target.SelectionSetId);
+
+                if (layoutIndex < 0)
+                {
+                    return false;
+                }
+
+                layoutSelectionSetId = target.SelectionSetId;
+                keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
+            }
+
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
+            if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
+            {
+                return false;
+            }
+
+            if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKey))
+            {
+                target.ProducerIndex = -1;
+                continue;
+            }
+
+            if (value.Length > ShortSingleKey.MaxByteLength)
+            {
+                return false;
+            }
+
+            var targetKey = ShortSingleKey.Create(tokenType, value);
+
+            if (targetKey.Equals(lastKey))
+            {
+                target.ProducerIndex = lastProducerIndex;
+                continue;
+            }
+
+            var found = -1;
+
+            for (var p = 0; p < producerKeys.Length; p++)
+            {
+                if (producerKeys[p].Equals(targetKey))
+                {
+                    found = p;
+                    break;
+                }
+            }
+
+            if (found < 0)
+            {
+                return false;
+            }
+
+            lastKey = targetKey;
+            lastProducerIndex = found;
+            target.ProducerIndex = found;
+        }
+
+        return true;
+    }
+
+    private void SpillShortSingleKeysUnsafe(
+        ReadOnlySpan<ShortSingleKey> producerKeys,
+        VariableDedupTable producerTable,
+        ref int producerKeysLength)
+    {
+        Span<byte> bytes = stackalloc byte[ShortSingleKey.MaxByteLength];
+
+        for (var i = 0; i < producerKeys.Length; i++)
+        {
+            var shortKey = producerKeys[i];
+            var length = shortKey.Length;
+            shortKey.CopyBytesTo(bytes);
+            var keyLength = WriteSingleRawKeyUnsafe(producerKeysLength, shortKey.TokenType, bytes[..length]);
+            var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, keyLength));
+            producerTable.Add(hash, i, producerKeysLength, keyLength);
+            producerKeysLength += keyLength;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int WriteSingleRawKeyUnsafe(int start, ElementTokenType tokenType, ReadOnlySpan<byte> value)
+    {
+        const int prefixLength = sizeof(byte) + sizeof(int);
+        var keyLength = prefixLength + value.Length;
+
+        if (start + keyLength > _reuseKeys.Length)
+        {
+            EnsureLength(ref _reuseKeys, Math.Max((start + keyLength) * 2, 256), start);
+        }
+
+        var span = _reuseKeys.AsSpan(start, keyLength);
+        span[0] = (byte)tokenType;
+        BinaryPrimitives.WriteInt32LittleEndian(span[sizeof(byte)..], value.Length);
+        value.CopyTo(span[prefixLength..]);
+        return keyLength;
+    }
+
     /// <summary>
     /// Does what <see cref="TryFindProducersUnsafe"/> does for entities that one key value identifies.
     /// </summary>
     private bool TryFindProducersBySingleKeyUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
         bool nonNullKey,
-        int producerKeysLength)
+        int producerKeysLength,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader)
     {
         const int prefixLength = sizeof(byte) + sizeof(int);
-        var result = _result;
         var producerTable = _variableDedupTable;
         var keys = _reuseKeys;
         var layoutSelectionSetId = -1;
@@ -1744,7 +2618,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             // The layout of the previous target applies while the selection set is the same.
             if (target.SelectionSetId != layoutSelectionSetId)
@@ -1760,14 +2634,20 @@ AddErrors_Next:
                 keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
             }
 
-            if (!result.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
+            if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
             {
                 return false;
             }
 
             if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKey))
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
@@ -1784,7 +2664,12 @@ AddErrors_Next:
             BinaryPrimitives.WriteInt32LittleEndian(key[sizeof(byte)..], value.Length);
             value.CopyTo(key[prefixLength..]);
 
-            if (!producerTable.TryGet(keys, GetRawKeyHashCode(key), producerKeysLength, keyLength, out matches[i]))
+            if (!producerTable.TryGet(
+                keys,
+                GetRawKeyHashCode(key),
+                producerKeysLength,
+                keyLength,
+                out target.ProducerIndex))
             {
                 return false;
             }
@@ -1793,19 +2678,98 @@ AddErrors_Next:
         return true;
     }
 
-    /// <summary>
-    /// Determines whether one key value identifies the entities of every layout.
-    /// </summary>
-    private static bool HasSingleKey(ReadOnlySpan<EntityReuseLayout> layouts, ReadOnlySpan<bool> nonNullKeys)
+    private readonly struct ShortSingleKey(ulong payload, ushort meta)
     {
-        if (nonNullKeys.Length != 1)
+        public const int MaxByteLength = sizeof(ulong);
+
+        private readonly ulong _payload = payload;
+        private readonly ushort _meta = meta;
+
+        public ElementTokenType TokenType => (ElementTokenType)(_meta >> 8);
+
+        public int Length => _meta & 0xFF;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ShortSingleKey Create(ElementTokenType tokenType, ReadOnlySpan<byte> value)
         {
-            return false;
+            var len = value.Length;
+            Debug.Assert((uint)len <= MaxByteLength);
+
+            ulong payload = 0;
+
+            // The payload holds the bytes in little-endian order on every machine.
+            if (!BitConverter.IsLittleEndian)
+            {
+                for (var i = 0; i < len; i++)
+                {
+                    payload |= (ulong)value[i] << (i * 8);
+                }
+            }
+            else if (len > 0)
+            {
+                ref var src = ref MemoryMarshal.GetReference(value);
+
+                switch (len)
+                {
+                    case 1:
+                        payload = src;
+                        break;
+                    case 2:
+                        payload = Unsafe.ReadUnaligned<ushort>(ref src);
+                        break;
+                    case 3:
+                        payload = Unsafe.ReadUnaligned<ushort>(ref src)
+                            | ((ulong)Unsafe.Add(ref src, 2) << 16);
+                        break;
+                    case 4:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src);
+                        break;
+                    case 5:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.Add(ref src, 4) << 32);
+                        break;
+                    case 6:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 4)) << 32);
+                        break;
+                    case 7:
+                        payload = Unsafe.ReadUnaligned<uint>(ref src)
+                            | ((ulong)Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 4)) << 32)
+                            | ((ulong)Unsafe.Add(ref src, 6) << 48);
+                        break;
+                    case 8:
+                        payload = Unsafe.ReadUnaligned<ulong>(ref src);
+                        break;
+                }
+            }
+
+            return new ShortSingleKey(payload, (ushort)(((int)tokenType << 8) | len));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool Equals(ShortSingleKey other)
+            => _payload == other._payload && _meta == other._meta;
+
+        public void CopyBytesTo(Span<byte> destination)
+        {
+            var payload = _payload;
+            var len = Length;
+
+            for (var i = 0; i < len; i++)
+            {
+                destination[i] = (byte)(payload >> (i * 8));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Determines whether every layout uses exactly <paramref name="keyCount"/> key values.
+    /// </summary>
+    private static bool HasUniformKeyCount(ReadOnlySpan<EntityReuseLayout> layouts, int keyCount)
+    {
         foreach (var layout in layouts)
         {
-            if (layout.KeyRowOffsets.Length != 1)
+            if (layout.KeyRowOffsets.Length != keyCount)
             {
                 return false;
             }
@@ -1867,8 +2831,9 @@ AddErrors_Next:
     private bool TryWriteRawKeyUnsafe(
         CompositeResultDocument.Cursor startCursor,
         ReadOnlySpan<int> keyRowOffsets,
-        ReadOnlySpan<bool> nonNullKeys,
+        scoped ReadOnlySpan<bool> nonNullKeys,
         int start,
+        ref CompositeResultDocument.RawLeafValueReader rawLeafReader,
         out int length,
         out bool hasKey,
         out bool hasNonNullKeyValue)
@@ -1881,7 +2846,7 @@ AddErrors_Next:
 
         for (var i = 0; i < keyRowOffsets.Length; i++)
         {
-            if (!_result.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
+            if (!rawLeafReader.TryGetRawLeafValue(startCursor + keyRowOffsets[i], out var tokenType, out var value))
             {
                 return false;
             }
@@ -1963,8 +2928,8 @@ AddErrors_Next:
         {
             var variableValues = entries[i];
 
-            if (TryFindProducerUnsafe(producerValueSets, variableValues.Values, out var producerPath)
-                && TryFillTargetsUnsafe(variableValues, GetStartResult(producerPath), responseNames))
+            if (TryFindProducerUnsafe(producerValueSets, variableValues.Values, out var producer)
+                && TryFillTargetsUnsafe(variableValues, producer, responseNames))
             {
                 reusedCount++;
                 continue;
@@ -1996,7 +2961,7 @@ AddErrors_Next:
     private bool TryFindProducerUnsafe(
         ImmutableArray<VariableValues> producerValueSets,
         JsonSegment values,
-        out CompactPath producerPath)
+        out CompositeResultElement producerElement)
     {
         if (producerValueSets.Length <= MaxLinearProducerScanLength)
         {
@@ -2004,18 +2969,19 @@ AddErrors_Next:
             {
                 if (producer.Values.Equals(values))
                 {
-                    producerPath = producer.Path;
+                    producerElement = GetStartResult(in producer);
                     return true;
                 }
             }
         }
         else if (_variableDedupTable.TryGet(producerValueSets, values, out var index))
         {
-            producerPath = producerValueSets[index].Path;
+            var producer = producerValueSets[index];
+            producerElement = GetStartResult(in producer);
             return true;
         }
 
-        producerPath = default;
+        producerElement = default;
         return false;
     }
 
@@ -2024,7 +2990,7 @@ AddErrors_Next:
         CompositeResultElement producer,
         ReadOnlySpan<string> responseNames)
     {
-        if (!TryFillTargetUnsafe(GetStartResult(variableValues.Path), producer, responseNames))
+        if (!TryFillTargetUnsafe(GetStartResult(in variableValues), producer, responseNames))
         {
             return false;
         }
@@ -2824,13 +3790,24 @@ AddErrors_Next:
         OperationRequirement requirement,
         string fieldName)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
         var isNonNullRequirement = requirement.Type.Kind is SyntaxKind.NonNullType;
         var lookupName = requirement.InternalAlias ?? fieldName;
         var lookupMemo = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefixBuffer = stackalloc byte[64];
+        var hasDirectPrefix = TryBuildDirectVariablePrefix(
+            (byte)'{',
+            requirement.Key,
+            prefixBuffer,
+            out var prefixLength);
+        var prefix = prefixBuffer[..prefixLength];
+        var prefixHash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix)
+            : 0u;
 
         for (var i = 0; i < elements.Length; i++)
         {
@@ -2841,47 +3818,55 @@ AddErrors_Next:
                 continue;
             }
 
-            var valueKind = value.ValueKind;
-
-            if (valueKind is JsonValueKind.Undefined)
+            if (TryGetDirectRequirementLeaf(
+                value,
+                isNonNullRequirement,
+                out var skip,
+                out var raw))
             {
-                continue;
-            }
+                if (hasDirectPrefix)
+                {
+                    variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            if (valueKind is JsonValueKind.Null && isNonNullRequirement)
+                    var startPosition = writer.Position;
+                    var length = prefix.Length + raw.Length + 1;
+                    var destination = writer.GetSpan(length);
+                    prefix.CopyTo(destination);
+                    raw.CopyTo(destination[prefix.Length..]);
+                    destination[length - 1] = (byte)'}';
+                    writer.Advance(length);
+
+                    var hash = (int)(((ChunkedArrayWriter.ComputeHashCore(prefixHash, raw) * 31u)
+                        + (byte)'}') & 0x7FFFFFFF);
+
+                    if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                    {
+                        additionalPaths.Add(existingIndex, result);
+                        writer.ResetTo(startPosition);
+                        continue;
+                    }
+
+                    _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                    variableValueSets[nextIndex++] = new VariableValues(
+                        result.CompactPath,
+                        JsonSegment.Create(writer.GetSequence(startPosition, length)));
+                    continue;
+                }
+            }
+            else if (skip)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
-            {
-                additionalPaths.Add(duplicateIndex, result);
-                continue;
-            }
-
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-
-            // Write variable JSON: {"key":rawValue}
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement.Key);
-            WriteCompositeResultValueUnsafe(value);
-            _jsonWriter.WriteEndObject();
-
-            // we try to create a VariableValues object,
-            // if that fails the variables already were created and we move on.
-            var entry = TryCreateVariableValuesUnsafe(
+            var entry = TryCreateSingleFallbackVariableValuesUnsafe(
+                writer,
                 result,
-                startPosition,
+                requirement.Key,
+                value,
                 ref additionalPaths,
-                nextIndex,
-                out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+                nextIndex);
 
             if (entry is null)
             {
@@ -2892,6 +3877,30 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateSingleFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key,
+        CompositeResultElement value,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key);
+        WriteCompositeResultValueUnsafe(value);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result,
+            fallbackStartPosition,
+            ref additionalPaths,
+            nextIndex,
+            out _);
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsSingleRequirementSlowPathUnsafe(
@@ -2975,57 +3984,126 @@ AddErrors_Next:
         OperationRequirement requirement2,
         string fieldName2)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
+        var isNonNullRequirement1 = requirement1.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement2 = requirement2.Type.Kind is SyntaxKind.NonNullType;
         var lookupName1 = requirement1.InternalAlias ?? fieldName1;
         var lookupName2 = requirement2.InternalAlias ?? fieldName2;
         var lookupMemo1 = default(PropertyLookupMemo);
         var lookupMemo2 = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefix1Buffer = stackalloc byte[64];
+        Span<byte> prefix2Buffer = stackalloc byte[64];
+        var prefix2Length = 0;
+        var hasDirectPrefix =
+            TryBuildDirectVariablePrefix((byte)'{', requirement1.Key, prefix1Buffer, out var prefix1Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement2.Key, prefix2Buffer, out prefix2Length);
+        var prefix1 = prefix1Buffer[..prefix1Length];
+        var prefix2 = prefix2Buffer[..prefix2Length];
+        var prefix1Hash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix1)
+            : 0u;
 
         foreach (var result in elements)
         {
-            if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out var value1)
-                || value1.ValueKind is JsonValueKind.Undefined
-                || (value1.ValueKind is JsonValueKind.Null
-                    && requirement1.Type.Kind == SyntaxKind.NonNullType))
+            var document = result.Document;
+            CompositeResultElement value1 = default;
+            CompositeResultElement value2 = default;
+
+            if (document.TryGetSelectionSetObject(
+                result.Cursor,
+                out var objectStartCursor,
+                out var selectionSetId,
+                out var numberOfRows))
+            {
+                if (numberOfRows == 1
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName1,
+                        ref lookupMemo1,
+                        out value1)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName2,
+                        ref lookupMemo2,
+                        out value2))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out value1)
+                    || !result.TryGetProperty(lookupName2, ref lookupMemo2, out value2))
+                {
+                    continue;
+                }
+            }
+
+            var isLeaf1 = TryGetDirectRequirementLeaf(value1, isNonNullRequirement1, out var skip1, out var raw1);
+
+            if (skip1)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName2, ref lookupMemo2, out var value2)
-                || value2.ValueKind is JsonValueKind.Undefined
-                || (value2.ValueKind is JsonValueKind.Null
-                    && requirement2.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf2 = TryGetDirectRequirementLeaf(value2, isNonNullRequirement2, out var skip2, out var raw2);
+
+            if (skip2)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value1)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value2)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
+            if (hasDirectPrefix && isLeaf1 && isLeaf2)
             {
-                additionalPaths.Add(duplicateIndex, result);
+                var startPosition = writer.Position;
+                var length = prefix1.Length + raw1.Length + prefix2.Length + raw2.Length + 1;
+                var destination = writer.GetSpan(length);
+                prefix1.CopyTo(destination);
+                var offset = prefix1.Length;
+                raw1.CopyTo(destination[offset..]);
+                offset += raw1.Length;
+                prefix2.CopyTo(destination[offset..]);
+                offset += prefix2.Length;
+                raw2.CopyTo(destination[offset..]);
+                destination[length - 1] = (byte)'}';
+                writer.Advance(length);
+
+                var h = ChunkedArrayWriter.ComputeHashCore(prefix1Hash, raw1);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw2);
+                var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
+
+                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                {
+                    additionalPaths.Add(existingIndex, result);
+                    writer.ResetTo(startPosition);
+                    continue;
+                }
+
+                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                variableValueSets[nextIndex++] = new VariableValues(
+                    result.CompactPath,
+                    JsonSegment.Create(writer.GetSequence(startPosition, length)));
                 continue;
             }
 
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement1.Key);
-            WriteCompositeResultValueUnsafe(value1);
-            _jsonWriter.WritePropertyName(requirement2.Key);
-            WriteCompositeResultValueUnsafe(value2);
-            _jsonWriter.WriteEndObject();
-
-            var entry = TryCreateVariableValuesUnsafe(
-                result, startPosition, ref additionalPaths, nextIndex, out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+            var entry = TryCreateTwoFallbackVariableValuesUnsafe(
+                writer,
+                result,
+                requirement1.Key,
+                value1,
+                requirement2.Key,
+                value2,
+                ref additionalPaths,
+                nextIndex);
 
             if (entry is null)
             {
@@ -3036,6 +4114,30 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateTwoFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key1,
+        CompositeResultElement value1,
+        string key2,
+        CompositeResultElement value2,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key1);
+        WriteCompositeResultValueUnsafe(value1);
+        _jsonWriter.WritePropertyName(key2);
+        WriteCompositeResultValueUnsafe(value2);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result, fallbackStartPosition, ref additionalPaths, nextIndex, out _);
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsTwoRequirementsSlowPathUnsafe(
@@ -3144,70 +4246,159 @@ AddErrors_Next:
         OperationRequirement requirement3,
         string fieldName3)
     {
-        ResetLeafKeysUnsafe(elements.Length);
         VariableValues[]? variableValueSets = null;
         var additionalPaths = new AdditionalPathAccumulator(elements.Length);
         var nextIndex = 0;
+        var isNonNullRequirement1 = requirement1.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement2 = requirement2.Type.Kind is SyntaxKind.NonNullType;
+        var isNonNullRequirement3 = requirement3.Type.Kind is SyntaxKind.NonNullType;
         var lookupName1 = requirement1.InternalAlias ?? fieldName1;
         var lookupName2 = requirement2.InternalAlias ?? fieldName2;
         var lookupName3 = requirement3.InternalAlias ?? fieldName3;
         var lookupMemo1 = default(PropertyLookupMemo);
         var lookupMemo2 = default(PropertyLookupMemo);
         var lookupMemo3 = default(PropertyLookupMemo);
+        var writer = GetVariableWriter();
+
+        Span<byte> prefix1Buffer = stackalloc byte[64];
+        Span<byte> prefix2Buffer = stackalloc byte[64];
+        Span<byte> prefix3Buffer = stackalloc byte[64];
+        var prefix2Length = 0;
+        var prefix3Length = 0;
+        var hasDirectPrefix =
+            TryBuildDirectVariablePrefix((byte)'{', requirement1.Key, prefix1Buffer, out var prefix1Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement2.Key, prefix2Buffer, out prefix2Length)
+            && TryBuildDirectVariablePrefix((byte)',', requirement3.Key, prefix3Buffer, out prefix3Length);
+        var prefix1 = prefix1Buffer[..prefix1Length];
+        var prefix2 = prefix2Buffer[..prefix2Length];
+        var prefix3 = prefix3Buffer[..prefix3Length];
+        var prefix1Hash = hasDirectPrefix
+            ? ChunkedArrayWriter.ComputeHashCore(0u, prefix1)
+            : 0u;
 
         foreach (var result in elements)
         {
-            if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out var value1)
-                || value1.ValueKind is JsonValueKind.Undefined
-                || (value1.ValueKind is JsonValueKind.Null
-                    && requirement1.Type.Kind == SyntaxKind.NonNullType))
+            var document = result.Document;
+            CompositeResultElement value1 = default;
+            CompositeResultElement value2 = default;
+            CompositeResultElement value3 = default;
+
+            if (document.TryGetSelectionSetObject(
+                result.Cursor,
+                out var objectStartCursor,
+                out var selectionSetId,
+                out var numberOfRows))
+            {
+                if (numberOfRows == 1
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName1,
+                        ref lookupMemo1,
+                        out value1)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName2,
+                        ref lookupMemo2,
+                        out value2)
+                    || !document.TryGetSelectionSetPropertyValue(
+                        objectStartCursor,
+                        selectionSetId,
+                        lookupName3,
+                        ref lookupMemo3,
+                        out value3))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if (!result.TryGetProperty(lookupName1, ref lookupMemo1, out value1)
+                    || !result.TryGetProperty(lookupName2, ref lookupMemo2, out value2)
+                    || !result.TryGetProperty(lookupName3, ref lookupMemo3, out value3))
+                {
+                    continue;
+                }
+            }
+
+            var isLeaf1 = TryGetDirectRequirementLeaf(value1, isNonNullRequirement1, out var skip1, out var raw1);
+
+            if (skip1)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName2, ref lookupMemo2, out var value2)
-                || value2.ValueKind is JsonValueKind.Undefined
-                || (value2.ValueKind is JsonValueKind.Null
-                    && requirement2.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf2 = TryGetDirectRequirementLeaf(value2, isNonNullRequirement2, out var skip2, out var raw2);
+
+            if (skip2)
             {
                 continue;
             }
 
-            if (!result.TryGetProperty(lookupName3, ref lookupMemo3, out var value3)
-                || value3.ValueKind is JsonValueKind.Undefined
-                || (value3.ValueKind is JsonValueKind.Null
-                    && requirement3.Type.Kind == SyntaxKind.NonNullType))
+            var isLeaf3 = TryGetDirectRequirementLeaf(value3, isNonNullRequirement3, out var skip3, out var raw3);
+
+            if (skip3)
             {
                 continue;
             }
 
             variableValueSets ??= s_variableValuePool.Rent(elements.Length);
 
-            var leafKey = StartLeafKeyUnsafe();
-
-            if (TryAppendLeafKeyUnsafe(ref leafKey, value1)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value2)
-                && TryAppendLeafKeyUnsafe(ref leafKey, value3)
-                && TryGetLeafKeyDuplicateUnsafe(ref leafKey, out var duplicateIndex))
+            if (hasDirectPrefix && isLeaf1 && isLeaf2 && isLeaf3)
             {
-                additionalPaths.Add(duplicateIndex, result);
+                var startPosition = writer.Position;
+                var length = prefix1.Length + raw1.Length
+                    + prefix2.Length + raw2.Length
+                    + prefix3.Length + raw3.Length
+                    + 1;
+                var destination = writer.GetSpan(length);
+                prefix1.CopyTo(destination);
+                var offset = prefix1.Length;
+                raw1.CopyTo(destination[offset..]);
+                offset += raw1.Length;
+                prefix2.CopyTo(destination[offset..]);
+                offset += prefix2.Length;
+                raw2.CopyTo(destination[offset..]);
+                offset += raw2.Length;
+                prefix3.CopyTo(destination[offset..]);
+                offset += prefix3.Length;
+                raw3.CopyTo(destination[offset..]);
+                destination[length - 1] = (byte)'}';
+                writer.Advance(length);
+
+                var h = ChunkedArrayWriter.ComputeHashCore(prefix1Hash, raw1);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw2);
+                h = ChunkedArrayWriter.ComputeHashCore(h, prefix3);
+                h = ChunkedArrayWriter.ComputeHashCore(h, raw3);
+                var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
+
+                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                {
+                    additionalPaths.Add(existingIndex, result);
+                    writer.ResetTo(startPosition);
+                    continue;
+                }
+
+                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
+                variableValueSets[nextIndex++] = new VariableValues(
+                    result.CompactPath,
+                    JsonSegment.Create(writer.GetSequence(startPosition, length)));
                 continue;
             }
 
-            _jsonWriter.Reset(GetVariableWriter());
-            var startPosition = _variableWriter.Position;
-            _jsonWriter.WriteStartObject();
-            _jsonWriter.WritePropertyName(requirement1.Key);
-            WriteCompositeResultValueUnsafe(value1);
-            _jsonWriter.WritePropertyName(requirement2.Key);
-            WriteCompositeResultValueUnsafe(value2);
-            _jsonWriter.WritePropertyName(requirement3.Key);
-            WriteCompositeResultValueUnsafe(value3);
-            _jsonWriter.WriteEndObject();
-
-            var entry = TryCreateVariableValuesUnsafe(
-                result, startPosition, ref additionalPaths, nextIndex, out var dedupIndex);
-            AddLeafKeyUnsafe(ref leafKey, dedupIndex);
+            var entry = TryCreateThreeFallbackVariableValuesUnsafe(
+                writer,
+                result,
+                requirement1.Key,
+                value1,
+                requirement2.Key,
+                value2,
+                requirement3.Key,
+                value3,
+                ref additionalPaths,
+                nextIndex);
 
             if (entry is null)
             {
@@ -3218,6 +4409,113 @@ AddErrors_Next:
         }
 
         return FinalizeVariableValueSetsUnsafe(variableValueSets, ref additionalPaths, nextIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private VariableValues? TryCreateThreeFallbackVariableValuesUnsafe(
+        ArenaBufferWriter writer,
+        CompositeResultElement result,
+        string key1,
+        CompositeResultElement value1,
+        string key2,
+        CompositeResultElement value2,
+        string key3,
+        CompositeResultElement value3,
+        ref AdditionalPathAccumulator additionalPaths,
+        int nextIndex)
+    {
+        _jsonWriter.Reset(writer);
+        var fallbackStartPosition = writer.Position;
+        _jsonWriter.WriteStartObject();
+        _jsonWriter.WritePropertyName(key1);
+        WriteCompositeResultValueUnsafe(value1);
+        _jsonWriter.WritePropertyName(key2);
+        WriteCompositeResultValueUnsafe(value2);
+        _jsonWriter.WritePropertyName(key3);
+        WriteCompositeResultValueUnsafe(value3);
+        _jsonWriter.WriteEndObject();
+
+        return TryCreateVariableValuesUnsafe(
+            result, fallbackStartPosition, ref additionalPaths, nextIndex, out _);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryGetDirectRequirementLeaf(
+        CompositeResultElement value,
+        bool isNonNullRequirement,
+        out bool skip,
+        out ReadOnlySpan<byte> raw)
+    {
+        if (value.TryGetLeafValueKey(out _, out raw))
+        {
+            skip = false;
+            return true;
+        }
+
+        return TryGetNonLeafRequirement(value, isNonNullRequirement, out skip, out raw);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryGetNonLeafRequirement(
+        CompositeResultElement value,
+        bool isNonNullRequirement,
+        out bool skip,
+        out ReadOnlySpan<byte> raw)
+    {
+        var valueKind = value.ValueKind;
+
+        if (valueKind is JsonValueKind.Undefined
+            || (valueKind is JsonValueKind.Null && isNonNullRequirement))
+        {
+            skip = true;
+            raw = default;
+            return false;
+        }
+
+        skip = false;
+
+        if (valueKind is JsonValueKind.Null)
+        {
+            raw = JsonConstants.NullValue;
+            return true;
+        }
+
+        raw = default;
+        return false;
+    }
+
+    private static bool TryBuildDirectVariablePrefix(
+        byte leadingByte,
+        string key,
+        Span<byte> destination,
+        out int written)
+    {
+        if (key.Length > destination.Length - 4)
+        {
+            written = 0;
+            return false;
+        }
+
+        destination[0] = leadingByte;
+        destination[1] = (byte)'"';
+
+        for (var i = 0; i < key.Length; i++)
+        {
+            var c = key[i];
+
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_')
+            {
+                written = 0;
+                return false;
+            }
+
+            destination[i + 2] = (byte)c;
+        }
+
+        destination[key.Length + 2] = (byte)'"';
+        destination[key.Length + 3] = (byte)':';
+        written = key.Length + 4;
+        return true;
     }
 
     private ImmutableArray<VariableValues> BuildVariableValueSetsThreeRequirementsSlowPathUnsafe(
@@ -3527,8 +4825,12 @@ AddErrors_Next:
         dedupIndex = nextIndex;
         _variableDedupTable.Add(hash, nextIndex, startPosition, length);
         return new VariableValues(
-            target.CompactPath,
-            JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)));
+            default,
+            JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)))
+        {
+            PathSource = GetTargetPathSourceUnsafe(),
+            PathCursor = target.Cursor.Value
+        };
     }
 
     private VariableValues? TryCreateVariableValuesUnsafe(
@@ -3979,6 +5281,95 @@ AddErrors_Next:
         return buffer;
     }
 
+    private SourceResultElement GetDataElement(
+        SelectionPath sourcePath,
+        SourceResultElement current,
+        int firstSegment)
+    {
+        for (var i = firstSegment; i < sourcePath.Length; i++)
+        {
+            if (current.ValueKind != JsonValueKind.Object)
+            {
+                return current.ValueKind is JsonValueKind.Null ? current : default;
+            }
+
+            var segment = sourcePath[i];
+
+            switch (segment.Kind)
+            {
+                case SelectionPathSegmentKind.Root or SelectionPathSegmentKind.Field:
+                    if (!current.TryGetProperty(segment.Name, out current))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                case SelectionPathSegmentKind.InlineFragment:
+                    if (!TryMatchInlineFragmentType(current, segment.Name))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                default:
+                    throw ThrowHelper.SegmentKindNotSupported(segment.Kind);
+            }
+        }
+
+        return current;
+    }
+
+    private SourceResultElement GetDataElement(
+        SelectionPath sourcePath,
+        ReadOnlySpan<byte> utf8FieldNames,
+        ReadOnlySpan<int> utf8FieldNameEnds,
+        SourceResultElement current,
+        int firstSegment)
+    {
+        var start = firstSegment > 0 && sourcePath.Length > 0
+            ? utf8FieldNameEnds[firstSegment - 1]
+            : 0;
+
+        for (var i = firstSegment; i < sourcePath.Length; i++)
+        {
+            if (current.ValueKind != JsonValueKind.Object)
+            {
+                return current.ValueKind is JsonValueKind.Null ? current : default;
+            }
+
+            var segment = sourcePath[i];
+
+            switch (segment.Kind)
+            {
+                case SelectionPathSegmentKind.Root or SelectionPathSegmentKind.Field:
+                    var end = utf8FieldNameEnds[i];
+
+                    if (!current.TryGetProperty(utf8FieldNames[start..end], out current))
+                    {
+                        return default;
+                    }
+
+                    start = end;
+                    break;
+
+                case SelectionPathSegmentKind.InlineFragment:
+                    if (!TryMatchInlineFragmentType(current, segment.Name))
+                    {
+                        return default;
+                    }
+
+                    break;
+
+                default:
+                    throw ThrowHelper.SegmentKindNotSupported(segment.Kind);
+            }
+        }
+
+        return current;
+    }
+
     private SourceResultElement GetDataElement(SelectionPath sourcePath, SourceSchemaResult result)
     {
         // A source schema client can resolve the root field of a response while it reads it. The
@@ -4242,6 +5633,17 @@ AddErrors_Next:
             $"The path segment '{parent}' does not exist in the data.");
     }
 
+    private CompositeResultElement GetStartResult(in VariableValues variableValues)
+    {
+        if (variableValues.PathSource is { IsCurrent: true } source
+            && ReferenceEquals(source.Document, _result))
+        {
+            return source.GetElement(variableValues.PathCursor);
+        }
+
+        return GetStartResult(variableValues.Path);
+    }
+
     private CompositeResultElement GetStartResult(CompactPath path)
     {
         var element = _result.Data;
@@ -4450,10 +5852,10 @@ AddErrors_Next:
         ReturnPooled(ref _reuseTargetCursors);
         ReturnPooled(ref _reuseProducerCursors);
         ReturnPooled(ref _reuseTargetObjects);
-        ReturnPooled(ref _reuseMatches);
         ReturnPooled(ref _reuseProducerHits);
         ReturnPooled(ref _reuseProducerRows);
         ReturnPooled(ref _reuseKeys);
+        ReturnPooled(ref _previousTargetGroups);
         ReturnPooled(ref _leafRowOffsets);
         ReturnPooled(ref _leafRowOffsetEntries);
 
@@ -4475,6 +5877,40 @@ AddErrors_Next:
         _valueCompletion.Clean();
     }
 
+    private void ReturnPathSegmentsUnsafe(ReadOnlySpan<AliasBatchMergeItem> items)
+    {
+        for (var i = 0; i < items.Length; i++)
+        {
+            ReturnPathSegmentsUnsafe(items[i].Path, items[i].AdditionalPaths, _seenPaths);
+        }
+
+        _seenPaths.Clear();
+    }
+
+    private void ReturnPathSegmentsUnsafe(CompactPath path, CompactPathSegment additionalPaths)
+    {
+        ReturnPathSegmentsUnsafe(path, additionalPaths, _seenPaths);
+        _seenPaths.Clear();
+    }
+
+    private void ReturnPathSegmentsUnsafe(
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        HashSet<int[]> seen)
+    {
+        ReturnPathSegmentsUnsafe(path, seen);
+
+        if (additionalPaths.Source is not null)
+        {
+            return;
+        }
+
+        foreach (var additionalPath in additionalPaths)
+        {
+            ReturnPathSegmentsUnsafe(additionalPath, seen);
+        }
+    }
+
     private void ReturnPathSegmentsUnsafe(ReadOnlySpan<SourceSchemaResult> results)
     {
         for (var i = 0; i < results.Length; i++)
@@ -4482,18 +5918,28 @@ AddErrors_Next:
             ReturnPathSegmentsUnsafe(results[i], _seenPaths);
         }
 
-        _seenPaths.Clear();
+        if (_seenPaths.Count > 0)
+        {
+            _seenPaths.Clear();
+        }
     }
 
     private void ReturnPathSegmentsUnsafe(SourceSchemaResult result)
     {
         ReturnPathSegmentsUnsafe(result, _seenPaths);
-        _seenPaths.Clear();
+
+        if (_seenPaths.Count > 0)
+        {
+            _seenPaths.Clear();
+        }
     }
 
     private void ReturnPathSegmentsUnsafe(SourceSchemaResult result, HashSet<int[]> seen)
     {
-        ReturnPathSegmentsUnsafe(result.Path, seen);
+        if (result.PathSource is null)
+        {
+            ReturnPathSegmentsUnsafe(result.RawPath, seen);
+        }
 
         // Paths created on first access are not rented from the path pool, so they are not returned.
         if (result.AdditionalPaths.Source is not null)
@@ -4850,6 +6296,50 @@ AddErrors_Next:
         }
 
         /// <summary>
+        /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal
+        /// <paramref name="key"/>.
+        /// </summary>
+        public bool TryGet(
+            ArenaBufferWriter writer,
+            int hash,
+            ReadOnlySpan<byte> key,
+            out int existingIndex)
+        {
+            var bucket = GetBucket(hash);
+
+            for (var probe = 0; probe < ProbeCount; probe++)
+            {
+                var start = bucket * _bucketSize;
+                var end = start + _bucketSize;
+
+                for (var s = start; s < end; s++)
+                {
+                    ref var entry = ref _table[s];
+
+                    if (entry.Index == 0)
+                    {
+                        existingIndex = -1;
+                        return false;
+                    }
+
+                    if (entry.Hash == hash
+                        && entry.Length == key.Length
+                        && writer.SequenceEqual(key, entry.Location))
+                    {
+                        existingIndex = entry.Index - 1;
+                        return true;
+                    }
+                }
+
+                // a full bucket continues in its neighbor
+                bucket ^= 1;
+            }
+
+            existingIndex = -1;
+            return false;
+        }
+
+        /// <summary>
         /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal the
         /// <paramref name="length"/> bytes at <paramref name="location"/>.
         /// </summary>
@@ -4957,6 +6447,23 @@ AddErrors_Next:
             }
 
             _count++;
+        }
+
+        /// <summary>
+        /// Adds an entry without growing the table.
+        /// </summary>
+        /// <returns>
+        /// <c>false</c> if the bucket of the entry and the neighbor of that bucket are full.
+        /// </returns>
+        public bool TryAdd(int hash, int index, int location, int length)
+        {
+            if (!TryInsert(hash, index, location, length))
+            {
+                return false;
+            }
+
+            _count++;
+            return true;
         }
 
         /// <summary>

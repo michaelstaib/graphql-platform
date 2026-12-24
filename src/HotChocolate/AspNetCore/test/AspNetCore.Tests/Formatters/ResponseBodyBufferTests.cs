@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using HotChocolate.AspNetCore.Serialization;
 
 namespace HotChocolate.AspNetCore.Formatters;
 
@@ -38,6 +39,35 @@ public sealed class ResponseBodyBufferTests
         Assert.Equal(expected.WrittenCount, buffer.Length);
         Assert.Equal(expected.WrittenSpan.ToArray(), actual);
         Assert.Equal(3, copies);
+    }
+
+    [Theory]
+    [InlineData(8 * 1024, 8 * 1024, 1)]
+    [InlineData(64 * 1024, 64 * 1024, 1)]
+    [InlineData(65_537, 64 * 1024, 2)]
+    [InlineData(87 * 1024, 64 * 1024, 2)]
+    public async Task CopyTo_Should_RequestSameSizeInEveryStep_When_BodyIsCopied(
+        int bodySize,
+        int sizeHint,
+        int steps)
+    {
+        // arrange
+        var expected = new ArrayBufferWriter<byte>();
+        using var buffer = ResponseBodyBuffer.Rent();
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 0, resumeWriterThreshold: 0));
+        var writer = new CountingPipeWriter(pipe.Writer);
+        var value = 0;
+        Write(buffer, expected, bodySize, ref value);
+
+        // act
+        var hasMore = buffer.CopyTo(writer);
+        await writer.CompleteAsync();
+        var actual = await ReadAllAsync(pipe.Reader);
+
+        // assert
+        Assert.False(hasMore);
+        Assert.Equal(Enumerable.Repeat(sizeHint, steps), writer.SizeHints);
+        Assert.Equal(expected.WrittenSpan.ToArray(), actual);
     }
 
     [Fact]

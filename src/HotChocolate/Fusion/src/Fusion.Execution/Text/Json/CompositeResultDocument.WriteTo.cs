@@ -159,28 +159,19 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             while (remainingRows > 0)
             {
-                var property = reader.ReadProperty();
+                var row = reader.PeekRow();
 
-                if ((ElementFlags.IsInternal & property.Flags) == ElementFlags.IsInternal
-                    || (ElementFlags.IsExcluded & property.Flags) == ElementFlags.IsExcluded)
+                if ((row.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
                 {
-                    remainingRows -= 2;
+                    writer.WritePropertyName(
+                        operation
+                            .GetSelectionById(row.OperationReferenceId)
+                            .Utf8ResponseName);
 
-                    if (remainingRows > 0)
-                    {
-                        reader.Advance(1);
-                    }
-
-                    continue;
+                    WriteValue(reader.Cursor, row);
                 }
 
-                writer.WritePropertyName(
-                    operation
-                        .GetSelectionById(property.SelectionId)
-                        .Utf8ResponseName);
-
-                WriteValue(reader.Cursor, reader.PeekRow());
-                remainingRows -= 2;
+                remainingRows--;
 
                 if (remainingRows > 0)
                 {
@@ -229,6 +220,9 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
     internal ref struct MinimizedRawJsonFormatter
     {
         private const int NoChunk = -1;
+        private const int DirectSourceCacheSize = 16;
+        private const int SharedCacheBytesCapacity = 4096;
+        private const int SharedCacheEntryCapacity = 16;
         private const int SourceResultFlag = (int)ElementFlags.SourceResult << DbRow.FlagsShift;
         private const int SkippedPropertyFlags =
             (int)(ElementFlags.IsInternal | ElementFlags.IsExcluded) << DbRow.FlagsShift;
@@ -241,14 +235,21 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         private int _rowChunkIndex;
         private int _rowChunkLength;
 
-        // The two chunks of source data that were loaded last. A key holds the source document
-        // ID in its low half and the index of the data chunk in its high half.
-        private ref byte _sourceChunk0;
-        private ref byte _sourceChunk1;
-        private long _sourceKey0;
-        private long _sourceKey1;
-        private int _sourceLength0;
-        private int _sourceLength1;
+        // Direct-indexed cache of the most recently read data chunk per source document.
+        private SourceChunkCache _sourceChunks;
+
+        // Overflow cache slot for documents with sourceDocumentId >= DirectSourceCacheSize. The
+        // key holds the source document ID in its low half and the index of the data chunk in its
+        // high half.
+        private ref byte _overflowSourceChunk;
+        private long _overflowSourceKey;
+        private int _overflowSourceLength;
+
+        // Stack-backed cache of formatted JSON for leaf objects shared across multiple references.
+        private readonly Span<byte> _sharedCacheBytes;
+        private readonly Span<SharedObjectCacheEntry> _sharedCacheEntries;
+        private int _sharedCacheBytePosition;
+        private int _sharedCacheEntryCount;
 
         /// <summary>
         /// Initializes a new formatter for <paramref name="document"/>. When
@@ -256,12 +257,25 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         /// are resolved from its property rows.
         /// </summary>
         public MinimizedRawJsonFormatter(CompositeResultDocument document, bool useNameTables)
+            : this(document, useNameTables, [], [])
+        {
+        }
+
+        private MinimizedRawJsonFormatter(
+            CompositeResultDocument document,
+            bool useNameTables,
+            Span<byte> sharedCacheBytes,
+            Span<SharedObjectCacheEntry> sharedCacheEntries)
         {
             _document = document;
             _useNameTables = useNameTables;
             _rowChunkIndex = NoChunk;
-            _sourceKey0 = NoChunk;
-            _sourceKey1 = NoChunk;
+            _sourceChunks = default;
+            _overflowSourceKey = NoChunk;
+            _sharedCacheBytes = sharedCacheBytes;
+            _sharedCacheEntries = sharedCacheEntries;
+            _sharedCacheBytePosition = 0;
+            _sharedCacheEntryCount = 0;
         }
 
         public static bool CanWrite(JsonWriter writer)
@@ -290,11 +304,30 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
                 return;
             }
 
+            if (_document._hasSharedFormattedObjects)
+            {
+                Span<byte> sharedCacheBytes = stackalloc byte[SharedCacheBytesCapacity];
+                Span<SharedObjectCacheEntry> sharedCacheEntries =
+                    stackalloc SharedObjectCacheEntry[SharedCacheEntryCapacity];
+                var cached = new MinimizedRawJsonFormatter(
+                    _document,
+                    _useNameTables,
+                    sharedCacheBytes,
+                    sharedCacheEntries);
+                cached.WriteCore(writer, root, row.NumberOfRows);
+                return;
+            }
+
+            WriteCore(writer, root, row.NumberOfRows);
+        }
+
+        private void WriteCore(JsonWriter writer, Cursor root, int numberOfRows)
+        {
             var maxDepth = writer.Options.MaxDepth == 0 ? 64 : writer.Options.MaxDepth;
 
             writer.WriteRawValueStart([]);
             var emitter = new MinimizedJsonEmitter(writer.InnerWriter, writer.CurrentDepth, maxDepth);
-            WriteObject(ref emitter, root, row.NumberOfRows);
+            WriteObject(ref emitter, root, numberOfRows);
             emitter.Flush();
             writer.WriteRawValueEnd(JsonTokenType.EndObject);
         }
@@ -437,29 +470,36 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
             // The rows of the object lie in one chunk, so the packed cursor value advances by
             // plain increments.
-            var valueCursor = start.Value + 2;
+            var valueCursor = start.Value + 1;
 
             for (;
                 Unsafe.IsAddressLessThan(ref propertyRow, ref end);
-                propertyRow = ref Unsafe.Add(ref propertyRow, 2 * DbRow.Size),
+                propertyRow = ref Unsafe.Add(ref propertyRow, DbRow.Size),
                 entry = ref Unsafe.Add(ref entry, PropertyNameTable.EntrySize),
-                valueCursor += 2)
+                valueCursor++)
             {
-                ref var valueRow = ref Unsafe.Add(ref propertyRow, DbRow.Size);
                 var selectionAndFlags = ReadInt32(ref propertyRow, DbRow.SelectionAndFlagsOffset);
                 var nameLength = ReadInt32(ref entry, PropertyNameTable.LengthOffset);
 
-                // A property row that still holds what the object template wrote names the
-                // selection of its table entry, and an entry only has a name token when that
-                // selection is neither internal nor excluded.
-                if (selectionAndFlags == ReadInt32(ref entry, 0) && nameLength != 0)
+                // A property row whose slot metadata still matches what the object template wrote
+                // names the selection of its table entry, and an entry only has a name token when
+                // that selection is neither internal nor excluded.
+                if ((selectionAndFlags & DbRow.PreserveSlotMask) == ReadInt32(ref entry, 0) && nameLength != 0)
                 {
                     ref var token = ref Unsafe.Add(ref entry, PropertyNameTable.TokenOffset);
-                    ref var value = ref GetValueBlock(ref valueRow, out var valueLength);
+                    ref var value = ref GetValueBlock(ref propertyRow, selectionAndFlags, out var valueLength);
 
                     if (!Unsafe.IsNullRef(ref value))
                     {
-                        emitter.WriteSeparatedProperty(ref token, nameLength, ref value, valueLength);
+                        if (valueLength <= MinimizedJsonEmitter.BlockSize)
+                        {
+                            emitter.WriteSeparatedProperty(ref token, nameLength, ref value, valueLength);
+                        }
+                        else
+                        {
+                            emitter.WriteSeparatedPropertySpan(ref token, nameLength, ref value, valueLength);
+                        }
+
                         continue;
                     }
 
@@ -470,7 +510,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
                     continue;
                 }
 
-                WriteElementValue(ref emitter, Unsafe.ReadUnaligned<DbRow>(ref valueRow), new Cursor(valueCursor));
+                WriteElementValue(ref emitter, Unsafe.ReadUnaligned<DbRow>(ref propertyRow), new Cursor(valueCursor));
             }
 
             emitter.WriteEndObject();
@@ -502,37 +542,49 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
         /// <summary>
         /// Gets a reference to the raw JSON of the leaf value in the row at
-        /// <paramref name="valueRow"/> when that JSON is at most
-        /// <see cref="MinimizedJsonEmitter.BlockSize"/> bytes long, is written as it is and
-        /// has that many readable bytes; otherwise, a null reference.
+        /// <paramref name="valueRow"/> when that JSON is written as it is and at least
+        /// <paramref name="length"/> and <see cref="MinimizedJsonEmitter.BlockSize"/> bytes are
+        /// readable; otherwise, a null reference.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private ref byte GetValueBlock(ref byte valueRow, out int length)
+        private ref byte GetValueBlock(ref byte valueRow, int selectionAndFlags, out int length)
         {
             var sourceAndType = ReadInt32(ref valueRow, DbRow.SourceAndTypeOffset);
             var tokenType = DbRow.ReadTokenType(sourceAndType);
 
             if (tokenType is ElementTokenType.String or ElementTokenType.Number)
             {
-                var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
-
-                if ((ReadInt32(ref valueRow, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) != 0
-                    && (uint)size <= MinimizedJsonEmitter.BlockSize)
+                if ((selectionAndFlags & SourceResultFlag) != 0)
                 {
+                    var size = DbRow.ReadSizeOrLength(ReadInt32(ref valueRow, DbRow.SizeOffset));
                     var location = DbRow.ReadLocationOrRows(ReadInt32(ref valueRow, DbRow.LocationOrRowsOffset));
                     ref var chunk = ref GetSourceChunk(
                         DbRow.ReadSourceDocumentId(sourceAndType),
                         location,
                         out var chunkLength);
                     var offset = SourceResultDocument.GetDataChunkOffset(location);
+                    var remaining = chunkLength - offset;
 
-                    if (chunkLength - offset >= MinimizedJsonEmitter.BlockSize)
+                    if ((uint)size <= MinimizedJsonEmitter.BlockSize)
+                    {
+                        if (remaining >= MinimizedJsonEmitter.BlockSize)
+                        {
+                            ref var value = ref Unsafe.Add(ref chunk, offset);
+
+                            // A string that is empty or does not start with a quote is written with
+                            // added quotes.
+                            if (tokenType is ElementTokenType.Number || (size != 0 && value == JsonConstants.Quote))
+                            {
+                                length = size;
+                                return ref value;
+                            }
+                        }
+                    }
+                    else if (size <= remaining)
                     {
                         ref var value = ref Unsafe.Add(ref chunk, offset);
 
-                        // A string that is empty or does not start with a quote is written with
-                        // added quotes.
-                        if (tokenType is ElementTokenType.Number || (size != 0 && value == JsonConstants.Quote))
+                        if (tokenType is ElementTokenType.Number || value == JsonConstants.Quote)
                         {
                             length = size;
                             return ref value;
@@ -574,21 +626,19 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
 
                 while (true)
                 {
-                    var property = reader.ReadProperty();
+                    var row = reader.PeekRow();
 
-                    if ((property.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
+                    if ((row.Flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
                     {
-                        var selection = operation.GetSelectionById(property.SelectionId);
+                        var selection = operation.GetSelectionById(row.OperationReferenceId);
                         emitter.WritePropertyName(
                             selection.PaddedUtf8JsonPropertyName,
                             selection.Utf8JsonPropertyNameLength);
 
-                        WriteElementValue(ref emitter, reader.PeekRow(), reader.Cursor);
+                        WriteElementValue(ref emitter, row, reader.Cursor);
                     }
 
-                    remainingRows -= 2;
-
-                    if (remainingRows <= 0)
+                    if (--remainingRows == 0)
                     {
                         break;
                     }
@@ -661,7 +711,7 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             switch (row.TokenType)
             {
                 case ElementTokenType.Reference:
-                    WriteReferencedValue(ref emitter, new Cursor(row.Location));
+                    WriteReferencedValue(ref emitter, new Cursor(row.Location), row.SizeOrLength);
                     break;
 
                 case ElementTokenType.String
@@ -709,18 +759,34 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             }
         }
 
+        // canonicalValue is the cursor value of the object whose formatted JSON the object at
+        // the cursor shares, or zero.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void WriteReferencedValue(ref MinimizedJsonEmitter emitter, Cursor cursor)
+        private void WriteReferencedValue(
+            ref MinimizedJsonEmitter emitter,
+            Cursor cursor,
+            int canonicalValue)
         {
             ref var row = ref GetRow(cursor, out _);
 
             if ((ReadInt32(ref row, DbRow.SelectionAndFlagsOffset) & SourceResultFlag) == 0)
             {
-                var numberOfRows = DbRow.ReadLocationOrRows(ReadInt32(ref row, DbRow.LocationOrRowsOffset));
+                var locationOrRows = ReadInt32(ref row, DbRow.LocationOrRowsOffset);
+                var numberOfRows = DbRow.ReadLocationOrRows(locationOrRows);
 
                 switch (DbRow.ReadTokenType(ReadInt32(ref row, DbRow.SourceAndTypeOffset)))
                 {
                     case ElementTokenType.StartObject:
+                        if (locationOrRows < 0)
+                        {
+                            WriteSharedObject(
+                                ref emitter,
+                                cursor,
+                                numberOfRows,
+                                canonicalValue == 0 ? cursor.Value : canonicalValue);
+                            return;
+                        }
+
                         WriteObject(ref emitter, cursor, numberOfRows);
                         return;
 
@@ -731,6 +797,58 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             }
 
             WriteValue(ref emitter, cursor, Unsafe.ReadUnaligned<DbRow>(ref row));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void WriteSharedObject(
+            ref MinimizedJsonEmitter emitter,
+            Cursor cursor,
+            int numberOfRows,
+            int canonicalValue)
+        {
+            var entries = _sharedCacheEntries;
+            var count = _sharedCacheEntryCount;
+
+            for (var i = 0; i < count; i++)
+            {
+                ref readonly var entry = ref entries[i];
+
+                if (entry.CanonicalValue == canonicalValue)
+                {
+                    emitter.CheckObjectDepth();
+                    emitter.WriteRawValue(_sharedCacheBytes.Slice(entry.Offset, entry.Length));
+                    return;
+                }
+            }
+
+            if (count < entries.Length)
+            {
+                var spanGeneration = emitter.BeginValueCapture(out var captureStart);
+                WriteObject(ref emitter, cursor, numberOfRows);
+
+                if (emitter.TryEndValueCapture(spanGeneration, captureStart, out var captured)
+                    && captured.Length <= _sharedCacheBytes.Length - _sharedCacheBytePosition)
+                {
+                    captured.CopyTo(_sharedCacheBytes[_sharedCacheBytePosition..]);
+                    entries[count] = new SharedObjectCacheEntry(
+                        canonicalValue,
+                        _sharedCacheBytePosition,
+                        captured.Length);
+                    _sharedCacheBytePosition += captured.Length;
+                    _sharedCacheEntryCount = count + 1;
+                }
+
+                return;
+            }
+
+            WriteObject(ref emitter, cursor, numberOfRows);
+        }
+
+        private readonly struct SharedObjectCacheEntry(int canonicalValue, int offset, int length)
+        {
+            public readonly int CanonicalValue = canonicalValue;
+            public readonly int Offset = offset;
+            public readonly int Length = length;
         }
 
         /// <summary>
@@ -790,34 +908,66 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ref byte GetSourceChunk(int sourceDocumentId, int location, out int length)
         {
-            var key = ((long)SourceResultDocument.GetDataChunkIndex(location) << 32) | (uint)sourceDocumentId;
+            var chunkIndex = SourceResultDocument.GetDataChunkIndex(location);
 
-            if (key == _sourceKey0)
+            if ((uint)sourceDocumentId < DirectSourceCacheSize)
             {
-                length = _sourceLength0;
-                return ref _sourceChunk0;
+                ref var slot = ref _sourceChunks[sourceDocumentId];
+
+                if (slot.ChunkIndexPlusOne == chunkIndex + 1)
+                {
+                    length = slot.Length;
+                    return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(slot.Buffer!), slot.Offset);
+                }
+
+                return ref LoadDirectSourceChunk(sourceDocumentId, chunkIndex, out length);
             }
 
-            if (key != _sourceKey1)
-            {
-                LoadSourceChunk(key);
-            }
-
-            length = _sourceLength1;
-            return ref _sourceChunk1;
+            return ref GetOverflowSourceChunk(sourceDocumentId, chunkIndex, out length);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void LoadSourceChunk(long key)
+        private ref byte LoadDirectSourceChunk(int sourceDocumentId, int chunkIndex, out int length)
         {
-            _sourceChunk0 = ref _sourceChunk1;
-            _sourceKey0 = _sourceKey1;
-            _sourceLength0 = _sourceLength1;
+            var segment = _document._sources[sourceDocumentId].GetDataSegment(chunkIndex);
+            ref var slot = ref _sourceChunks[sourceDocumentId];
+            slot.Buffer = segment.Buffer;
+            slot.Offset = segment.Offset;
+            slot.Length = segment.Length;
+            slot.ChunkIndexPlusOne = chunkIndex + 1;
+            length = segment.Length;
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(segment.Buffer), segment.Offset);
+        }
 
-            _sourceChunk1 = ref _document
-                ._sources[(int)key]
-                .GetDataChunk((int)(key >>> 32), out _sourceLength1);
-            _sourceKey1 = key;
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private ref byte GetOverflowSourceChunk(int sourceDocumentId, int chunkIndex, out int length)
+        {
+            var key = ((long)chunkIndex << 32) | (uint)sourceDocumentId;
+
+            if (key != _overflowSourceKey)
+            {
+                _overflowSourceChunk = ref _document
+                    ._sources[sourceDocumentId]
+                    .GetDataChunk(chunkIndex, out _overflowSourceLength);
+                _overflowSourceKey = key;
+            }
+
+            length = _overflowSourceLength;
+            return ref _overflowSourceChunk;
+        }
+
+        [InlineArray(DirectSourceCacheSize)]
+        private struct SourceChunkCache
+        {
+            private CachedSourceChunk _element;
+        }
+
+        private struct CachedSourceChunk
+        {
+            public byte[]? Buffer;
+            public int Offset;
+            public int Length;
+            public int ChunkIndexPlusOne;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -956,21 +1106,21 @@ public sealed partial class CompositeResultDocument : IRawJsonFormatter
             while (current < end)
             {
                 var row = document._metaDb.Get(current);
-                Debug.Assert(row.TokenType is ElementTokenType.PropertyName);
+                Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
 
                 if ((ElementFlags.IsInternal & row.Flags) is ElementFlags.IsInternal
                     || (ElementFlags.IsExcluded & row.Flags) is ElementFlags.IsExcluded)
                 {
-                    current += 2;
+                    current++;
                     continue;
                 }
 
-                writer.WritePropertyName(document.ReadRawValue(row));
+                writer.WritePropertyName(
+                    document._operation
+                        .GetSelectionById(row.OperationReferenceId)
+                        .Utf8ResponseName);
 
-                current++;
-                row = document._metaDb.Get(current);
                 WriteValue(current, row);
-
                 current++;
             }
 

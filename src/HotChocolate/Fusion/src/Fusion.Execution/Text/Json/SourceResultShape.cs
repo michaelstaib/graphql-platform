@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
@@ -156,12 +157,18 @@ internal sealed class SourceResultShape
     {
         var length = field.TokenLength;
 
-        if ((uint)position > (uint)data.Length || data.Length - position < Math.Max(length, sizeof(ulong)))
+        if (data.Length - position < field.MinMatchLength)
         {
             return StartsWithNameTokenAtEnd(data, position, in field);
         }
 
-        var first = BinaryPrimitives.ReadUInt64LittleEndian(data[position..]);
+        ref var start = ref Unsafe.Add(ref MemoryMarshal.GetReference(data), position);
+        var first = Unsafe.ReadUnaligned<ulong>(ref start);
+
+        if (!BitConverter.IsLittleEndian)
+        {
+            first = BinaryPrimitives.ReverseEndianness(first);
+        }
 
         if (((first ^ field.FirstBytes) & field.FirstBytesMask) != 0)
         {
@@ -175,13 +182,23 @@ internal sealed class SourceResultShape
 
         if (length <= 2 * sizeof(ulong))
         {
-            return BinaryPrimitives.ReadUInt64LittleEndian(data[(position + length - sizeof(ulong))..])
-                == field.LastBytes;
+            var last = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, length - sizeof(ulong)));
+
+            if (!BitConverter.IsLittleEndian)
+            {
+                last = BinaryPrimitives.ReverseEndianness(last);
+            }
+
+            return last == field.LastBytes;
         }
 
-        return data.Slice(position + sizeof(ulong), length - sizeof(ulong))
-            .SequenceEqual(_nameTokens.AsSpan(field.TokenOffset + sizeof(ulong), length - sizeof(ulong)));
+        return StartsWithLongNameToken(ref start, length, field.TokenOffset);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool StartsWithLongNameToken(ref byte start, int length, int tokenOffset)
+        => MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref start, sizeof(ulong)), length - sizeof(ulong))
+            .SequenceEqual(_nameTokens.AsSpan(tokenOffset + sizeof(ulong), length - sizeof(ulong)));
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool StartsWithNameTokenAtEnd(ReadOnlySpan<byte> data, int position, in Field field)
@@ -383,6 +400,7 @@ internal sealed class SourceResultShape
                 : 0;
             TokenOffset = tokenOffset;
             TokenLength = nameToken.Length;
+            MinMatchLength = Math.Max(nameToken.Length, sizeof(ulong));
             Child = child;
         }
 
@@ -393,6 +411,7 @@ internal sealed class SourceResultShape
             LastBytes = field.LastBytes;
             TokenOffset = tokenOffset;
             TokenLength = field.TokenLength;
+            MinMatchLength = field.MinMatchLength;
             Child = child;
         }
 
@@ -426,6 +445,11 @@ internal sealed class SourceResultShape
         /// The length of the name token in bytes.
         /// </summary>
         public readonly int TokenLength;
+
+        /// <summary>
+        /// The minimum number of remaining bytes required for the unaligned 8-byte fast match.
+        /// </summary>
+        public readonly int MinMatchLength;
 
         /// <summary>
         /// The node of the value of the field, or <see cref="NoNode"/> when the value has no

@@ -22,6 +22,7 @@ internal sealed partial class FetchResultStore
     private const string TypeNameFieldName = "__typename";
     private const int MaxRowShapeLength = 16;
     private const int MaxRowShapePrefixLength = 128;
+    private const int MaxRowRepresentationLength = 512;
     private static ReadOnlySpan<byte> TypeNameFieldNameUtf8 => "__typename"u8;
 
     private static readonly ArrayPool<EntityResultPath> s_entityResultPathPool =
@@ -38,87 +39,128 @@ internal sealed partial class FetchResultStore
         ArgumentNullException.ThrowIfNull(sourcePath);
         ArgumentNullException.ThrowIfNull(result);
 
-        var dataElement = GetDataElement(sourcePath, result);
-        var errors = containsErrors ? result.Errors : null;
-        var errorTrie = containsErrors ? GetErrorTrie(sourcePath, errors?.Trie) : null;
-        var resultPaths = representation.ResultPaths.AsSpan();
-
         lock (_lock)
         {
             _memory.Add(result);
 
-            try
+            var errors = containsErrors ? result.Errors : null;
+            var added = AddRepresentationResultUnsafe(
+                sourcePath,
+                GetDataElement(sourcePath, result),
+                errors,
+                containsErrors ? GetErrorTrie(sourcePath, errors?.Trie) : null,
+                representation.ResultPaths.AsSpan(),
+                resultSelectionSet);
+
+            // An exception is reported at these paths, so they stay rented when one is thrown.
+            ReturnRepresentationPathSegmentsUnsafe(representation);
+            ReturnPathSegmentsUnsafe(result);
+
+            return added;
+        }
+    }
+
+    public bool AddRepresentationResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sourcePath);
+        ArgumentNullException.ThrowIfNull(document);
+
+        lock (_lock)
+        {
+            _memory.Add(document);
+
+            document.Root.TryGetProperty("data"u8, out var rootData);
+            var added = AddRepresentationResultUnsafe(
+                sourcePath,
+                GetDataElement(sourcePath, rootData, firstSegment: 0),
+                errors: null,
+                errorTrie: null,
+                representation.ResultPaths.AsSpan(),
+                resultSelectionSet);
+
+            // An exception is reported at these paths, so they stay rented when one is thrown.
+            ReturnRepresentationPathSegmentsUnsafe(representation);
+
+            return added;
+        }
+    }
+
+    private bool AddRepresentationResultUnsafe(
+        SelectionPath sourcePath,
+        SourceResultElement dataElement,
+        SourceSchemaErrors? errors,
+        ErrorTrie? errorTrie,
+        ReadOnlySpan<EntityResultPath> resultPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var hasSourceErrors = errors is not null
+            && (!errors.RootErrors.IsDefaultOrEmpty
+                || errorTrie?.FindFirstError() is not null);
+
+        if (dataElement.ValueKind is not JsonValueKind.Array)
+        {
+            if (hasSourceErrors)
             {
-                var hasSourceErrors = errors is not null
-                    && (!errors.RootErrors.IsDefaultOrEmpty
-                        || errorTrie?.FindFirstError() is not null);
-
-                if (dataElement.ValueKind is not JsonValueKind.Array)
-                {
-                    if (hasSourceErrors)
-                    {
-                        return SaveRepresentationSourceErrorsUnsafe(
-                            _result.Data,
-                            errors!,
-                            errorTrie,
-                            resultPaths,
-                            resultSelectionSet);
-                    }
-
-                    return SaveRepresentationProtocolErrorUnsafe(
-                        _result.Data,
-                        ThrowHelper.InvalidRepresentationResultKind(sourcePath, dataElement.ValueKind),
-                        resultPaths,
-                        resultSelectionSet);
-                }
-
-                var resultCount = dataElement.GetArrayLength();
-                if (resultPaths.IsEmpty || resultCount != resultPaths.Length)
-                {
-                    if (hasSourceErrors
-                        && !SaveRepresentationSourceErrorsUnsafe(
-                            _result.Data,
-                            errors!,
-                            errorTrie,
-                            resultPaths,
-                            resultSelectionSet))
-                    {
-                        return false;
-                    }
-
-                    return SaveRepresentationProtocolErrorUnsafe(
-                        _result.Data,
-                        ThrowHelper.RepresentationResultCountMismatch(
-                            sourcePath,
-                            resultCount,
-                            resultPaths.Length),
-                        resultPaths,
-                        resultSelectionSet);
-                }
-
-                if (errors?.RootErrors is { Length: > 0 } rootErrors)
-                {
-                    _errors ??= [];
-
-                    foreach (var rootError in rootErrors)
-                    {
-                        _errors.Add(_errorHandler.Handle(rootError));
-                    }
-                }
-
-                return SaveRepresentationResultUnsafe(
+                return SaveRepresentationSourceErrorsUnsafe(
                     _result.Data,
-                    dataElement,
+                    errors!,
                     errorTrie,
                     resultPaths,
                     resultSelectionSet);
             }
-            finally
+
+            return SaveRepresentationProtocolErrorUnsafe(
+                _result.Data,
+                ThrowHelper.InvalidRepresentationResultKind(sourcePath, dataElement.ValueKind),
+                resultPaths,
+                resultSelectionSet);
+        }
+
+        var resultCount = dataElement.GetArrayLength();
+        if (resultPaths.IsEmpty || resultCount != resultPaths.Length)
+        {
+            if (hasSourceErrors
+                && !SaveRepresentationSourceErrorsUnsafe(
+                    _result.Data,
+                    errors!,
+                    errorTrie,
+                    resultPaths,
+                    resultSelectionSet))
             {
-                ReturnRepresentationPathSegmentsUnsafe(representation);
-                ReturnPathSegmentsUnsafe(result);
+                return false;
+            }
+
+            return SaveRepresentationProtocolErrorUnsafe(
+                _result.Data,
+                ThrowHelper.RepresentationResultCountMismatch(
+                    sourcePath,
+                    resultCount,
+                    resultPaths.Length),
+                resultPaths,
+                resultSelectionSet);
+        }
+
+        if (errors?.RootErrors is { Length: > 0 } rootErrors)
+        {
+            _errors ??= [];
+
+            foreach (var rootError in rootErrors)
+            {
+                _errors.Add(_errorHandler.Handle(rootError));
             }
         }
+
+        return SaveRepresentationResultUnsafe(
+            _result.Data,
+            dataElement,
+            errorTrie,
+            resultPaths,
+            resultSelectionSet);
     }
 
     public RepresentationValue CreateRepresentationVariableValue(
@@ -429,6 +471,23 @@ internal sealed partial class FetchResultStore
         ReadOnlySpan<string> reusedResponseNames,
         out int reusedCount)
     {
+        var hasLeafShape = IsLeafShape(requiredShape);
+
+        if (producers.IsEmpty
+            && hasLeafShape
+            && TryBuildRowRepresentationValueUnsafe(
+                elements,
+                requestVariables,
+                requiredShape,
+                entityTypeName,
+                representationsVariableName,
+                contextValues,
+                out var rowRepresentation))
+        {
+            reusedCount = 0;
+            return rowRepresentation;
+        }
+
         using var representationWriter = new ChunkedArrayWriter();
         var dedupTable = _variableDedupTable;
         var producerTable = producers.IsEmpty ? null : _producerDedupTable ??= new VariableDedupTable();
@@ -439,7 +498,6 @@ internal sealed partial class FetchResultStore
         var variableStartPosition =
             StartRepresentationVariableValueUnsafe(representationsVariableName);
         var nextIndex = 0;
-        var hasLeafShape = IsLeafShape(requiredShape);
         TargetCursorPathSource? targetPathSource = null;
         var rowShape = new RowShape(
             stackalloc byte[MaxRowShapePrefixLength],
@@ -570,6 +628,181 @@ internal sealed partial class FetchResultStore
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Builds the representations of entities whose shape values are all short non-null leaf
+    /// values from the raw bytes of the values.
+    /// </summary>
+    /// <returns>
+    /// <c>false</c> if the shape or an entity needs another way to be written, or if duplicates
+    /// could be missed. The variable writer is at its previous position in this case.
+    /// </returns>
+    private bool TryBuildRowRepresentationValueUnsafe(
+        ReadOnlySpan<CompositeResultElement> elements,
+        IReadOnlyList<ObjectFieldNode> requestVariables,
+        ImmutableArray<RepresentationShapeNode> requiredShape,
+        string entityTypeName,
+        string representationsVariableName,
+        ReadOnlySpan<ContextVariableValue> contextValues,
+        out RepresentationValue value)
+    {
+        value = default;
+
+        // The buffer holds a list separator and one representation. All representations start
+        // with the prefix of the shape, so only the properties behind it change.
+        Span<byte> buffer = stackalloc byte[MaxRowRepresentationLength + 1];
+        buffer[0] = (byte)',';
+        var rowShape = new RowShape(
+            buffer.Slice(1, MaxRowShapePrefixLength),
+            stackalloc int[MaxRowShapeLength]);
+        rowShape.Initialize(requiredShape, entityTypeName);
+
+        if (!rowShape.IsSupported
+            || !CanWriteRowRepresentationsUnsafe(ref rowShape, elements, requiredShape))
+        {
+            return false;
+        }
+
+        var prefix = rowShape.Prefix;
+        var prefixHash = ChunkedArrayWriter.ComputeHashCore(0u, prefix);
+        var propertyBuffer = buffer[(prefix.Length + 1)..];
+        var dedupTable = _variableDedupTable;
+        var writer = GetVariableWriter();
+        var variableStartPosition = writer.Position;
+        var resultPaths = s_entityResultPathPool.Rent(elements.Length);
+        var additionalPaths = new AdditionalPathAccumulator(elements.Length);
+        var completed = false;
+        var nextIndex = 0;
+        TargetCursorPathSource? targetPathSource = null;
+
+        try
+        {
+            StartRepresentationVariableValueUnsafe(representationsVariableName);
+            dedupTable.Initialize(elements.Length);
+
+            foreach (var result in elements)
+            {
+                TryGetShapeRowsUnsafe(ref rowShape, result, requiredShape, out var startCursor);
+                var propertiesLength = CopyRowPropertiesUnsafe(
+                    startCursor,
+                    rowShape.RowOffsets,
+                    requiredShape,
+                    propertyBuffer);
+                var fullHash = ChunkedArrayWriter.ComputeHashCore(
+                    prefixHash,
+                    propertyBuffer[..propertiesLength]);
+                var hash = (int)(fullHash & 0x7FFFFFFF);
+                var length = prefix.Length + propertiesLength;
+                var representation = buffer.Slice(1, length);
+
+                if (dedupTable.TryGet(writer, hash, representation, out var index))
+                {
+                    additionalPaths.Add(index, result);
+                    continue;
+                }
+
+                var item = nextIndex == 0 ? representation : buffer[..(length + 1)];
+                item.CopyTo(writer.GetSpan(item.Length));
+                writer.Advance(item.Length);
+
+                if (!dedupTable.TryAdd(hash, nextIndex, writer.Position - length, length))
+                {
+                    return false;
+                }
+
+                resultPaths[nextIndex] = new EntityResultPath(default, default)
+                {
+                    PathSource = targetPathSource ??= GetTargetPathSourceUnsafe(),
+                    PathCursor = result.Cursor.Value
+                };
+                nextIndex++;
+            }
+
+            value = CompleteRepresentationVariableValueUnsafe(
+                variableStartPosition,
+                requestVariables,
+                contextValues,
+                resultPaths,
+                ref additionalPaths,
+                nextIndex);
+            completed = true;
+            return true;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                writer.ResetTo(variableStartPosition);
+                additionalPaths.Dispose();
+                s_entityResultPathPool.Return(resultPaths, clearArray: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets whether the shape values of all entities are non-null leaf values and no
+    /// representation is longer than <see cref="MaxRowRepresentationLength"/>.
+    /// </summary>
+    private bool CanWriteRowRepresentationsUnsafe(
+        ref RowShape rowShape,
+        ReadOnlySpan<CompositeResultElement> elements,
+        ImmutableArray<RepresentationShapeNode> shape)
+    {
+        // one byte is left for the closing brace
+        var maxValuesLength = MaxRowRepresentationLength
+            - rowShape.Prefix.Length
+            - rowShape.PropertyPrefixesLength
+            - 1;
+
+        foreach (var element in elements)
+        {
+            if (!TryGetShapeRowsUnsafe(ref rowShape, element, shape, out var startCursor))
+            {
+                return false;
+            }
+
+            var remaining = maxValuesLength;
+
+            foreach (var rowOffset in rowShape.RowOffsets)
+            {
+                if (!_result.TryGetLeafValueLength(startCursor + rowOffset, out var length)
+                    || length > remaining)
+                {
+                    return false;
+                }
+
+                remaining -= length;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Copies the properties of a representation and its closing brace to
+    /// <paramref name="destination"/> and returns their length. The values are those in the rows
+    /// at <paramref name="rowOffsets"/> of the object that starts at
+    /// <paramref name="startCursor"/>.
+    /// </summary>
+    private int CopyRowPropertiesUnsafe(
+        CompositeResultDocument.Cursor startCursor,
+        ReadOnlySpan<int> rowOffsets,
+        ImmutableArray<RepresentationShapeNode> shape,
+        Span<byte> destination)
+    {
+        var length = 0;
+
+        for (var i = 0; i < rowOffsets.Length; i++)
+        {
+            var propertyPrefix = shape[i].PropertyPrefixUtf8;
+            propertyPrefix.CopyTo(destination[length..]);
+            length += propertyPrefix.Length;
+            length += _result.CopyLeafValue(startCursor + rowOffsets[i], destination[length..]);
+        }
+
+        destination[length++] = (byte)'}';
+        return length;
     }
 
     // The writer that buffers one representation at a time. It is bound to the buffer of the
@@ -2235,7 +2468,7 @@ internal sealed partial class FetchResultStore
                     target,
                     resultSelectionSet,
                     error,
-                    target.CompactPath))
+                    targetPath))
             {
                 return true;
             }

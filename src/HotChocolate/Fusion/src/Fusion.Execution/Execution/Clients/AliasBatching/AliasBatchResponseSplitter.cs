@@ -26,6 +26,49 @@ internal static class AliasBatchResponseSplitter
     /// there are items.
     /// </param>
     /// <returns>How the response relates to the items of the request.</returns>
+    /// <summary>
+    /// Attempts to split an error-free response document directly into <paramref name="results"/>
+    /// without allocating <see cref="SourceSchemaResult"/> wrappers or a ref-counted owner.
+    /// Returns <c>false</c> when the response carries errors or does not have a valid data object,
+    /// so the caller can fall back to <see cref="TrySplit"/>.
+    /// </summary>
+    public static bool TrySplitNoErrors(
+        SourceResultDocument document,
+        ReadOnlySpan<AliasBatchItem> items,
+        AliasBatchMergeItem[] results)
+    {
+        if (document.Root.TryGetProperty(ErrorsProperty, out var errors)
+            && errors.ValueKind is JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        if (!document.Root.TryGetProperty(DataProperty, out var data)
+            || data.ValueKind is not JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < items.Length; i++)
+        {
+            var variables = items[i].Variables;
+            results[i] = new AliasBatchMergeItem(variables.Path, variables.AdditionalPaths, default);
+        }
+
+        foreach (var property in data.EnumerateObject())
+        {
+            if (!TryResolveItem(property.NameSpan, items, out var index))
+            {
+                return false;
+            }
+
+            var variables = items[index].Variables;
+            results[index] = new AliasBatchMergeItem(variables.Path, variables.AdditionalPaths, property.Value);
+        }
+
+        return true;
+    }
+
     public static AliasBatchSplitStatus TrySplit(
         SourceResultDocument document,
         ReadOnlySpan<AliasBatchItem> items,
@@ -51,12 +94,19 @@ internal static class AliasBatchResponseSplitter
             return AliasBatchSplitStatus.Invalid;
         }
 
-        var roots = ArrayPool<SourceResultElement>.Shared.Rent(items.Length);
+        const int stackRootCursorLimit = 64;
+        uint[]? rentedRootCursors = null;
+        var rootCursors = items.Length <= stackRootCursorLimit
+            ? stackalloc uint[items.Length]
+            : (rentedRootCursors = ArrayPool<uint>.Shared.Rent(items.Length)).AsSpan(0, items.Length);
+
+        if (rentedRootCursors is not null)
+        {
+            rootCursors.Clear();
+        }
 
         try
         {
-            roots.AsSpan(0, items.Length).Clear();
-
             foreach (var property in data.EnumerateObject())
             {
                 if (!TryResolveItem(property.NameSpan, items, out var index))
@@ -64,7 +114,7 @@ internal static class AliasBatchResponseSplitter
                     return AliasBatchSplitStatus.Invalid;
                 }
 
-                roots[index] = property.Value;
+                rootCursors[index] = property.Value._cursor.Value;
             }
 
             var documentOwner = new SourceResultDocumentOwner(document, items.Length);
@@ -72,27 +122,30 @@ internal static class AliasBatchResponseSplitter
             for (var i = 0; i < items.Length; i++)
             {
                 var variables = items[i].Variables;
-                var root = roots[i];
+                var rootCursor = rootCursors[i];
                 var itemErrors = routedErrors?[i];
 
                 results[i] = new SourceSchemaResult(
-                    variables.Path,
+                    in variables,
                     document,
                     documentOwner: documentOwner,
                     // An item whose field the response does not carry has no lookup data.
-                    lookupData: root.ValueKind is JsonValueKind.Undefined ? null : root,
+                    lookupData: rootCursor == 0
+                        ? null
+                        : new SourceResultElement(document, SourceResultDocument.Cursor.FromValue(rootCursor)),
                     errors: itemErrors is null
                         ? null
-                        : SourceSchemaErrors.Create(CollectionsMarshal.AsSpan(itemErrors)),
-                    additionalPaths: variables.AdditionalPaths);
+                        : SourceSchemaErrors.Create(CollectionsMarshal.AsSpan(itemErrors)));
             }
 
             return AliasBatchSplitStatus.Split;
         }
         finally
         {
-            roots.AsSpan(0, items.Length).Clear();
-            ArrayPool<SourceResultElement>.Shared.Return(roots);
+            if (rentedRootCursors is not null)
+            {
+                ArrayPool<uint>.Shared.Return(rentedRootCursors);
+            }
         }
     }
 

@@ -70,6 +70,54 @@
   <data name="DeliveryGroup_InvalidIfVariable" xml:space="preserve">
     <value>The variable '{0}' has an invalid value.</value>
   </data>
+  <data name="DirectHttp11Client_ChunkedResponseEndedPrematurely" xml:space="preserve">
+    <value>The chunked response ended prematurely.</value>
+  </data>
+  <data name="DirectHttp11Client_ChunkLineTooLong" xml:space="preserve">
+    <value>An HTTP chunk header or trailer line exceeded the buffer size.</value>
+  </data>
+  <data name="DirectHttp11Client_InvalidChunkSize" xml:space="preserve">
+    <value>Received an invalid HTTP chunk size.</value>
+  </data>
+  <data name="DirectHttp11Client_InvalidChunkTerminator" xml:space="preserve">
+    <value>Received an invalid HTTP chunk terminator.</value>
+  </data>
+  <data name="DirectHttp11Client_MalformedStatusCode" xml:space="preserve">
+    <value>Received a malformed HTTP status code.</value>
+  </data>
+  <data name="DirectHttp11Client_MalformedStatusLine" xml:space="preserve">
+    <value>Received a malformed HTTP status line.</value>
+  </data>
+  <data name="DirectHttp11Client_ResponseEndedPrematurely" xml:space="preserve">
+    <value>The response ended prematurely.</value>
+  </data>
+  <data name="DirectHttp11Client_ResponseHeadersEndedPrematurely" xml:space="preserve">
+    <value>The response ended prematurely while reading HTTP headers.</value>
+  </data>
+  <data name="DirectHttp11Client_ResponseHeadersTooLarge" xml:space="preserve">
+    <value>The HTTP response headers exceeded the maximum allowed size.</value>
+  </data>
+  <data name="DirectHttp11Client_ResponseStatusCodeNotSuccessful" xml:space="preserve">
+    <value>Response status code does not indicate success: {0}.</value>
+  </data>
+  <data name="DirectHttp11Client_UnexpectedResponseContentType" xml:space="preserve">
+    <value>Received a successful response with an unexpected content type.</value>
+  </data>
+  <data name="DirectHttp11Client_UnsupportedResponseVersion" xml:space="preserve">
+    <value>Received an unsupported HTTP response version.</value>
+  </data>
+  <data name="DirectHttp11Pool_ConnectFailed" xml:space="preserve">
+    <value>Failed to connect to '{0}:{1}'.</value>
+  </data>
+  <data name="DirectHttp11Pool_NoAddressResolved" xml:space="preserve">
+    <value>No IP addresses resolved for host '{0}'.</value>
+  </data>
+  <data name="DirectHttp11Pool_UnexpectedReceiveOnNewConnection" xml:space="preserve">
+    <value>The server '{0}:{1}' sent data or closed the connection before a request was sent.</value>
+  </data>
+  <data name="DirectHttp11SendBuffer_RequestBodyTooLarge" xml:space="preserve">
+    <value>The GraphQL HTTP request body is too large.</value>
+  </data>
   <data name="DocumentRewriter_FieldDoesNotExistOnType" xml:space="preserve">
     <value>The field '{0}' does not exist on the type '{1}'.</value>
   </data>
@@ -138,6 +186,12 @@
   </data>
   <data name="FetchResultStore_RepresentationResultCountMismatch" xml:space="preserve">
     <value>The representation result at '{0}' contains {1} entries, but {2} were expected.</value>
+  </data>
+  <data name="FetchResultStore_ResultsEmpty" xml:space="preserve">
+    <value>The results span must contain at least one result.</value>
+  </data>
+  <data name="FetchResultStore_SegmentKindNotSupported" xml:space="preserve">
+    <value>Segment kind {0} is not supported.</value>
   </data>
   <data name="FusionPolicyOptions_ReadOnly" xml:space="preserve">
     <value>The policy options are read-only.</value>
@@ -252,6 +306,9 @@
   </data>
   <data name="ThrowHelper_ReadInvalidUTF16" xml:space="preserve">
     <value>Cannot read invalid UTF-16 JSON text as string. Invalid surrogate value: '{0}'.</value>
+  </data>
+  <data name="ValueCompletion_SelectionSetMissing" xml:space="preserve">
+    <value>Cannot initialize a result object without a selection set.</value>
   </data>
   <data name="VariableValueCollection_VariableAlreadyExists" xml:space="preserve">
     <value>The variable '{0}' already exists in the variable value collection.</value>

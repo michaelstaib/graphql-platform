@@ -28,6 +28,8 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
     private readonly bool _useAliasBatchingForOperationBatches;
     private readonly bool _annotateOperationKind;
     private readonly AliasBatchQueryCache? _aliasBatchQueryCache;
+    private readonly DirectHttp11Client? _directClient;
+    private readonly bool _canUseDirectTransport;
     private bool _disposed;
 
     /// <summary>
@@ -58,7 +60,8 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
         GraphQLHttpClient client,
         HttpSourceSchemaClientConfiguration configuration,
         bool annotateOperationKind,
-        AliasBatchQueryCache? aliasBatchQueryCache)
+        AliasBatchQueryCache? aliasBatchQueryCache,
+        DirectHttp11Client? directClient = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -85,6 +88,11 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
         // source schema does not support request batching.
         _useAliasBatchingForOperationBatches = supportsAliasBatching && !supportsRequestBatching;
         _aliasBatchQueryCache = aliasBatchQueryCache;
+        _directClient = directClient;
+        _canUseDirectTransport = directClient is not null
+            && !annotateOperationKind
+            && configuration.OnBeforeSend is null
+            && configuration.OnAfterReceive is null;
     }
 
     /// <inheritdoc />
@@ -130,7 +138,8 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
                     httpRequest,
                     context,
                     request.Node,
-                    _configuration);
+                    _configuration,
+                    _client);
 
                 httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
                 context.TrackTransport(request.Node, httpRequest.Uri, httpResponse.RawContentType);
@@ -216,7 +225,12 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
                 requests,
                 requiresFileUpload,
                 ref buffer);
-            SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, requests[0].Node, _configuration);
+            SourceSchemaCallbackHelper.ConfigureCallbacks(
+                httpRequest,
+                context,
+                requests[0].Node,
+                _configuration,
+                _client);
 
             var results = ExecuteBatchStreamAsync(context, requests, httpRequest, buffer, cancellationToken);
 
@@ -253,7 +267,12 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
         try
         {
             var httpRequest = CreateHttpRequest(context, in request, ref buffer);
-            SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, request.Node, _configuration);
+            SourceSchemaCallbackHelper.ConfigureCallbacks(
+                httpRequest,
+                context,
+                request.Node,
+                _configuration,
+                _client);
 
             httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
             context.TrackTransport(request.Node, httpRequest.Uri, httpResponse.RawContentType);

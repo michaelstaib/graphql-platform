@@ -10,6 +10,8 @@ namespace HotChocolate.Features;
 public sealed class ReadOnlyFeatureCollection : IFeatureCollection
 {
     private const int MaxItemsCount = 8;
+    private readonly Type? _singleKey;
+    private readonly object? _singleValue;
     private readonly KeyValuePair<Type, object>[]? _items;
     private readonly FrozenDictionary<Type, object>? _features;
     private readonly int _containerRevision;
@@ -24,26 +26,38 @@ public sealed class ReadOnlyFeatureCollection : IFeatureCollection
     {
         ArgumentNullException.ThrowIfNull(features);
 
-        if (features is FeatureCollection featureCollection
-            && featureCollection.TryCopyFeatures(MaxItemsCount, out var items))
+        if (features is FeatureCollection featureCollection)
         {
-            _items = items;
-
-            foreach (var item in items)
+            if (featureCollection.TryGetSingleFeature(out var single))
             {
-                Seal(item.Value);
+                _singleKey = single.Key;
+                _singleValue = single.Value;
+                Seal(single.Value);
+                _containerRevision = features.Revision;
+                return;
+            }
+
+            if (featureCollection.TryCopyFeatures(MaxItemsCount, out var items))
+            {
+                _items = items;
+
+                foreach (var item in items)
+                {
+                    Seal(item.Value);
+                }
+
+                _containerRevision = features.Revision;
+                return;
             }
         }
-        else
-        {
-            var frozenFeatures = features.ToFrozenDictionary();
-            _features = frozenFeatures;
 
-            // todo: this has an issues as it will also seal the defaults.
-            foreach (var feature in frozenFeatures.Values)
-            {
-                Seal(feature);
-            }
+        var frozenFeatures = features.ToFrozenDictionary();
+        _features = frozenFeatures;
+
+        // todo: this has an issues as it will also seal the defaults.
+        foreach (var feature in frozenFeatures.Values)
+        {
+            Seal(feature);
         }
 
         _containerRevision = features.Revision;
@@ -53,7 +67,7 @@ public sealed class ReadOnlyFeatureCollection : IFeatureCollection
     public bool IsReadOnly => true;
 
     /// <inheritdoc />
-    public bool IsEmpty => (_items?.Length ?? _features!.Count) == 0;
+    public bool IsEmpty => _singleKey is null && (_items?.Length ?? _features!.Count) == 0;
 
     /// <inheritdoc />
     public int Revision => _containerRevision;
@@ -114,14 +128,38 @@ public sealed class ReadOnlyFeatureCollection : IFeatureCollection
 
     /// <inheritdoc />
     public IEnumerator<KeyValuePair<Type, object>> GetEnumerator()
-        => _items is { } items
+    {
+        if (_singleKey is not null)
+        {
+            return EnumerateSingle(_singleKey, _singleValue!);
+        }
+
+        return _items is { } items
             ? ((IEnumerable<KeyValuePair<Type, object>>)items).GetEnumerator()
             : _features!.GetEnumerator();
+
+        static IEnumerator<KeyValuePair<Type, object>> EnumerateSingle(Type key, object value)
+        {
+            yield return new KeyValuePair<Type, object>(key, value);
+        }
+    }
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
     private bool TryGetValue(Type key, [NotNullWhen(true)] out object? value)
     {
+        if (_singleKey is not null)
+        {
+            if (_singleKey == key)
+            {
+                value = _singleValue!;
+                return true;
+            }
+
+            value = null;
+            return false;
+        }
+
         if (_items is { } items)
         {
             foreach (var item in items)

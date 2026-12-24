@@ -314,6 +314,90 @@ public sealed partial class SourceResultDocument
                 TrackEnd(ref metaDb);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void CloseContainer(
+                scoped ref MetaDb metaDb,
+                JsonTokenType startTokenType,
+                JsonTokenType endTokenType,
+                Cursor startCursor,
+                int startLocation,
+                int endLocation,
+                int sizeOrLength,
+                bool hasComplexChildren,
+                int shapeNode)
+            {
+                if (_freeRows != 0 && ((startCursor.Value ^ _cursor) >> Cursor.ChunkShift) == 0)
+                {
+                    var rows = (int)(_cursor - startCursor.Value) + 1;
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.Subtract(ref _slot, (rows - 1) * DbRow.Size),
+                        new DbRow(startTokenType, startLocation, sizeOrLength, rows, hasComplexChildren));
+
+                    var endSize = endTokenType is JsonTokenType.EndObject ? Math.Max(shapeNode, 0) : sizeOrLength;
+                    var endHasComplex = endTokenType is JsonTokenType.EndObject && shapeNode >= 0;
+                    Unsafe.WriteUnaligned(
+                        ref _slot,
+                        new DbRow(endTokenType, endLocation, endSize, rows, endHasComplex));
+                    _slot = ref Unsafe.Add(ref _slot, DbRow.Size);
+                    _freeRows--;
+                    _cursor++;
+                    TrackEnd(ref metaDb);
+                    return;
+                }
+
+                CloseContainerAcrossChunks(
+                    ref metaDb,
+                    startTokenType,
+                    endTokenType,
+                    startCursor,
+                    startLocation,
+                    endLocation,
+                    sizeOrLength,
+                    hasComplexChildren,
+                    shapeNode);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private void CloseContainerAcrossChunks(
+                scoped ref MetaDb metaDb,
+                JsonTokenType startTokenType,
+                JsonTokenType endTokenType,
+                Cursor startCursor,
+                int startLocation,
+                int endLocation,
+                int sizeOrLength,
+                bool hasComplexChildren,
+                int shapeNode)
+            {
+                var endCursor = NextCursor;
+                var rows = startCursor.Chunk == endCursor.Chunk
+                    ? endCursor.Row - startCursor.Row + 1
+                    : endCursor.Index - startCursor.Index + 1;
+
+                metaDb.Replace(
+                    startCursor,
+                    startTokenType,
+                    startLocation,
+                    sizeOrLength,
+                    rows,
+                    hasComplexChildren);
+
+                if (endTokenType is JsonTokenType.EndObject)
+                {
+                    Append(
+                        ref metaDb,
+                        endTokenType,
+                        endLocation,
+                        Math.Max(shapeNode, 0),
+                        rows,
+                        hasComplexChildren: shapeNode >= 0);
+                }
+                else
+                {
+                    Append(ref metaDb, endTokenType, endLocation, sizeOrLength, rows, hasComplexChildren: false);
+                }
+            }
+
             /// <summary>
             /// Hands the position of the writer back to <paramref name="metaDb"/>, which then ends
             /// after the last row of the writer.

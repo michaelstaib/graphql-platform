@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using HotChocolate.Execution;
 #if !NITRO
@@ -193,6 +194,78 @@ internal static class ThrowHelper
     public static InvalidOperationException DeliveryPathSelectionSetMissing(string segmentName)
         => new($"Selection path segment '{segmentName}' has no selection set.");
 
+    public static HttpRequestException UnexpectedReceiveOnNewConnection(string host, int port)
+        => new(string.Format(
+            FusionExecutionResources.DirectHttp11Pool_UnexpectedReceiveOnNewConnection,
+            host,
+            port));
+
+    public static HttpRequestException ConnectFailed(
+        string host,
+        int port,
+        Exception? innerException)
+        => new(
+            string.Format(FusionExecutionResources.DirectHttp11Pool_ConnectFailed, host, port),
+            innerException);
+
+    public static HttpRequestException NoAddressResolved(string host)
+        => new(string.Format(
+            FusionExecutionResources.DirectHttp11Pool_NoAddressResolved,
+            host));
+
+    public static HttpRequestException SocketFailed(Exception exception)
+        => new(exception.Message, exception);
+
+    public static InvalidOperationException RequestBodyTooLarge()
+        => new(FusionExecutionResources.DirectHttp11SendBuffer_RequestBodyTooLarge);
+
+    public static NotSupportedException HeaderCaptureNotSupported()
+        => new();
+
+    public static ArgumentOutOfRangeException ErrorHandlingModeOutOfRange(string paramName)
+        => new(paramName);
+
+    public static HttpRequestException ResponseHeadersEndedPrematurely()
+        => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);
+
+    public static HttpRequestException ResponseHeadersTooLarge()
+        => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersTooLarge);
+
+    public static HttpRequestException ResponseEndedPrematurely()
+        => new(FusionExecutionResources.DirectHttp11Client_ResponseEndedPrematurely);
+
+    public static HttpRequestException ChunkedResponseEndedPrematurely()
+        => new(FusionExecutionResources.DirectHttp11Client_ChunkedResponseEndedPrematurely);
+
+    public static HttpRequestException ChunkLineTooLong()
+        => new(FusionExecutionResources.DirectHttp11Client_ChunkLineTooLong);
+
+    public static HttpRequestException InvalidChunkSize()
+        => new(FusionExecutionResources.DirectHttp11Client_InvalidChunkSize);
+
+    public static HttpRequestException InvalidChunkTerminator()
+        => new(FusionExecutionResources.DirectHttp11Client_InvalidChunkTerminator);
+
+    public static HttpRequestException MalformedStatusLine()
+        => new(FusionExecutionResources.DirectHttp11Client_MalformedStatusLine);
+
+    public static HttpRequestException MalformedStatusCode()
+        => new(FusionExecutionResources.DirectHttp11Client_MalformedStatusCode);
+
+    public static HttpRequestException UnsupportedResponseVersion()
+        => new(FusionExecutionResources.DirectHttp11Client_UnsupportedResponseVersion);
+
+    public static InvalidOperationException UnexpectedResponseContentType()
+        => new(FusionExecutionResources.DirectHttp11Client_UnexpectedResponseContentType);
+
+    public static HttpRequestException ResponseStatusCodeNotSuccessful(int statusCode)
+        => new(
+            string.Format(
+                FusionExecutionResources.DirectHttp11Client_ResponseStatusCodeNotSuccessful,
+                statusCode),
+            inner: null,
+            (HttpStatusCode)statusCode);
+
     public static InvalidOperationException OperationPlanTaskCompletedWithoutResult()
         => new("The operation plan task completed without a result.");
 
@@ -250,6 +323,17 @@ internal static class ThrowHelper
             sourcePath,
             actualCount,
             expectedCount));
+
+    public static ArgumentException ResultsEmpty(string paramName)
+        => new(FusionExecutionResources.FetchResultStore_ResultsEmpty, paramName);
+
+    public static NotImplementedException SegmentKindNotSupported(SelectionPathSegmentKind kind)
+        => new(string.Format(
+            FusionExecutionResources.FetchResultStore_SegmentKindNotSupported,
+            kind));
+
+    public static InvalidOperationException SelectionSetMissing()
+        => new(FusionExecutionResources.ValueCompletion_SelectionSetMissing);
 
     public static GraphQLException VariableNotFound(
         string variableName) =>

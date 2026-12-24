@@ -36,7 +36,50 @@ public sealed partial class HttpSourceSchemaClient
             return ExecuteAliasBatchBufferedAsync(context, in request, sink, cancellationToken);
         }
 
-        return ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
+        return _canUseDirectTransport
+            && context.HasExecutionDeadline
+            && request.Variables.Length <= 1
+            && !request.RequiresFileUpload
+            ? ExecuteSingleDirectAsync(context, request, sink, cancellationToken)
+            : ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
+    }
+
+    private async ValueTask ExecuteSingleDirectAsync(
+        OperationPlanContext context,
+        SourceSchemaClientRequest request,
+        ISourceSchemaResultSink sink,
+        CancellationToken cancellationToken)
+    {
+        var node = request.Node;
+        var variables = request.Variables;
+        var variableValues = variables.IsDefaultOrEmpty ? VariableValues.Empty : variables[0];
+        var resultShape = request.ResultShape?.Single;
+
+        var outcome = await _directClient!.TryExecuteSingleAsync(
+            request.OperationSourceText.Value,
+            variableValues,
+            _onError,
+            context.Memory,
+            resultShape,
+            cancellationToken).ConfigureAwait(false);
+
+        if (outcome.Handled)
+        {
+            var document = outcome.Document!;
+            context.TrackTransport(node, _configuration.BaseAddress, outcome.RawContentType);
+
+            if (_configuration.OnSourceSchemaResult is null
+                && !document.Root.TryGetProperty(ErrorsProperty, out _)
+                && sink.TryOnSingleDocumentNoErrors(document))
+            {
+                return;
+            }
+
+            OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
+            return;
+        }
+
+        await ExecuteSingleBufferedAsync(context, request, sink, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask ExecuteSingleBufferedAsync(
@@ -50,18 +93,29 @@ public sealed partial class HttpSourceSchemaClient
         var variables = request.Variables;
         var resultShape = request.ResultShape?.Single;
         var (httpRequest, buffer) = CreateBufferedHttpRequest(context, request);
+
+        // Only the telemetry and a variable batch read the HTTP request after it was sent.
+        var retainedRequest = context.CollectTelemetry || variables.Length > 1 ? httpRequest : null;
         GraphQLHttpResponse? httpResponse = null;
 
         try
         {
             httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-            context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
+            context.TrackTransport(node, retainedRequest?.Uri, httpResponse.RawContentType);
 
             if (variables.Length <= 1)
             {
                 var document = await httpResponse
                     .ReadAsResultAsync(context.Memory, resultShape, cancellationToken)
                     .ConfigureAwait(false);
+
+                if (_configuration.OnSourceSchemaResult is null
+                    && !document.Root.TryGetProperty(ErrorsProperty, out _)
+                    && sink.TryOnSingleDocumentNoErrors(document))
+                {
+                    return;
+                }
+
                 OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
                 return;
             }
@@ -71,7 +125,7 @@ public sealed partial class HttpSourceSchemaClient
                 node,
                 variables,
                 resultShape,
-                httpRequest.Body,
+                retainedRequest!.Body,
                 httpResponse,
                 sink,
                 cancellationToken)
@@ -210,7 +264,12 @@ public sealed partial class HttpSourceSchemaClient
         try
         {
             var httpRequest = CreateHttpRequest(context, in request, ref buffer);
-            SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, request.Node, _configuration);
+            SourceSchemaCallbackHelper.ConfigureCallbacks(
+                httpRequest,
+                context,
+                request.Node,
+                _configuration,
+                _client);
             return (httpRequest, buffer);
         }
         catch
@@ -230,7 +289,12 @@ public sealed partial class HttpSourceSchemaClient
         {
             ref readonly var firstRequest = ref requests.ItemRef(0);
             var httpRequest = CreateHttpBatchRequest(context, requests, firstRequest.RequiresFileUpload, ref buffer);
-            SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, firstRequest.Node, _configuration);
+            SourceSchemaCallbackHelper.ConfigureCallbacks(
+                httpRequest,
+                context,
+                firstRequest.Node,
+                _configuration,
+                _client);
             return (httpRequest, buffer);
         }
         catch

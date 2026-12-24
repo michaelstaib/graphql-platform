@@ -252,10 +252,9 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             return ExecutionStatus.Failed;
         }
 
-        var result = results.Single;
         var hasSomeErrors = results.HasErrors;
 
-        if (result is null)
+        if (results.Count == 0)
         {
             context.AddErrors(
                 ThrowHelper.MissingBatchResult(operation.Id),
@@ -269,14 +268,22 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
 
         try
         {
-            pendingMerge = PendingMerge.RepresentationSingle(
-                this,
-                schemaName,
-                s_entitiesSource,
-                operation.ResultSelectionSet,
-                representation,
-                result,
-                hasSomeErrors);
+            pendingMerge = results.SingleDocument is { } document
+                ? PendingMerge.RepresentationDocument(
+                    this,
+                    schemaName,
+                    s_entitiesSource,
+                    operation.ResultSelectionSet,
+                    representation,
+                    document)
+                : PendingMerge.RepresentationSingle(
+                    this,
+                    schemaName,
+                    s_entitiesSource,
+                    operation.ResultSelectionSet,
+                    representation,
+                    results.Single!,
+                    hasSomeErrors);
             hasPendingMerge = true;
 
             // ExecuteAsync reports the completion of this node right after we return,
@@ -300,7 +307,7 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             }
             else
             {
-                result.Dispose();
+                results.DisposeResults();
             }
 
             diagnosticEvents.SourceSchemaStoreError(context, this, schemaName, exception);

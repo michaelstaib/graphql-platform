@@ -29,6 +29,26 @@ public sealed partial class CompositeResultDocument
         internal const int FlagsBitCount = 8;
         internal const int FlagsMask = 0xFF;
 
+        // Slot-owned metadata preserved in int 1 when a row's value payload is replaced:
+        // OperationReferenceId (22 bits), OperationReferenceType (2 bits), and slot flags
+        // (IsNullable, IsRoot, IsInternal, IsExcluded, IsEnumValue).
+        internal const ElementFlags SlotFlagsMask =
+            ElementFlags.IsNullable
+            | ElementFlags.IsRoot
+            | ElementFlags.IsInternal
+            | ElementFlags.IsExcluded
+            | ElementFlags.IsEnumValue;
+
+        internal const ElementFlags ValueFlagsMask =
+            ElementFlags.Invalidated
+            | ElementFlags.SourceResult
+            | ElementFlags.NullMarker;
+
+        internal const int PreserveSlotMask =
+            OperationReferenceIdMask
+            | (OperationReferenceTypeMask << OperationReferenceTypeShift)
+            | ((int)SlotFlagsMask << FlagsShift);
+
         // Bit layout of _sourceAndType, low to high: TokenType, SourceDocumentId.
         // The layout fills the int exactly.
         internal const int TokenTypeBitCount = 4;
@@ -36,6 +56,11 @@ public sealed partial class CompositeResultDocument
         internal const int SourceDocumentIdShift = TokenTypeBitCount;
         internal const int SourceDocumentIdBitCount = 28;
         internal const int MaxSourceDocumentId = (1 << SourceDocumentIdBitCount) - 1;
+
+        // Bit layout of _locationOrRows: low 29 bits hold Location or NumberOfRows; bit 31 marks
+        // a StartObject whose formatted JSON equals that of another object. SizeOrLength of a
+        // Reference to it holds the cursor value of that object, or zero for the object itself.
+        internal const int SharedFormattedBit = unchecked((int)0x80000000);
 
         // 29 bits parent cursor value + 3 reserved
         private readonly int _parent;

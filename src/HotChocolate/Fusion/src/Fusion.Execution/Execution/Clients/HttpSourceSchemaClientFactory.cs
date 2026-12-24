@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -19,6 +20,9 @@ internal sealed class HttpSourceSchemaClientFactory
     private readonly Lock _sync = new();
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, SharedClientEntry> _sharedClients = [];
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, AliasBatchQueryCache> _aliasBatchQueryCaches = [];
+    private readonly ConditionalWeakTable<
+        SocketsHttpHandler,
+        ConcurrentDictionary<DirectHttp11PoolKey, DirectHttp11Pool>> _directPools = [];
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptionsMonitor<HttpClientFactoryOptions>? _httpClientFactoryOptions;
     private readonly IDisposable? _optionsChangeRegistration;
@@ -139,13 +143,29 @@ internal sealed class HttpSourceSchemaClientFactory
         // IHttpClientFactory creates.
         var handler = handlerFactory.CreateHandler(configuration.HttpClientName);
         var httpClient = new HttpClient(handler, disposeHandler: false) { BaseAddress = configuration.BaseAddress };
+        var directClient = DirectHttp11Client.TryCreate(
+            handler,
+            configuration.BaseAddress,
+            configuration.DefaultAcceptHeaderValue,
+            configuration.BatchingAcceptHeaderValue,
+            GetOrCreateDirectPool);
 
         return new HttpSourceSchemaClient(
             new DefaultGraphQLHttpClient(httpClient, handler),
             configuration,
             schema.GetRequestOptions().AnnotateOperationKind,
-            GetAliasBatchQueryCache(configuration));
+            GetAliasBatchQueryCache(configuration),
+            directClient);
     }
+
+    // The pools are never disposed, because requests may still use them. They become unreachable
+    // together with their handler, and the garbage collector then closes their connections.
+    private DirectHttp11Pool GetOrCreateDirectPool(
+        SocketsHttpHandler handler,
+        DirectHttp11PoolKey key)
+        => _directPools
+            .GetValue(handler, static _ => new())
+            .GetOrAdd(key, static k => new DirectHttp11Pool(k));
 
     private void InvalidateSharedClients()
     {

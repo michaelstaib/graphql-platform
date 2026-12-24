@@ -6,4 +6,6 @@ internal struct PropertyLookupMemo
     public int PropertyRowIndex;
     public bool Valid;
     public bool Hit;
+    public bool IsFlatList;
+    public bool IsObjectField;
 }

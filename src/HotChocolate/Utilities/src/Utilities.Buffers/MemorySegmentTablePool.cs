@@ -22,9 +22,11 @@ internal static class MemorySegmentTablePool
 
     // The number of tables a single bucket retains. The live working set per hot length is on the
     // order of a thousand across concurrent scopes, so each bucket is sized well above that to keep
-    // returns from being dropped. Slots are filled lazily, so an unused bucket costs only the empty
-    // slot array.
+    // returns from being dropped.
     private const int BucketCapacity = 4096;
+
+    // The number of slots a bucket starts with. The slots double on demand up to the capacity.
+    private const int InitialSlotCount = 64;
 
     // The first bucket index. Bucket i holds tables of length (MinLength << i).
     private static readonly Bucket[] s_buckets = CreateBuckets();
@@ -95,7 +97,7 @@ internal static class MemorySegmentTablePool
             return;
         }
 
-        Array.Clear(table, 0, table.Length);
+        ClearTable(table);
         s_buckets[BucketIndex(length)].Return(table);
     }
 
@@ -110,7 +112,17 @@ internal static class MemorySegmentTablePool
             return;
         }
 
+        if (tables.Length == 1)
+        {
+            Return(tables[0]);
+            return;
+        }
+
         var bucketedCount = 0;
+        var firstBucketIndex = -1;
+        var allSameBucket = true;
+        var touchedBucketsMask = 0u;
+        MemorySegment[]? singleTable = null;
 
         for (var i = 0; i < tables.Length; i++)
         {
@@ -119,11 +131,25 @@ internal static class MemorySegmentTablePool
 
             if (length >= MinLength && length <= MaxLength && IsPowerOfTwo(length))
             {
-                Array.Clear(table, 0, length);
+                ClearTable(table);
+                var bucketIndex = BucketIndex(length);
+                touchedBucketsMask |= 1u << bucketIndex;
+
+                if (firstBucketIndex < 0)
+                {
+                    firstBucketIndex = bucketIndex;
+                    singleTable = table;
+                }
+                else if (bucketIndex != firstBucketIndex)
+                {
+                    allSameBucket = false;
+                }
+
                 bucketedCount++;
             }
             else
             {
+                allSameBucket = false;
                 s_fallbackPool.Return(table, clearArray: true);
             }
         }
@@ -133,40 +159,109 @@ internal static class MemorySegmentTablePool
             return;
         }
 
+        if (bucketedCount == 1)
+        {
+            s_buckets[firstBucketIndex].Return(singleTable!);
+            return;
+        }
+
+        if (allSameBucket)
+        {
+            s_buckets[firstBucketIndex].ReturnMany(tables);
+            return;
+        }
+
+#if NET8_0_OR_GREATER
+        if (bucketedCount <= SmallBatchCapacity)
+        {
+            SmallTableBatch inlineBatch = default;
+            Span<MemorySegment[]> groupedInline = inlineBatch;
+            ReturnGrouped(tables, groupedInline, touchedBucketsMask);
+            return;
+        }
+#endif
+
         var grouped = s_batchGroupPool.Rent(bucketedCount);
-        var groupedCount = 0;
 
         try
         {
-            for (var bucketIndex = 0; bucketIndex < s_buckets.Length; bucketIndex++)
-            {
-                var bucketLength = MinLength << bucketIndex;
-                var start = groupedCount;
-
-                for (var i = 0; i < tables.Length; i++)
-                {
-                    var table = tables[i];
-
-                    if (table.Length == bucketLength)
-                    {
-                        grouped[groupedCount++] = table;
-                    }
-                }
-
-                var count = groupedCount - start;
-
-                if (count > 0)
-                {
-                    s_buckets[bucketIndex].ReturnMany(grouped.AsSpan(start, count));
-                }
-            }
+            ReturnGrouped(tables, grouped, touchedBucketsMask);
         }
         finally
         {
-            Array.Clear(grouped, 0, groupedCount);
+            Array.Clear(grouped, 0, bucketedCount);
             s_batchGroupPool.Return(grouped);
         }
     }
+
+    private static void ReturnGrouped(
+        ReadOnlySpan<MemorySegment[]> tables,
+        Span<MemorySegment[]> grouped,
+        uint touchedBucketsMask)
+    {
+        var groupedCount = 0;
+
+        while (touchedBucketsMask != 0)
+        {
+#if NET8_0_OR_GREATER
+            var bucketIndex = BitOperations.TrailingZeroCount(touchedBucketsMask);
+#else
+            var bucketIndex = TrailingZeroCountFallback(touchedBucketsMask);
+#endif
+            touchedBucketsMask &= touchedBucketsMask - 1;
+            var bucketLength = MinLength << bucketIndex;
+            var start = groupedCount;
+
+            for (var i = 0; i < tables.Length; i++)
+            {
+                var table = tables[i];
+
+                if (table.Length == bucketLength)
+                {
+                    grouped[groupedCount++] = table;
+                }
+            }
+
+            var count = groupedCount - start;
+
+            if (count == 1)
+            {
+                s_buckets[bucketIndex].Return(grouped[start]);
+            }
+            else if (count > 1)
+            {
+                s_buckets[bucketIndex].ReturnMany(grouped.Slice(start, count));
+            }
+        }
+    }
+
+    private static void ClearTable(MemorySegment[] table)
+        => Array.Clear(table, 0, table.Length);
+
+#if NET8_0_OR_GREATER
+    private const int SmallBatchCapacity = 16;
+
+    [System.Runtime.CompilerServices.InlineArray(SmallBatchCapacity)]
+    private struct SmallTableBatch
+    {
+#pragma warning disable CS0169, IDE0044, IDE0051
+        private MemorySegment[] _element0;
+#pragma warning restore CS0169, IDE0044, IDE0051
+    }
+#else
+    private static int TrailingZeroCountFallback(uint value)
+    {
+        var index = 0;
+
+        while ((value & 1u) == 0)
+        {
+            value >>= 1;
+            index++;
+        }
+
+        return index;
+    }
+#endif
 
     private static int RoundUpToBucketLength(int minLength)
     {
@@ -213,17 +308,19 @@ internal static class MemorySegmentTablePool
     private sealed class Bucket
     {
         private readonly int _tableLength;
-        private readonly MemorySegment[]?[] _tables;
+        private readonly int _capacity;
+        private MemorySegment[]?[] _tables;
         private SpinLock _lock;
         private int _index;
 
         public Bucket(int tableLength, int capacity)
         {
             Debug.Assert(tableLength > 0, "Table length must be positive.");
-            Debug.Assert(capacity > 0, "Capacity must be positive.");
+            Debug.Assert(capacity >= InitialSlotCount);
 
             _tableLength = tableLength;
-            _tables = new MemorySegment[capacity][];
+            _capacity = capacity;
+            _tables = new MemorySegment[InitialSlotCount][];
             _lock = new SpinLock(Debugger.IsAttached);
             _index = 0;
         }
@@ -267,7 +364,7 @@ internal static class MemorySegmentTablePool
             {
                 _lock.Enter(ref lockTaken);
 
-                if (_index < _tables.Length)
+                if (_index < _tables.Length || TryGrow())
                 {
                     _tables[_index++] = table;
                 }
@@ -313,7 +410,7 @@ internal static class MemorySegmentTablePool
                         table.Length == _tableLength,
                         "A table returned to a bucket must match the bucket length.");
 
-                    if (_index < _tables.Length)
+                    if (_index < _tables.Length || TryGrow())
                     {
                         _tables[_index++] = table;
                     }
@@ -342,6 +439,19 @@ internal static class MemorySegmentTablePool
                     }
                 }
             }
+        }
+
+        // Doubles the slots and returns false when the bucket is at its capacity. The caller must
+        // hold the lock.
+        private bool TryGrow()
+        {
+            if (_tables.Length >= _capacity)
+            {
+                return false;
+            }
+
+            Array.Resize(ref _tables, Math.Min(_tables.Length * 2, _capacity));
+            return true;
         }
     }
 }

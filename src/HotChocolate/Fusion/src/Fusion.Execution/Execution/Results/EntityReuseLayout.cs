@@ -7,7 +7,9 @@ namespace HotChocolate.Fusion.Execution.Results;
 internal sealed class EntityReuseLayout(
     int selectionSetId,
     int[] keyRowOffsets,
-    int[] fieldRowOffsets)
+    int[] fieldRowOffsets,
+    bool canShareTargets,
+    int[] otherLeafRowOffsets)
 {
     /// <summary>
     /// Gets the ID of the selection set whose objects this layout describes.
@@ -24,6 +26,18 @@ internal sealed class EntityReuseLayout(
     /// <see cref="EntityReuseCandidateList.ResponseNames"/>, from the first row of the object.
     /// </summary>
     public ReadOnlySpan<int> FieldRowOffsets => fieldRowOffsets;
+
+    /// <summary>
+    /// Gets whether targets with equal values can share their formatted JSON. Every selection is
+    /// an unconditional leaf field, and no operation writes to the targets after the lookup.
+    /// </summary>
+    public bool CanShareTargets => canShareTargets;
+
+    /// <summary>
+    /// Gets the value row offsets of leaf selections outside <see cref="KeyRowOffsets"/> and
+    /// <see cref="FieldRowOffsets"/> when <see cref="CanShareTargets"/> is <c>true</c>.
+    /// </summary>
+    public ReadOnlySpan<int> OtherLeafRowOffsets => otherLeafRowOffsets;
 
     /// <summary>
     /// Gets the largest row offset of <see cref="KeyRowOffsets"/> and <see cref="FieldRowOffsets"/>.

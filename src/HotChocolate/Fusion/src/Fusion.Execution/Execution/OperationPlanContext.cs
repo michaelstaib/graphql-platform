@@ -9,6 +9,7 @@ using HotChocolate.Features;
 using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.ApolloFederation;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Execution.Nodes.Serialization;
 using HotChocolate.Fusion.Execution.Results;
@@ -386,18 +387,18 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         return (_transportUris[node.Id], _transportContentTypes[node.Id]);
     }
 
-    internal void CompleteNode(ExecutionNodeResult result)
-        => _executionState.EnqueueForCompletion(result);
+    internal void CompleteNode(in ExecutionNodeResult result)
+        => _executionState.EnqueueForCompletion(in result);
 
-    internal void EnqueuePendingMerge(PendingMerge merge)
-        => _executionState.EnqueueMerge(merge);
+    internal void EnqueuePendingMerge(in PendingMerge merge)
+        => _executionState.EnqueueMerge(in merge);
 
     /// <summary>
     /// Enqueues a pending merge without signaling the executor.
     /// The node must report its completion afterwards, which signals the executor.
     /// </summary>
-    internal void EnqueuePendingMergeBeforeCompletion(PendingMerge merge)
-        => _executionState.EnqueueMergeBeforeCompletion(merge);
+    internal void EnqueuePendingMergeBeforeCompletion(in PendingMerge merge)
+        => _executionState.EnqueueMergeBeforeCompletion(in merge);
 
     internal ImmutableArray<VariableValues> CreateVariableValueSets(
         SelectionPath selectionSet,
@@ -894,6 +895,38 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         }
     }
 
+    internal void AddPartialResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultNoErrors(sourcePath, document, path, additionalPaths, resultSelectionSet);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal void AddPartialResultsNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        IDisposable documentOwner,
+        ReadOnlySpan<AliasBatchMergeItem> items,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultsNoErrors(sourcePath, document, documentOwner, items, resultSelectionSet);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
     internal void AddPartialResults(SourceResultDocument result, ResultSelectionSet resultSelectionSet)
     {
         var canExecutionContinue = _resultStore.AddPartialResults(result, resultSelectionSet);
@@ -918,6 +951,25 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
                 representation,
                 resultSelectionSet,
                 containsErrors);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal void AddRepresentationResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddRepresentationResultNoErrors(
+                sourcePath,
+                document,
+                representation,
+                resultSelectionSet);
 
         if (!canExecutionContinue)
         {

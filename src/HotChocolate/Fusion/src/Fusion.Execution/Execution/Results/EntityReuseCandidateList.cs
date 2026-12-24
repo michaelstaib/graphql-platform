@@ -33,4 +33,25 @@ internal sealed class EntityReuseCandidateList(
     /// key values.
     /// </summary>
     public ReadOnlySpan<EntityReuseLayout> Layouts => layouts;
+
+    /// <summary>
+    /// Gets the candidates of an earlier lookup of the same targets, or <c>null</c>. Targets that
+    /// the earlier lookup fills from one entity have equal keys in this lookup until a value of
+    /// the result is replaced.
+    /// </summary>
+    public EntityReuseCandidateList? PreviousLookup { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether this is the <see cref="PreviousLookup"/> of another lookup.
+    /// </summary>
+    public bool IsPreviousLookup { get; private set; }
+
+    /// <summary>
+    /// Sets <paramref name="previousLookup"/> as the <see cref="PreviousLookup"/> of this lookup.
+    /// </summary>
+    public void LinkTo(EntityReuseCandidateList previousLookup)
+    {
+        PreviousLookup = previousLookup;
+        previousLookup.IsPreviousLookup = true;
+    }
 }

@@ -724,6 +724,97 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     }
 
     [Fact]
+    public async Task ExecuteBufferedAsync_Should_TrackTransport_When_TelemetryIsCollected()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":"a"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 1);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["""0 [0] {"field":"a"}"""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_TrackTransport_When_VariableSetsAreAliasBatched()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["0 [0] \"a\"", "0 [1] \"b\""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Should_TrackTransport_When_VariableSetsAreAliasBatched()
+    {
+        // arrange
+        await using var fixture =
+            await SourceSchemaClientTestFixture.CreateAsync(collectTelemetry: true);
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+
+        // act
+        var results = await ExecuteStreamedAsync(client, context, request);
+
+        // assert
+        var (uri, contentType) = context.GetTransportDetails(fixture.RootNode);
+        results.MatchInlineSnapshots(["0 [0] \"a\"", "0 [1] \"b\""]);
+        Assert.Equal("http://localhost:5000/graphql", uri?.ToString());
+        Assert.Equal("application/json; charset=utf-8", contentType);
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_InvokeReceivedHook_When_CustomClientSetsHookWhileSending()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var graphQLClient = new LateHookGraphQLHttpClient("""{"data":{"field":"a"}}""");
+        await using var client = new HttpSourceSchemaClient(
+            graphQLClient,
+            new HttpSourceSchemaClientConfiguration(
+                "A",
+                new Uri("http://localhost:5000/graphql")));
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 1);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        results.MatchInlineSnapshots(["""0 [0] {"field":"a"}"""]);
+        Assert.Equal(System.Net.HttpStatusCode.OK, graphQLClient.ReceivedStatusCode);
+    }
+
+    [Fact]
     public async Task CanExecuteBuffered_Should_ReturnFalse_When_RequestNeedsIteratorPath()
     {
         // arrange
@@ -785,6 +876,279 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             }
             """);
     }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_UseDirectDocumentPath_When_NoErrorsAndNoCallback()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":"ok"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.SingleDocument);
+            Assert.Null(collector.Single);
+            Assert.Null(collector.AliasBatchItems);
+            Assert.Equal(1, collector.Count);
+            Assert.False(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_UseDirectAliasBatchPath_When_AliasBatchedAndNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_0_field":"a","_1_field":"b"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+        var collector = new SourceSchemaResultCollector(initialCapacity: 2);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.SingleDocument);
+            Assert.NotNull(collector.AliasBatchItems);
+            Assert.Null(collector.Single);
+            Assert.Equal(2, collector.Count);
+            Assert.False(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_FallbackToSourceSchemaResult_When_ResponseHasErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":null},"errors":[{"message":"boom"}]}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Null(collector.SingleDocument);
+            Assert.NotNull(collector.Single);
+            Assert.Equal(1, collector.Count);
+            Assert.True(collector.HasErrors);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnDocument_When_DirectTransportReadsNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"field":"ok"}}"""));
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Equal(
+                """{"data":{"field":"ok"}}""",
+                collector.SingleDocument?.Root.GetRawText());
+            Assert.Null(collector.Single);
+            Assert.Equal(1, collector.Count);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnMergeItems_When_DirectTransportReadsNoErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"_0_field":"a","_1_field":"b"}}"""));
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 2, lookupTypeName: "Query");
+        var collector = new SourceSchemaResultCollector(initialCapacity: 2);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.NotNull(collector.AliasBatchItems);
+            Assert.Null(collector.Single);
+            Assert.Equal(2, collector.Count);
+            Assert.False(collector.HasErrors);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_HandOnResult_When_DirectTransportReadsErrors()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"field":null},"errors":[{"message":"boom"}]}"""));
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount: 0);
+        var collector = new SourceSchemaResultCollector(initialCapacity: 1);
+
+        try
+        {
+            // act
+            await client.ExecuteBufferedAsync(
+                context,
+                request,
+                collector,
+                TestContext.Current.CancellationToken);
+
+            // assert
+            Assert.Null(collector.SingleDocument);
+            Assert.NotNull(collector.Single);
+            Assert.True(collector.HasErrors);
+            Assert.Single(server.CapturedRequests);
+        }
+        finally
+        {
+            collector.DisposeResults();
+        }
+    }
+
+    // The other client fails every send, so only the direct transport can answer a request.
+    private static HttpSourceSchemaClient CreateDirectClient(
+        SourceSchemaClientCapabilities capabilities,
+        Uri baseAddress,
+        SocketsHttpHandler handler,
+        DirectHttp11Pool pool)
+    {
+        var configuration = new HttpSourceSchemaClientConfiguration(
+            "A",
+            baseAddress,
+            capabilities: capabilities);
+        var graphQLClient = new DefaultGraphQLHttpClient(
+            new HttpClient(
+                new StaticResponseHandler(
+                    () => throw new InvalidOperationException("The direct transport was not used."),
+                    "application/json")),
+            disposeInnerClient: true);
+
+        return new HttpSourceSchemaClient(
+            graphQLClient,
+            configuration,
+            annotateOperationKind: false,
+            aliasBatchQueryCache: null,
+            DirectHttp11Client.TryCreate(
+                handler,
+                baseAddress,
+                configuration.DefaultAcceptHeaderValue,
+                configuration.BatchingAcceptHeaderValue,
+                (_, _) => pool));
+    }
+
+    private static DirectHttp11PoolKey CreatePoolKey(Uri uri, SocketsHttpHandler handler)
+        => new(
+            uri.IdnHost,
+            uri.Port,
+            handler.MaxConnectionsPerServer,
+            handler.ConnectTimeout,
+            handler.PooledConnectionLifetime,
+            handler.PooledConnectionIdleTimeout);
 
     private static HttpSourceSchemaClient CreateClient(
         SourceSchemaClientCapabilities capabilities,
@@ -1075,6 +1439,48 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             content.Headers.TryAddWithoutValidation("Content-Type", contentType + "; charset=utf-8");
 
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = content });
+        }
+    }
+
+    /// <summary>
+    /// Sets the state of a request before it delegates the send, and the received hook while the
+    /// inner client is sending.
+    /// </summary>
+    private sealed class LateHookGraphQLHttpClient : GraphQLHttpClient
+    {
+        private readonly DefaultGraphQLHttpClient _innerClient;
+        private GraphQLHttpRequest? _request;
+
+        public LateHookGraphQLHttpClient(string response)
+        {
+            var handler = new StaticResponseHandler(
+                () =>
+                {
+                    _request!.OnMessageReceived =
+                        (_, message, _) => ReceivedStatusCode = message.StatusCode;
+                    return new MemoryStream(Encoding.UTF8.GetBytes(response));
+                },
+                "application/json");
+            _innerClient = new DefaultGraphQLHttpClient(new HttpClient(handler));
+        }
+
+        public System.Net.HttpStatusCode? ReceivedStatusCode { get; private set; }
+
+        public override Task<GraphQLHttpResponse> SendAsync(
+            GraphQLHttpRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            request.State = new RequestCallbackState();
+            _request = request;
+            return _innerClient.SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _innerClient.Dispose();
+            }
         }
     }
 

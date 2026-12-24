@@ -4,6 +4,7 @@ using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Transport;
+using HotChocolate.Fusion.Transport.Http;
 using HotChocolate.Fusion.Transport.Serialization;
 using HotChocolate.Language;
 using HotChocolate.Text.Json;
@@ -127,13 +128,24 @@ internal sealed class AliasBatchedRequestBody : IRequestBody
 
         // The merged operation is built in the request buffer and copied from there, which needs
         // a buffer that exposes what was written to it.
-        if (queryCache is not null
-            && writer.InnerWriter is PooledArrayWriter buffer
-            && queryCache.ShouldStore(in key))
+        if (queryCache?.ShouldStore(in key) is true)
         {
-            var start = buffer.Length;
-            BuildQuery(buffer, items);
-            queryCache.Add(in key, buffer.WrittenSpan[start..]);
+            if (writer.InnerWriter is PooledArrayWriter buffer)
+            {
+                var start = buffer.Length;
+                BuildQuery(buffer, items);
+                queryCache.Add(in key, buffer.WrittenSpan[start..]);
+            }
+            else if (writer.InnerWriter is DirectHttp11SendBuffer directBuffer)
+            {
+                var start = directBuffer.Length;
+                BuildQuery(directBuffer, items);
+                queryCache.Add(in key, directBuffer.WrittenSpan[start..]);
+            }
+            else
+            {
+                BuildQuery(writer.InnerWriter, items);
+            }
         }
         else
         {

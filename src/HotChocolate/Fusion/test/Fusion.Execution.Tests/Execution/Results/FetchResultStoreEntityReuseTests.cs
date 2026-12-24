@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -20,7 +21,14 @@ namespace HotChocolate.Fusion.Execution.Results;
 /// </summary>
 public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
 {
-    private const string OperationText = "{ foos { key code flag name } bars { key code flag name } }";
+    private const string OperationText =
+        """
+        {
+          foos { key code flag name }
+          bars { key code flag name }
+          others { key }
+        }
+        """;
 
     private static readonly FusionSchemaDefinition s_schema = ComposeSchema(
         """
@@ -28,6 +36,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         type Query {
           foos: [Foo]
           bars: [Foo]
+          others: [Foo]
         }
 
         type Foo {
@@ -37,6 +46,19 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
           name: String
         }
         """);
+
+    private const string FoosWithDifferentFlags =
+        """
+        {"key":"a","code":null,"flag":true,"name":null},
+        {"key":"a","code":null,"flag":false,"name":null}
+        """;
+
+    private const string BarsWithDifferentFlags =
+        """
+        {"key":"a","code":1,"flag":true,"name":"is-true"},
+        {"key":"a","code":1,"flag":false,"name":"is-false"},
+        {"key":"b","code":2,"flag":true,"name":"bar-b"}
+        """;
 
     private static readonly SelectionPath s_foos = SelectionPath.Root.AppendField("foos");
     private static readonly SelectionPath s_bars = SelectionPath.Root.AppendField("bars");
@@ -388,6 +410,766 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             scenario.RenderFoos());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_PreviousLookupFilledKey(
+        bool linked)
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"b","code":2,"flag":false,"name":"bar-b"},
+            {"key":"a","code":1,"flag":true,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code", "flag"]);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code", "flag"],
+            ["name"],
+            linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":false,"name":"bar-b"}
+                """,
+                """
+                {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":false,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_FillFromFirstProducer_When_PreviousLookupSkippedIt(
+        bool linked)
+    {
+        // arrange
+        // Both bars have the same key, but the first one has no name for the previous lookup.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":true,"name":null},
+            {"key":"a","code":1,"flag":false,"name":"second"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code", "name"]);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code"],
+            ["flag"],
+            linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"second"}
+                """,
+                """
+                {"key":"a","code":1,"flag":true,"name":"second"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_FillFromSameProducer_When_ReusedKeyValuesDiffer(
+        bool linked)
+    {
+        // arrange
+        // The previous lookup skips the first bar, so the foo has the code of the second one.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":null,"name":"first"},
+            {"key":"a","code":2,"flag":true,"name":"second"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code", "flag"]);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code"],
+            ["name"],
+            linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":2,"flag":true,"name":"second"}
+                """,
+                """
+                {"key":"a","code":2,"flag":true,"name":"second"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_SkipTarget_When_PreviousLookupSkippedNullKey(
+        bool linked)
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":null,"code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":true,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code", "flag"]);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code"],
+            ["name"],
+            linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _, nonNullKeys: true);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            candidates,
+            out var reusedCount,
+            nonNullKeys: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":null,"code":null,"flag":null,"name":null}
+                """,
+                """
+                {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_PreviousLookupFilledSingleKey(
+        bool linked)
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"b","code":2,"flag":false,"name":"bar-b"},
+            {"key":"a","code":1,"flag":true,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["code"], ["name"], linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":"bar-b"}
+                """,
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_KeepTargets_When_PreviousProducerHoldsNoValue(
+        bool linked)
+    {
+        // arrange
+        // The second bar fills the code for the previous lookup, but it has no name.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":true,"name":"bar-a"},
+            {"key":"b","code":2,"flag":true,"name":null}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code"],
+            ["name"],
+            linked ? previous : null);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        remaining.MatchInlineSnapshots(
+            [
+                """
+                {"__fusion_1_key":"b","__fusion_1_code":2}
+                """
+            ]);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":null}
+                """,
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":null}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchOneTargetPerPreviousProducer_When_LookupIsLinked()
+    {
+        // arrange
+        // The plan analysis never links these lookups, because the previous one does not fill the
+        // flag. The name of the second foo shows that its own key is not matched again.
+        using var scenario = Scenario.Create(FoosWithDifferentFlags, BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-true"}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData("a", "b", false)]
+    [InlineData("a", "b", true)]
+    [InlineData("key-longer-than-8-bytes-a", "key-longer-than-8-bytes-b", false)]
+    [InlineData("key-longer-than-8-bytes-a", "key-longer-than-8-bytes-b", true)]
+    public void CreateVariableValueSets_Should_MatchOneTargetPerPreviousProducer_When_KeyIsShortOrLong(
+        string firstKey,
+        string secondKey,
+        bool isCompositeKey)
+    {
+        // arrange
+        // The plan analysis never links these lookups, because the previous one does not match the
+        // key. The name of the second foo shows that its own key is not matched again.
+        using var scenario = Scenario.Create(
+            foos:
+            $$"""
+            {"key":"{{firstKey}}","code":1,"flag":null,"name":null},
+            {"key":"{{secondKey}}","code":1,"flag":null,"name":null}
+            """,
+            bars:
+            $$"""
+            {"key":"{{firstKey}}","code":1,"flag":true,"name":"first"},
+            {"key":"{{secondKey}}","code":1,"flag":true,"name":"second"}
+            """);
+        var previous = scenario.CreateCandidates(["code"], ["flag"]);
+        var candidates = scenario.CreateCandidates(
+            isCompositeKey ? ["key", "flag"] : ["key"],
+            ["name"],
+            previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        Assert.Equal("\"first\"", scenario.RenderFooName(0));
+        Assert.Equal("\"first\"", scenario.RenderFooName(1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_PreviousLookupSharedTargets(
+        bool linked)
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"b","code":2,"flag":false,"name":"bar-b"},
+            {"key":"a","code":1,"flag":true,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"], enableLeafSharing: true);
+        var candidates = scenario.CreateCandidates(
+            ["key", "code"],
+            ["name"],
+            linked ? previous : null,
+            enableLeafSharing: true);
+        scenario.CreateVariableValueSets(previous, out _);
+        var sharingGroupCount = scenario.CountSharingGroups();
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Equal(2, sharingGroupCount);
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":"bar-b"}
+                """,
+                """
+                {"key":"a","code":1,"flag":null,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":null,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchOneTargetPerPreviousProducer_When_HalfOfTargetsRepeatMatch()
+    {
+        // arrange
+        // The plan analysis never links these lookups. The name of the second foo shows that its
+        // own key is not matched again.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
+            """,
+            BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-true"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_LessThanHalfOfTargetsRepeatMatch()
+    {
+        // arrange
+        // The name of the second foo shows that its own key is matched.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
+            """,
+            BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(3, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-false"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchOneTargetPerPreviousProducer_When_AnotherLookupRan()
+    {
+        // arrange
+        // The plan analysis never links these lookups. The name of the second foo shows that the
+        // lookup of the bars in between does not discard what the previous lookup kept.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":1,"flag":true,"name":null},
+            {"key":"a","code":1,"flag":false,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","flag":true,"name":"is-true"},
+            {"key":"a","flag":false,"name":"is-false"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["name"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.FillBars(["key"], ["code"]);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-true"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_ObjectWasAddedAfterPreviousLookup()
+    {
+        // arrange
+        using var scenario = Scenario.Create(FoosWithDifferentFlags, BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.AddOthers("""{"key":"c"}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-false"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_ObjectWasReplacedAfterPreviousLookup()
+    {
+        // arrange
+        using var scenario = Scenario.Create(FoosWithDifferentFlags, BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.RemoveBar(2);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":1,"flag":false,"name":"is-false"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_PreviousLookupRanInAnotherRequest()
+    {
+        // arrange
+        using var scenario = Scenario.Create(FoosWithDifferentFlags, BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.Restart(FoosWithDifferentFlags, BarsWithDifferentFlags);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":null,"flag":true,"name":"is-true"}
+                """,
+                """
+                {"key":"a","code":null,"flag":false,"name":"is-false"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_KeepEveryTarget_When_ErrorWasAddedAfterPreviousLookup()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":true,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "code"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.AddError();
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Equal(0, reusedCount);
+        remaining.MatchInlineSnapshots(
+            [
+                """
+                {"__fusion_1_key":"a","__fusion_1_code":1}
+                """
+            ]);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":null,"name":null}
+                """,
+                """
+                {"key":"a","code":1,"flag":null,"name":null}
+                """
+            ]);
+    }
+
+    [Theory]
+    [InlineData("{ code }")]
+    [InlineData("{ flag }")]
+    public void CreateVariableValueSets_Should_MatchEveryTarget_When_FetchReplacedKeyValue(
+        string selectionSet)
+    {
+        // arrange
+        // The fetch returns another code for the second foo, also when it did not request it. The
+        // flag of that foo is not set before, so the code is the only value that is replaced.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":1,"flag":true,"name":"first"},
+            {"key":"a","code":2,"flag":true,"name":"second"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "code"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.AddFooResult(1, selectionSet, """{"data":{"flag":false,"code":2}}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":null,"name":"first"}
+                """,
+                """
+                {"key":"a","code":2,"flag":false,"name":"second"}
+                """
+            ]);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_MatchOtherTargets_When_TargetWasInvalidatedAfterPreviousLookup()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":false,"name":null},
+            {"key":"a","code":null,"flag":true,"name":null}
+            """,
+            BarsWithDifferentFlags);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "flag"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.InvalidateFoo(2);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal("\"is-true\"", scenario.RenderFooName(0));
+        Assert.Equal("\"is-false\"", scenario.RenderFooName(1));
+        Assert.Equal("null", scenario.RenderFooName(2));
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_AnotherLookupRunsAfterPreviousLookup()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null},
+            {"key":"a","code":null,"flag":true,"name":null},
+            {"key":"b","code":null,"flag":true,"name":null}
+            """,
+            bars:
+            """
+            {"key":"b","code":2,"name":"bar-b"},
+            {"key":"a","code":1,"name":"bar-a"}
+            """);
+        var previous = scenario.CreateCandidates(["key"], ["code"]);
+        var candidates = scenario.CreateCandidates(["key", "code"], ["name"], previous);
+        scenario.CreateVariableValueSets(previous, out _);
+        scenario.FillBars(["key"], ["flag"]);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderEachFoo().MatchInlineSnapshots(
+            [
+                """
+                {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """,
+                """
+                {"key":"a","code":1,"flag":true,"name":"bar-a"}
+                """,
+                """
+                {"key":"b","code":2,"flag":true,"name":"bar-b"}
+                """
+            ]);
+    }
+
     [Fact]
     public void CreateRepresentationVariableValue_Should_FillEveryTarget_When_ProducersHoldSameCompositeKey()
     {
@@ -507,11 +1289,218 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         Assert.Null(fieldName);
     }
 
+    [Fact]
+    public void CreateVariableValueSets_Should_ShareLeafEntitiesAndFormatIdentically_When_DuplicateLeafTargetsExist()
+    {
+        // arrange
+        const string bars = """{"key":"1","code":10,"flag":true,"name":"Alpha"}""";
+        const string foos =
+            """{"key":"1","code":10,"flag":true},{"key":"1","code":10,"flag":true}"""
+            + """,{"key":"1","code":99,"flag":false}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            ["key"],
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderDocumentMinimized().MatchInlineSnapshot(
+            """{"foos":[{"key":"1","code":10,"flag":true,"name":"Alpha"}"""
+            + """,{"key":"1","code":10,"flag":true,"name":"Alpha"}"""
+            + """,{"key":"1","code":99,"flag":false,"name":"Alpha"}]"""
+            + ""","bars":[{"key":"1","code":10,"flag":true,"name":"Alpha"}],"others":null}""");
+    }
+
+    [Theory]
+    [InlineData(1, 2, false)]
+    [InlineData(1, 3, true)]
+    [InlineData(1, 20, false)]
+    [InlineData(2, 2, false)]
+    [InlineData(2, 3, true)]
+    [InlineData(2, 20, false)]
+    public void CreateVariableValueSets_Should_ShareTargetsOfSameProducer_When_TargetsRepeatKeys(
+        int keyCount,
+        int producerCount,
+        bool isLastKeyLong)
+    {
+        // arrange
+        var ids = Enumerable.Range(1, producerCount).ToArray();
+        var bars = string.Join(",", ids.Select(i => RenderEntity(i, $"\"N{i}\"")));
+        var foos = string.Join(",", ids.Concat(ids).Select(i => RenderEntity(i, "null")));
+        using var scenario = Scenario.Create(foos, bars);
+        string[] keyFields = keyCount == 1 ? ["key"] : ["key", "code"];
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            keyFields,
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(producerCount, reusedCount);
+        Assert.Equal(producerCount, scenario.CountSharingGroups());
+        Assert.Equal(
+            $$"""{"foos":[{{bars}},{{bars}}],"bars":[{{bars}}],"others":null}""",
+            scenario.RenderDocumentMinimized());
+
+        // A code that is no key is null, because only equal rows can be shared.
+        string RenderEntity(int id, string name)
+        {
+            var key = isLastKeyLong && id == producerCount ? "key-longer-than-8-bytes" : $"k{id}";
+            var code = keyCount == 1 ? "null" : id.ToString();
+            return $$"""{"key":"{{key}}","code":{{code}},"flag":null,"name":{{name}}}""";
+        }
+    }
+
+    [Theory]
+    [InlineData("", false)]
+    [InlineData(",\"name\":\"old\"", true)]
+    public void CreateVariableValueSets_Should_ChangeValueVersion_When_ReusedValueReplacesSetValue(
+        string nameOfSecondFoo,
+        bool isReplaced)
+    {
+        // arrange
+        // The first foo has no name, so only the second one can hold a value that is replaced.
+        using var scenario = Scenario.Create(
+            foos:
+            $$"""
+            {"key":"a","code":null,"flag":null},
+            {"key":"a","code":null,"flag":null{{nameOfSecondFoo}}}
+            """,
+            bars: """{"key":"a","code":1,"flag":true,"name":"new"}""");
+        var valueVersion = scenario.ValueVersion;
+
+        // act
+        scenario.CreateVariableValueSets(["key"], out _, enableLeafSharing: true);
+
+        // assert
+        Assert.Equal(1, scenario.CountSharingGroups());
+        Assert.Equal("\"new\"", scenario.RenderFooName(1));
+        Assert.Equal(isReplaced, scenario.ValueVersion != valueVersion);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_KeepSelectionOfTarget_When_ValueIsReused()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos: """{"key":"a","code":1,"flag":true,"name":null}""",
+            bars: """{"key":"a","code":1,"flag":true,"name":"bar-a"}""");
+        var selectionId = scenario.GetFirstFooSelectionId("name");
+
+        // act
+        scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Equal(selectionId, scenario.GetFirstFooSelectionId("name"));
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillSingleShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","name":"N{{{i}}}"}"""));
+        var foos = string.Join(",", Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}"}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "["
+            + string.Join(
+                ",",
+                Enumerable.Range(1, 20).Select(
+                    i => $$$"""{"key":"{{{i}}}","code":null,"flag":null,"name":"N{{{i}}}"}"""))
+            + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_ReuseMultiKeyEntities_When_ShortCompositeKeysMatch()
+    {
+        // arrange
+        const string bars =
+            """{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"2","code":20,"flag":false,"name":"Beta"}""";
+        const string foos =
+            """{"key":"1","code":10,"flag":true},{"key":"1","code":10,"flag":true}"""
+            + """,{"key":"2","code":20,"flag":false}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code", "flag"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":true,"name":"Alpha"},{"key":"1","code":10,"flag":true,"name":"Alpha"}"""
+            + """,{"key":"2","code":20,"flag":false,"name":"Beta"}]""");
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SpillMultiShortKeys_When_MoreThanSixteenProducersExist()
+    {
+        // arrange
+        var bars = string.Join(
+            ",",
+            Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"name":"N{{{i}}}"}"""));
+        var foos = string.Join(
+            ",",
+            Enumerable.Range(1, 20).Select(i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}}}"""));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(20, reusedCount);
+        Assert.Equal(
+            "["
+            + string.Join(
+                ",",
+                Enumerable.Range(1, 20).Select(
+                    i => $$$"""{"key":"{{{i}}}","code":{{{i * 10}}},"flag":null,"name":"N{{{i}}}"}"""))
+            + "]",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_SkipTargetWithoutKey_When_FirstKeyIsLongAndNonNullSecondKeyIsNull()
+    {
+        // arrange
+        const string bars = """{"key":"1","code":10,"name":"Alpha"}""";
+        const string foos = """{"key":"1","code":10},{"key":"very-long-identifier-exceeding-8-bytes","code":null}""";
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key", "code"], out var reusedCount, nonNullKeys: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(1, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"1","code":10,"flag":null,"name":"Alpha"}"""
+            + """,{"key":"very-long-identifier-exceeding-8-bytes","code":null,"flag":null,"name":null}]""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);
         private readonly FetchResultStore _store = new();
         private readonly List<MemoryArena> _arenas = [];
+
+        public int ValueVersion => _store.Result.ValueVersion;
 
         public static Scenario Create(string foos, string bars)
         {
@@ -536,19 +1525,74 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         public List<string> CreateVariableValueSets(
             string[] keyFields,
             out int reusedCount,
+            bool nonNullKeys = false,
+            bool enableLeafSharing = false)
+            => CreateVariableValueSets(
+                CreateCandidates(keyFields, ["name"], enableLeafSharing: enableLeafSharing),
+                out reusedCount,
+                nonNullKeys);
+
+        /// <summary>
+        /// Runs a lookup of the <c>foos</c> with the candidates and returns the variables of the
+        /// entities that still have to be fetched.
+        /// </summary>
+        public List<string> CreateVariableValueSets(
+            EntityReuseCandidateList candidates,
+            out int reusedCount,
             bool nonNullKeys = false)
         {
             var remaining = _store.CreateVariableValueSets(
                 [s_foos],
                 [],
-                CreateRequirements(keyFields, nonNullKeys),
-                CreateCandidates(keyFields),
+                CreateRequirements(candidates.KeyResponseNames.ToArray(), nonNullKeys),
+                candidates,
                 out reusedCount);
 
             return remaining
                 .Select(t => Encoding.UTF8.GetString(t.Values.AsSequence().ToArray()))
                 .ToList();
         }
+
+        /// <summary>
+        /// Runs a lookup of the <c>bars</c> that takes the fields of every bar from the
+        /// <c>foos</c>.
+        /// </summary>
+        public void FillBars(string[] keyFields, string[] responseNames)
+        {
+            var remaining = _store.CreateVariableValueSets(
+                [s_bars],
+                [],
+                CreateRequirements(keyFields, nonNullKeys: false),
+                new EntityReuseCandidateList(
+                    [s_foos],
+                    responseNames,
+                    keyFields,
+                    CreateLayouts(keyFields, responseNames, enableLeafSharing: false)),
+                out _);
+            Assert.Empty(remaining);
+        }
+
+        /// <summary>
+        /// Merges the payload of a fetch that requests the selection set into one of the
+        /// <c>foos</c>.
+        /// </summary>
+        public void AddFooResult(int index, string selectionSet, string payload)
+            => AddResult(GetFoo(index).CompactPath, selectionSet, payload);
+
+        public void AddOthers(string others)
+            => AddResult(
+                CompactPath.Root,
+                "{ others { key } }",
+                $$$"""{"data":{"others":[{{{others}}}]}}""");
+
+        public void InvalidateFoo(int index)
+            => GetFoo(index).Invalidate();
+
+        public void RemoveBar(int index)
+            => _store.Result.Data.GetProperty("bars")[index].SetNullValue();
+
+        public void AddError()
+            => _store.AddError(ErrorHelper.NonNullViolation(Path.Root));
 
         /// <summary>
         /// Runs the entity lookup of the <c>foos</c> and returns the representations of the
@@ -572,16 +1616,91 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 RepresentationShapeBuilder.Build(lookupField, requirements, s_schema, "Foo"),
                 "Foo",
                 "representations",
-                CreateCandidates(keyFields),
+                CreateCandidates(keyFields, ["name"]),
                 out reusedCount);
         }
 
-        public string RenderFoos()
+        /// <summary>
+        /// Creates the candidate list that the plan analysis creates for a lookup of the
+        /// <c>foos</c> whose fields the <c>bars</c> hold.
+        /// </summary>
+        public EntityReuseCandidateList CreateCandidates(
+            string[] keyFields,
+            string[] responseNames,
+            EntityReuseCandidateList? previousLookup = null,
+            bool enableLeafSharing = false)
+        {
+            var candidates = new EntityReuseCandidateList(
+                [s_bars],
+                responseNames,
+                keyFields,
+                CreateLayouts(keyFields, responseNames, enableLeafSharing));
+
+            if (previousLookup is not null)
+            {
+                candidates.LinkTo(previousLookup);
+            }
+
+            return candidates;
+        }
+
+        /// <summary>
+        /// Counts the groups of <c>foos</c> that can share one formatted JSON. An element that
+        /// shares with no other one is a group of its own.
+        /// </summary>
+        public int CountSharingGroups()
+        {
+            var document = _store.Result;
+            var canonicalValues = new HashSet<int>();
+            var unsharedCount = 0;
+
+            foreach (var foo in document.Data.GetProperty("foos").EnumerateArray())
+            {
+                var reference = document._metaDb.Get(foo.Cursor);
+                var start = document._metaDb.Get(
+                    new CompositeResultDocument.Cursor(reference.Location));
+                var startBytes = MemoryMarshal.AsBytes(
+                    new ReadOnlySpan<CompositeResultDocument.DbRow>(in start));
+                var locationOrRows = MemoryMarshal.Read<int>(
+                    startBytes[CompositeResultDocument.DbRow.LocationOrRowsOffset..]);
+
+                // The formatter ignores the canonical value of an object without the bit.
+                if ((locationOrRows & CompositeResultDocument.DbRow.SharedFormattedBit) == 0)
+                {
+                    unsharedCount++;
+                    continue;
+                }
+
+                canonicalValues.Add(
+                    reference.SizeOrLength == 0 ? reference.Location : reference.SizeOrLength);
+            }
+
+            return unsharedCount + canonicalValues.Count;
+        }
+
+        public int GetFirstFooSelectionId(string responseName)
+            => _store.Result.Data
+                .GetProperty("foos")[0]
+                .GetProperty(responseName)
+                .AssertSelection()
+                .Id;
+
+        public string RenderDocumentMinimized()
         {
             using var buffer = new PooledArrayWriter();
-            _store.Result.Data.GetProperty("foos").WriteTo(buffer);
+            var writer = new HotChocolate.Text.Json.JsonWriter(buffer, default);
+            _store.Result.WriteDataTo(writer);
             return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
+
+        public string RenderFoos()
+            => Render(_store.Result.Data.GetProperty("foos"));
+
+        public List<string> RenderEachFoo()
+            => _store.Result.Data.GetProperty("foos").EnumerateArray().Select(Render).ToList();
+
+        public string RenderFooName(int index)
+            => Render(GetFoo(index).GetProperty("name"));
 
         public void Dispose()
         {
@@ -591,6 +1710,30 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             {
                 arena.Dispose();
             }
+        }
+
+        private CompositeResultElement GetFoo(int index)
+            => _store.Result.Data.GetProperty("foos")[index];
+
+        private void AddResult(CompactPath path, string selectionSet, string payload)
+        {
+            var sourceArena = new MemoryArena();
+            _arenas.Add(sourceArena);
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            var document = SourceResultDocument.Parse(sourceArena, bytes, bytes.Length);
+            var added = _store.AddPartialResults(
+                SelectionPath.Root,
+                [new SourceSchemaResult(path, document)],
+                ResultSelectionSet.Create(Utf8GraphQLParser.Syntax.ParseSelectionSet(selectionSet)),
+                containsErrors: false);
+            Assert.True(added);
+        }
+
+        private static string Render(CompositeResultElement element)
+        {
+            using var buffer = new PooledArrayWriter();
+            element.WriteTo(buffer);
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
 
         private void Initialize(string foos, string bars)
@@ -647,25 +1790,55 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             return requirements;
         }
 
-        // Mirrors the candidate list that the plan analysis creates for a lookup of the foos
-        // whose name the bars hold.
-        private EntityReuseCandidateList CreateCandidates(string[] keyFields)
-            => new(
-                [s_bars],
-                ["name"],
-                keyFields,
-                [CreateLayout("foos", keyFields), CreateLayout("bars", keyFields)]);
+        private EntityReuseLayout[] CreateLayouts(
+            string[] keyFields,
+            string[] responseNames,
+            bool enableLeafSharing)
+            => [
+                CreateLayout("foos", keyFields, responseNames, enableLeafSharing),
+                CreateLayout("bars", keyFields, responseNames, enableLeafSharing)
+            ];
 
-        private EntityReuseLayout CreateLayout(string rootField, string[] keyFields)
+        private EntityReuseLayout CreateLayout(
+            string rootField,
+            string[] keyFields,
+            string[] responseNames,
+            bool enableLeafSharing)
         {
             var operation = _plan.Operation;
             Assert.True(operation.RootSelectionSet.TryGetSelection(rootField, out var rootSelection));
             var selectionSet = operation.GetSelectionSet(rootSelection);
+            var keyRowOffsets = keyFields.Select(GetRowOffset).ToArray();
+            var fieldRowOffsets = responseNames.Select(GetRowOffset).ToArray();
+            int[] otherLeafRowOffsets;
+
+            if (enableLeafSharing)
+            {
+                var offsets = new List<int>();
+
+                foreach (var selection in selectionSet.Selections)
+                {
+                    var offset = CompositeResultDocument.GetValueRowOffset(selectionSet, selection);
+
+                    if (!fieldRowOffsets.Contains(offset) && !keyRowOffsets.Contains(offset))
+                    {
+                        offsets.Add(offset);
+                    }
+                }
+
+                otherLeafRowOffsets = [.. offsets];
+            }
+            else
+            {
+                otherLeafRowOffsets = [];
+            }
 
             return new EntityReuseLayout(
                 selectionSet.Id,
-                keyFields.Select(GetRowOffset).ToArray(),
-                [GetRowOffset("name")]);
+                keyRowOffsets,
+                fieldRowOffsets,
+                canShareTargets: enableLeafSharing,
+                otherLeafRowOffsets: otherLeafRowOffsets);
 
             int GetRowOffset(string responseName)
             {

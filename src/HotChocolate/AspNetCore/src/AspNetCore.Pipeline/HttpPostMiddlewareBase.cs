@@ -304,7 +304,17 @@ HANDLE_RESULT:
 
         foreach (var request in requests)
         {
-            context.Response.RegisterForDispose(request);
+            // Only a request with variables or extensions holds disposable resources.
+            if (request is not
+                {
+                    Variables: null,
+                    Extensions: null,
+                    VariablesMemoryOwner: null,
+                    ExtensionsMemoryOwner: null
+                })
+            {
+                context.Response.RegisterForDispose(request);
+            }
         }
 
         return requests;

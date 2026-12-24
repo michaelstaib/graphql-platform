@@ -204,4 +204,15 @@ internal static class ThrowHelper
 
     public static InvalidOperationException ResponseBodyBuffer_WriterCompleted()
         => new(ThrowHelper_ResponseBodyBuffer_WriterCompleted);
+
+    public static NotSupportedException FeatureCollection_ReadOnly()
+        => new(ThrowHelper_FeatureCollection_ReadOnly);
+
+    public static InvalidOperationException FeatureCollection_ValueTypeNotFound(Type featureType)
+        => new(string.Format(
+            ThrowHelper_FeatureCollection_ValueTypeNotFound,
+            featureType.FullName));
+
+    public static KeyNotFoundException ContextData_KeyNotFound(string key)
+        => new(string.Format(ThrowHelper_ContextData_KeyNotFound, key));
 }

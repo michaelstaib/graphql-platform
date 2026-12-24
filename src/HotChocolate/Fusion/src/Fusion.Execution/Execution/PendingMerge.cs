@@ -1,8 +1,11 @@
 using System.Buffers;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
+using HotChocolate.Fusion.Text.Json;
 
 namespace HotChocolate.Fusion.Execution;
 
@@ -10,8 +13,8 @@ internal readonly struct PendingMerge
 {
     private readonly PendingMergeKind _kind;
     private readonly ImmutableArray<VariableValues> _variableValueSets;
-    private readonly SourceSchemaResult? _result;
-    private readonly SourceSchemaResult[]? _buffer;
+    private readonly object? _primary;
+    private readonly object? _secondary;
     private readonly int _count;
     private readonly RepresentationValue _representation;
 
@@ -23,8 +26,8 @@ internal readonly struct PendingMerge
         ImmutableArray<VariableValues> variableValueSets,
         bool containsErrors,
         PendingMergeKind kind,
-        SourceSchemaResult? result,
-        SourceSchemaResult[]? buffer,
+        object? primary,
+        object? secondary,
         int count,
         RepresentationValue representation = default)
     {
@@ -35,8 +38,8 @@ internal readonly struct PendingMerge
         _variableValueSets = variableValueSets;
         ContainsErrors = containsErrors;
         _kind = kind;
-        _result = result;
-        _buffer = buffer;
+        _primary = primary;
+        _secondary = secondary;
         _count = count;
         _representation = representation;
     }
@@ -54,7 +57,7 @@ internal readonly struct PendingMerge
     /// representation merge are created from its representation when they are read.
     /// </summary>
     public ImmutableArray<VariableValues> VariableValueSets
-        => _kind is PendingMergeKind.Representation
+        => _kind is PendingMergeKind.Representation or PendingMergeKind.RepresentationDocument
             ? _representation.ToVariableValues()
             : _variableValueSets;
 
@@ -76,8 +79,8 @@ internal readonly struct PendingMerge
             variableValueSets,
             containsErrors,
             PendingMergeKind.Single,
-            result,
-            buffer: null,
+            primary: result,
+            secondary: null,
             count: 1);
 
     public static PendingMerge RepresentationSingle(
@@ -96,8 +99,28 @@ internal readonly struct PendingMerge
             variableValueSets: [],
             containsErrors,
             PendingMergeKind.Representation,
-            result,
-            buffer: null,
+            primary: result,
+            secondary: null,
+            count: 1,
+            representation);
+
+    public static PendingMerge RepresentationDocument(
+        ExecutionNode node,
+        string schemaName,
+        SelectionPath sourcePath,
+        ResultSelectionSet resultSelectionSet,
+        RepresentationValue representation,
+        SourceResultDocument document)
+        => new(
+            node,
+            schemaName,
+            sourcePath,
+            resultSelectionSet,
+            variableValueSets: [],
+            containsErrors: false,
+            PendingMergeKind.RepresentationDocument,
+            primary: document,
+            secondary: null,
             count: 1,
             representation);
 
@@ -118,29 +141,96 @@ internal readonly struct PendingMerge
             variableValueSets,
             containsErrors,
             PendingMergeKind.Multiple,
-            result: null,
-            buffer,
+            primary: buffer,
+            secondary: null,
             count);
+
+    public static PendingMerge SingleDocument(
+        ExecutionNode node,
+        string schemaName,
+        SelectionPath sourcePath,
+        ResultSelectionSet resultSelectionSet,
+        ImmutableArray<VariableValues> variableValueSets,
+        SourceResultDocument document)
+        => new(
+            node,
+            schemaName,
+            sourcePath,
+            resultSelectionSet,
+            variableValueSets,
+            containsErrors: false,
+            PendingMergeKind.SingleDocument,
+            primary: document,
+            secondary: null,
+            count: 1);
+
+    public static PendingMerge SharedDocumentBatch(
+        ExecutionNode node,
+        string schemaName,
+        SelectionPath sourcePath,
+        ResultSelectionSet resultSelectionSet,
+        ImmutableArray<VariableValues> variableValueSets,
+        IDisposable documentOwner,
+        AliasBatchMergeItem[] items,
+        int count)
+        => new(
+            node,
+            schemaName,
+            sourcePath,
+            resultSelectionSet,
+            variableValueSets,
+            containsErrors: false,
+            PendingMergeKind.SharedDocumentBatch,
+            primary: documentOwner,
+            secondary: items,
+            count: count);
 
     public void Apply(OperationPlanContext context)
     {
         switch (_kind)
         {
             case PendingMergeKind.Single:
-                context.AddPartialResult(SourcePath, _result!, ResultSelectionSet, ContainsErrors);
+                context.AddPartialResult(
+                    SourcePath,
+                    Unsafe.As<SourceSchemaResult>(_primary)!,
+                    ResultSelectionSet,
+                    ContainsErrors);
+                break;
+
+            case PendingMergeKind.SingleDocument:
+                var path = _variableValueSets.IsDefaultOrEmpty
+                    ? CompactPath.Root
+                    : _variableValueSets[0].Path;
+                var additionalPaths = _variableValueSets.IsDefaultOrEmpty
+                    ? default
+                    : _variableValueSets[0].AdditionalPaths;
+                context.AddPartialResultNoErrors(
+                    SourcePath,
+                    Unsafe.As<SourceResultDocument>(_primary)!,
+                    path,
+                    additionalPaths,
+                    ResultSelectionSet);
                 break;
 
             case PendingMergeKind.Representation:
                 context.AddRepresentationResult(
                     SourcePath,
-                    _result!,
+                    Unsafe.As<SourceSchemaResult>(_primary)!,
                     _representation,
                     ResultSelectionSet,
                     ContainsErrors);
                 break;
 
+            case PendingMergeKind.RepresentationDocument:
+                context.AddRepresentationResultNoErrors(
+                    SourcePath,
+                    Unsafe.As<SourceResultDocument>(_primary)!,
+                    _representation,
+                    ResultSelectionSet);
+                break;
+
             case PendingMergeKind.Multiple:
-                var buffer = _buffer!;
+                var buffer = Unsafe.As<SourceSchemaResult[]>(_primary)!;
                 try
                 {
                     context.AddPartialResults(
@@ -153,6 +243,28 @@ internal readonly struct PendingMerge
                 {
                     buffer.AsSpan(0, _count).Clear();
                     ArrayPool<SourceSchemaResult>.Shared.Return(buffer);
+                }
+                break;
+
+            case PendingMergeKind.SharedDocumentBatch:
+                var aliasItems = Unsafe.As<AliasBatchMergeItem[]>(_secondary)!;
+                var owner = (IDisposable)_primary!;
+                var document = _primary is SourceResultDocument doc
+                    ? doc
+                    : Unsafe.As<SourceResultDocumentOwner>(_primary)!.Document;
+                try
+                {
+                    context.AddPartialResultsNoErrors(
+                        SourcePath,
+                        document,
+                        owner,
+                        aliasItems.AsSpan(0, _count),
+                        ResultSelectionSet);
+                }
+                finally
+                {
+                    aliasItems.AsSpan(0, _count).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(aliasItems);
                 }
                 break;
         }
@@ -170,14 +282,19 @@ internal readonly struct PendingMerge
         switch (_kind)
         {
             case PendingMergeKind.Single:
-                _result?.Dispose();
+                Unsafe.As<SourceSchemaResult>(_primary)?.Dispose();
+                break;
+
+            case PendingMergeKind.SingleDocument:
+                Unsafe.As<SourceResultDocument>(_primary)?.Dispose();
                 break;
 
             case PendingMergeKind.Representation:
+            case PendingMergeKind.RepresentationDocument:
                 // TODO(apollo-representations): the successful merge path
                 // (FetchResultStore.AddRepresentationResult) returns the representation's pooled
                 // CompactPath segments to the store's local path pool via
-                // ReturnRepresentationPathSegments(_representation) in its finally block. On this
+                // ReturnRepresentationPathSegments(_representation) once it has completed. On this
                 // cancel/error path those segments (every EntityResultPath.Path and its
                 // AdditionalPaths in _representation.ResultPaths) are not returned to the pool and
                 // are only reclaimed later when the FetchResultStore is disposed. Returning them
@@ -186,11 +303,11 @@ internal readonly struct PendingMerge
                 // handle, and DisposeUnmerged also runs from ExecutionState.ClearPendingMerges
                 // where no OperationPlanContext or FetchResultStore is available. Plumbing a store
                 // handle through PendingMerge belongs to the broader in-flight execution refactor.
-                _result?.Dispose();
+                (_primary as IDisposable)?.Dispose();
                 break;
 
             case PendingMergeKind.Multiple:
-                var buffer = _buffer;
+                var buffer = Unsafe.As<SourceSchemaResult[]>(_primary);
                 if (buffer is not null)
                 {
                     foreach (var result in buffer.AsSpan(0, _count))
@@ -202,13 +319,26 @@ internal readonly struct PendingMerge
                     ArrayPool<SourceSchemaResult>.Shared.Return(buffer);
                 }
                 break;
+
+            case PendingMergeKind.SharedDocumentBatch:
+                (_primary as IDisposable)?.Dispose();
+                var aliasItems = Unsafe.As<AliasBatchMergeItem[]>(_secondary);
+                if (aliasItems is not null)
+                {
+                    aliasItems.AsSpan(0, _count).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(aliasItems);
+                }
+                break;
         }
     }
 
     private enum PendingMergeKind
     {
         Single,
+        SingleDocument,
         Representation,
-        Multiple
+        RepresentationDocument,
+        Multiple,
+        SharedDocumentBatch
     }
 }
