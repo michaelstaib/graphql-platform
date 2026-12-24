@@ -4921,6 +4921,35 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void GetResultPaths_Should_ThrowInvalidOperationException_When_ObjectFieldHoldsScalar()
+    {
+        // arrange
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            """
+            {"data":{"foos":[
+              {"id":"1","bar":{"id":"b1"}},
+              {"id":"2","bar":{"id":"b2"}},
+              {"id":"3","bar":"bad"}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => store.GetResultPaths(SelectionPath.Parse("$.foos.bar")));
+
+        // assert
+        Assert.Equal(
+            "Expected the value at result path 'foos[2].bar' for selection path '$.foos.bar' to be "
+                + "an object or list, but found 'String'.",
+            exception.Message);
+    }
+
+    [Fact]
     public void GetResultPaths_Should_ReturnEveryObjectField_When_SelectionSetChangesBetweenObjects()
     {
         // arrange
