@@ -89,7 +89,6 @@ public abstract class ExecutionNode : IOperationPlanNode, IEquatable<ExecutionNo
         var activity = collectTelemetry ? Activity.Current : null;
         IDisposable? scope = null;
         var status = ExecutionStatus.Failed;
-        Exception? error = null;
 
         try
         {
@@ -106,7 +105,6 @@ public abstract class ExecutionNode : IOperationPlanNode, IEquatable<ExecutionNo
         }
         catch (Exception ex)
         {
-            error = ex;
             status = ExecutionStatus.Failed;
             OnError(context, scope, ex);
         }
@@ -118,18 +116,7 @@ public abstract class ExecutionNode : IOperationPlanNode, IEquatable<ExecutionNo
             // execution state's active-node count stays balanced. Otherwise the
             // executor (and its drain) would wait forever for a node that never
             // reports back.
-            var result = new ExecutionNodeResult(
-                Id,
-                activity,
-                status,
-                collectTelemetry ? Stopwatch.GetElapsedTime(start) : default,
-                error,
-                context.GetDependentsToExecute(this),
-                context.GetSkippedDefinitions(this),
-                context.GetVariableValueSets(this),
-                context.GetTransportDetails(this));
-
-            context.CompleteNode(result);
+            context.CompleteNode(context.CreateNodeResult(this, status, activity, start));
         }
     }
 
@@ -308,7 +295,22 @@ public abstract class ExecutionNode : IOperationPlanNode, IEquatable<ExecutionNo
     /// Returns <c>true</c> when a condition fails or, if there are alternatives, when no
     /// alternative has all of its conditions passing.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool IsSkipped(
+        IVariableValueCollection variables,
+        ReadOnlySpan<ExecutionNodeCondition> conditions,
+        ReadOnlySpan<ExecutionNodeCondition[]> alternatives)
+    {
+        if (conditions.IsEmpty && alternatives.IsEmpty)
+        {
+            return false;
+        }
+
+        return IsSkippedByConditions(variables, conditions, alternatives);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsSkippedByConditions(
         IVariableValueCollection variables,
         ReadOnlySpan<ExecutionNodeCondition> conditions,
         ReadOnlySpan<ExecutionNodeCondition[]> alternatives)
