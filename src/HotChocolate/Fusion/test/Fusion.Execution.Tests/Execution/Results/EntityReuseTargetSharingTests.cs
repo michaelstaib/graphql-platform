@@ -303,6 +303,73 @@ public sealed class EntityReuseTargetSharingTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateVariableValueSets_Should_NotShareFormattedJson_When_LeafIsUnset()
+    {
+        // arrange
+        // The first answer misses the flag that its operation selects.
+        var root = CreateFetch(1, "{ foos { key code flag } bars { key name } }");
+        var running = CreateFetch(2, "{ __typename }");
+        var lookup = CreateLookup(LookupId, "name", root);
+        var plan = CreatePlan(root, running, lookup);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+        AddResult(
+            store,
+            sourceArena,
+            root,
+            """
+            {
+              "data": {
+                "foos": [{ "key": "a", "code": null }, { "key": "a", "code": null }],
+                "bars": [{ "key": "a", "name": "Alpha" }]
+              }
+            }
+            """);
+
+        // act
+        store.CreateVariableValueSets(
+            [s_foos],
+            [],
+            lookup.Requirements,
+            GetCandidates(plan),
+            out var reusedCount);
+        AddResult(store, sourceArena, running, """{ "data": { "foos": [{}, { "flag": true }] } }""");
+
+        // assert
+        var document = store.Result;
+        var secondFoo = document.Data.GetProperty("foos")[1];
+        Assert.True(CanShareTargets(plan));
+        Assert.Equal(1, reusedCount);
+        Assert.Equal(0, document._metaDb.Get(secondFoo.Cursor).SizeOrLength);
+        Render(store).MatchInlineSnapshot(
+            """
+            {
+              "foos": [
+                {
+                  "key": "a",
+                  "code": null,
+                  "flag": null,
+                  "name": "Alpha"
+                },
+                {
+                  "key": "a",
+                  "code": null,
+                  "flag": true,
+                  "name": "Alpha"
+                }
+              ],
+              "bars": [
+                {
+                  "key": "a",
+                  "name": "Alpha"
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
     public void AddPartialResults_Should_NullOnlySecondDuplicate_When_LateValueViolatesNonNull()
     {
         // arrange
