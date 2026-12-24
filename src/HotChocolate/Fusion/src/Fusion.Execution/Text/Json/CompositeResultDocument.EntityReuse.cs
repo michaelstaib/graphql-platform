@@ -40,20 +40,35 @@ public sealed partial class CompositeResultDocument
     internal bool AreLeafRowsPopulated(Cursor startCursor, ReadOnlySpan<int> rowOffsets)
         => _metaDb.AreLeafRowsPopulated(startCursor, rowOffsets);
 
+    /// <summary>
+    /// Points <paramref name="referenceSlot"/> to the object at <paramref name="canonicalStart"/>
+    /// if both objects hold the same other leaf values. Values that were set at
+    /// <paramref name="fieldRowOffsets"/> of the object the slot referred to count as replaced.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryShareLeafEntity(
         Cursor referenceSlot,
         Cursor expectedTarget,
         Cursor canonicalStart,
+        ReadOnlySpan<int> fieldRowOffsets,
         ReadOnlySpan<int> otherLeafRowOffsets)
     {
-        if (_metaDb.TryShareLeafEntity(referenceSlot, expectedTarget, canonicalStart, otherLeafRowOffsets))
+        if (!_metaDb.TryShareLeafEntity(referenceSlot, expectedTarget, canonicalStart, otherLeafRowOffsets))
         {
-            _hasSharedFormattedObjects = true;
-            return true;
+            return false;
         }
 
-        return false;
+        _hasSharedFormattedObjects = true;
+
+        if (expectedTarget != canonicalStart)
+        {
+            foreach (var offset in fieldRowOffsets)
+            {
+                TrackValueReplacement(expectedTarget + offset);
+            }
+        }
+
+        return true;
     }
 
     internal RawLeafValueReader CreateRawLeafValueReader() => new(this);
@@ -167,13 +182,24 @@ public sealed partial class CompositeResultDocument
     }
 
     /// <summary>
-    /// The first row of an object that a selection set describes, the ID of that selection set
-    /// and whether the object is invalidated.
+    /// The first row of an object that a selection set describes, the ID of that selection set,
+    /// whether the object is invalidated and the producer that was found for the object.
     /// </summary>
-    internal readonly struct SelectionSetObject(Cursor startCursor, int selectionSetId, bool isInvalidated)
+    internal struct SelectionSetObject(Cursor startCursor, int selectionSetId, bool isInvalidated)
     {
+        // The sign bit marks an invalidated object. Selection set IDs are never negative.
+        private readonly int _idAndInvalidated =
+            isInvalidated ? selectionSetId | int.MinValue : selectionSetId;
+
         public readonly Cursor StartCursor = startCursor;
-        public readonly int SelectionSetId = selectionSetId;
-        public readonly bool IsInvalidated = isInvalidated;
+
+        /// <summary>
+        /// The index of the producer that fills the object, or <c>-1</c> if the object has no key.
+        /// </summary>
+        public int ProducerIndex;
+
+        public readonly int SelectionSetId => _idAndInvalidated & int.MaxValue;
+
+        public readonly bool IsInvalidated => _idAndInvalidated < 0;
     }
 }

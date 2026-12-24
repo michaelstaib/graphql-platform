@@ -746,6 +746,7 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             children[2].Cursor,
             document.GetStartCursor(children[2].Cursor),
             document.GetStartCursor(children[1].Cursor),
+            fieldRowOffsets: [],
             otherLeafRowOffsets: []);
         var buffer = new ReusedSpanBufferWriter();
         var writer = new JsonWriter(

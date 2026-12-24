@@ -12,7 +12,8 @@ internal sealed partial class EntityReuseCandidateMap
     /// An execution node that is none of the built-in node kinds.
     /// </param>
     /// <param name="writers">
-    /// The nodes that write each result field, keyed by result path and response name.
+    /// The IDs of the nodes, or of the operations of a batch node, that write each result field,
+    /// keyed by result path and response name.
     /// </param>
     /// <param name="recorded">
     /// Set to <c>true</c> when the writes of the node are recorded.

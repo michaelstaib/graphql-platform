@@ -91,10 +91,14 @@ internal sealed partial class FetchResultStore : IDisposable
     private int[] _reuseTargetCursors = [];
     private int[] _reuseProducerCursors = [];
     private CompositeResultDocument.SelectionSetObject[] _reuseTargetObjects = [];
-    private int[] _reuseMatches = [];
     private bool[] _reuseProducerHits = [];
     private CompositeResultDocument.DbRow[] _reuseProducerRows = [];
     private byte[] _reuseKeys = [];
+    private EntityReuseCandidateList? _previousLookup;
+    private CompositeResultDocument? _previousLookupDocument;
+    private int _previousLookupShapeVersion;
+    private int _previousLookupValueVersion;
+    private int[] _previousTargetGroups = [];
     private int[] _leafRowOffsets = [];
     private LeafRowOffsetEntry[] _leafRowOffsetEntries = [];
     private int _leafRowOffsetEntryCount;
@@ -1979,10 +1983,8 @@ AddErrors_Next:
         }
 
         EnsureLength(ref _reuseTargetObjects, targets.Length);
-        EnsureLength(ref _reuseMatches, targets.Length);
-
         var targetObjects = _reuseTargetObjects.AsSpan(0, targets.Length);
-        var matches = _reuseMatches.AsSpan(0, targets.Length);
+        var targetGroups = GetTargetGroupsUnsafe(targets.Length, candidates);
 
         // Every target with a key must have a producer before anything is written.
         if (!result.TryGetSelectionSetObjects(targets, targetObjects)
@@ -1990,14 +1992,14 @@ AddErrors_Next:
                 ? (useShortSingleKeys
                     ? TryFindProducersByShortSingleKeyUnsafe(
                         targetObjects,
-                        matches,
+                        targetGroups,
                         layouts,
                         nonNullKeys[0],
                         producerShortKeys[..producerCount],
                         ref rawLeafReader)
                     : TryFindProducersBySingleKeyUnsafe(
                         targetObjects,
-                        matches,
+                        targetGroups,
                         layouts,
                         nonNullKeys[0],
                         producerKeysLength,
@@ -2005,14 +2007,14 @@ AddErrors_Next:
                 : (useShortMultiKeys
                     ? TryFindProducersByShortMultiKeyUnsafe(
                         targetObjects,
-                        matches,
+                        targetGroups,
                         layouts,
                         nonNullKeys,
                         producerShortMultiKeys[..producerCount],
                         ref rawLeafReader)
                     : TryFindProducersUnsafe(
                         targetObjects,
-                        matches,
+                        targetGroups,
                         layouts,
                         nonNullKeys,
                         producerKeysLength,
@@ -2024,6 +2026,7 @@ AddErrors_Next:
         EnsureLength(ref _reuseProducerHits, producerCount);
         var producerHits = _reuseProducerHits.AsSpan(0, producerCount);
         producerHits.Clear();
+        var filledEveryTarget = true;
 
         ReadOnlySpan<CompositeResultDocument.DbRow> producerRows = _reuseProducerRows;
         ReadOnlySpan<int> fieldRowOffsets = default;
@@ -2038,12 +2041,14 @@ AddErrors_Next:
             ? stackalloc int[producerCount]
             : [];
 
-        for (var i = 0; i < matches.Length; i++)
+        for (var i = 0; i < targetObjects.Length; i++)
         {
-            var producerIndex = matches[i];
+            ref readonly var target = ref targetObjects[i];
+            var producerIndex = target.ProducerIndex;
 
             if (producerIndex < 0)
             {
+                filledEveryTarget = false;
                 continue;
             }
 
@@ -2051,12 +2056,18 @@ AddErrors_Next:
             {
                 producerHits[producerIndex] = true;
                 reusedCount++;
-            }
 
-            ref readonly var target = ref targetObjects[i];
+                if (candidates.IsPreviousLookup)
+                {
+                    // The producer cursors are not read again once every target has a producer,
+                    // so their buffer takes the first target of each producer.
+                    _reuseProducerCursors[producerIndex] = i;
+                }
+            }
 
             if (target.IsInvalidated)
             {
+                filledEveryTarget = false;
                 continue;
             }
 
@@ -2067,7 +2078,7 @@ AddErrors_Next:
                 var currentLayout = layouts[IndexOfLayout(layouts, layoutSelectionSetId)];
                 fieldRowOffsets = currentLayout.FieldRowOffsets;
                 layoutRequiredRows = currentLayout.MaxRowOffset + 1;
-                canShareLayout = allowLeafSharing && currentLayout.IsLeafOnlySelectionSet;
+                canShareLayout = allowLeafSharing && currentLayout.CanShareTargets;
 
                 if (canShareLayout)
                 {
@@ -2085,6 +2096,7 @@ AddErrors_Next:
                         new CompositeResultDocument.Cursor(targets[i]),
                         target.StartCursor,
                         new CompositeResultDocument.Cursor(canonicalValue),
+                        fieldRowOffsets,
                         otherLeafRowOffsets))
                 {
                     continue;
@@ -2106,21 +2118,81 @@ AddErrors_Next:
             }
         }
 
+        // A linked lookup shares the matches if at least half of the targets repeat an earlier
+        // match.
+        if (candidates.IsPreviousLookup && filledEveryTarget && reusedCount <= targets.Length / 2)
+        {
+            KeepTargetGroupsUnsafe(targetObjects, candidates);
+        }
+
         return true;
     }
 
     /// <summary>
-    /// Writes the index of the producer with the same key to <paramref name="matches"/> for every
-    /// target, or <c>-1</c> for a target without a key. The producer keys are the first
-    /// <paramref name="producerKeysLength"/> bytes of the key buffer.
+    /// Keeps, for every target of a lookup that filled all of them, the index of the first target
+    /// that was filled from the same producer. The producer cursor buffer holds the first target
+    /// of each producer that filled one.
+    /// </summary>
+    private void KeepTargetGroupsUnsafe(
+        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
+        EntityReuseCandidateList candidates)
+    {
+        if (_previousTargetGroups.Length < targets.Length)
+        {
+            // Growing to the length of the target buffer never rents more often than that buffer.
+            EnsureLength(ref _previousTargetGroups, _reuseTargetObjects.Length);
+        }
+
+        var targetGroups = _previousTargetGroups.AsSpan(0, targets.Length);
+        var firstTargets = _reuseProducerCursors;
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            targetGroups[i] = firstTargets[targets[i].ProducerIndex];
+        }
+
+        _previousLookup = candidates;
+        _previousLookupDocument = _result;
+        _previousLookupShapeVersion = _result.ShapeVersion;
+        _previousLookupValueVersion = _result.ValueVersion;
+    }
+
+    /// <summary>
+    /// Gets, for every target, the index of the first target that the previous lookup of
+    /// <paramref name="candidates"/> filled from the same producer, or an empty span if that
+    /// lookup kept nothing or the result changed since.
+    /// </summary>
+    private ReadOnlySpan<int> GetTargetGroupsUnsafe(
+        int targetCount,
+        EntityReuseCandidateList candidates)
+    {
+        // Both lookups have the same target paths, which reach the same objects while the shape
+        // of the result is unchanged.
+        if (candidates.PreviousLookup is { } previousLookup
+            && ReferenceEquals(_previousLookup, previousLookup)
+            && ReferenceEquals(_previousLookupDocument, _result)
+            && _previousLookupShapeVersion == _result.ShapeVersion
+            && _previousLookupValueVersion == _result.ValueVersion)
+        {
+            return _previousTargetGroups.AsSpan(0, targetCount);
+        }
+
+        return [];
+    }
+
+    /// <summary>
+    /// Sets the index of the producer with the same key on every target, or <c>-1</c> on a target
+    /// without a key. The producer keys are the first <paramref name="producerKeysLength"/> bytes
+    /// of the key buffer. Unless <paramref name="targetGroups"/> is empty, it holds the index of
+    /// the first target with an equal key for every target.
     /// </summary>
     /// <returns>
     /// <c>false</c> if a target has no layout, a key that cannot be compared or no producer;
     /// otherwise, <c>true</c>.
     /// </returns>
     private bool TryFindProducersUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
         scoped ReadOnlySpan<bool> nonNullKeys,
         int producerKeysLength,
@@ -2132,7 +2204,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             // The layout of the previous target applies while the selection set is the same.
             if (target.SelectionSetId != layoutSelectionSetId)
@@ -2146,6 +2218,12 @@ AddErrors_Next:
 
                 layoutSelectionSetId = target.SelectionSetId;
                 keyRowOffsets = layouts[layoutIndex].KeyRowOffsets;
+            }
+
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
             }
 
             if (!TryWriteRawKeyUnsafe(
@@ -2163,13 +2241,18 @@ AddErrors_Next:
 
             if (!hasKey)
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
             var hash = GetRawKeyHashCode(_reuseKeys.AsSpan(producerKeysLength, keyLength));
 
-            if (!producerTable.TryGet(_reuseKeys, hash, producerKeysLength, keyLength, out matches[i]))
+            if (!producerTable.TryGet(
+                _reuseKeys,
+                hash,
+                producerKeysLength,
+                keyLength,
+                out target.ProducerIndex))
             {
                 return false;
             }
@@ -2179,8 +2262,8 @@ AddErrors_Next:
     }
 
     private static bool TryFindProducersByShortMultiKeyUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
         scoped ReadOnlySpan<bool> nonNullKeys,
         scoped ReadOnlySpan<ShortMultiKey> producerKeys,
@@ -2194,7 +2277,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             if (target.SelectionSetId != layoutSelectionSetId)
             {
@@ -2209,6 +2292,12 @@ AddErrors_Next:
                 keyRowOffsets = layouts[layoutIndex].KeyRowOffsets;
             }
 
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
             var status = TryReadShortMultiKey(
                 target.StartCursor,
                 keyRowOffsets,
@@ -2219,7 +2308,7 @@ AddErrors_Next:
 
             if (status is ShortKeyReadStatus.NoKey)
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
@@ -2230,7 +2319,7 @@ AddErrors_Next:
 
             if (targetKey.Equals(in lastKey, keyCount))
             {
-                matches[i] = lastProducerIndex;
+                target.ProducerIndex = lastProducerIndex;
                 continue;
             }
 
@@ -2252,7 +2341,7 @@ AddErrors_Next:
 
             lastKey = targetKey;
             lastProducerIndex = found;
-            matches[i] = found;
+            target.ProducerIndex = found;
         }
 
         return true;
@@ -2393,8 +2482,8 @@ AddErrors_Next:
     /// when all producer keys fit in the inline table.
     /// </summary>
     private static bool TryFindProducersByShortSingleKeyUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
         bool nonNullKey,
         scoped ReadOnlySpan<ShortSingleKey> producerKeys,
@@ -2407,7 +2496,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             if (target.SelectionSetId != layoutSelectionSetId)
             {
@@ -2422,6 +2511,12 @@ AddErrors_Next:
                 keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
             }
 
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
             if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
             {
                 return false;
@@ -2429,7 +2524,7 @@ AddErrors_Next:
 
             if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKey))
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
@@ -2442,7 +2537,7 @@ AddErrors_Next:
 
             if (targetKey.Equals(lastKey))
             {
-                matches[i] = lastProducerIndex;
+                target.ProducerIndex = lastProducerIndex;
                 continue;
             }
 
@@ -2464,7 +2559,7 @@ AddErrors_Next:
 
             lastKey = targetKey;
             lastProducerIndex = found;
-            matches[i] = found;
+            target.ProducerIndex = found;
         }
 
         return true;
@@ -2511,8 +2606,8 @@ AddErrors_Next:
     /// Does what <see cref="TryFindProducersUnsafe"/> does for entities that one key value identifies.
     /// </summary>
     private bool TryFindProducersBySingleKeyUnsafe(
-        ReadOnlySpan<CompositeResultDocument.SelectionSetObject> targets,
-        Span<int> matches,
+        Span<CompositeResultDocument.SelectionSetObject> targets,
+        ReadOnlySpan<int> targetGroups,
         ReadOnlySpan<EntityReuseLayout> layouts,
         bool nonNullKey,
         int producerKeysLength,
@@ -2526,7 +2621,7 @@ AddErrors_Next:
 
         for (var i = 0; i < targets.Length; i++)
         {
-            ref readonly var target = ref targets[i];
+            ref var target = ref targets[i];
 
             // The layout of the previous target applies while the selection set is the same.
             if (target.SelectionSetId != layoutSelectionSetId)
@@ -2542,6 +2637,12 @@ AddErrors_Next:
                 keyRowOffset = layouts[layoutIndex].KeyRowOffsets[0];
             }
 
+            if (!targetGroups.IsEmpty && targetGroups[i] < i)
+            {
+                target.ProducerIndex = targets[targetGroups[i]].ProducerIndex;
+                continue;
+            }
+
             if (!rawLeafReader.TryGetRawLeafValue(target.StartCursor + keyRowOffset, out var tokenType, out var value))
             {
                 return false;
@@ -2549,7 +2650,7 @@ AddErrors_Next:
 
             if (tokenType is ElementTokenType.None || (tokenType is ElementTokenType.Null && nonNullKey))
             {
-                matches[i] = -1;
+                target.ProducerIndex = -1;
                 continue;
             }
 
@@ -2566,7 +2667,12 @@ AddErrors_Next:
             BinaryPrimitives.WriteInt32LittleEndian(key[sizeof(byte)..], value.Length);
             value.CopyTo(key[prefixLength..]);
 
-            if (!producerTable.TryGet(keys, GetRawKeyHashCode(key), producerKeysLength, keyLength, out matches[i]))
+            if (!producerTable.TryGet(
+                keys,
+                GetRawKeyHashCode(key),
+                producerKeysLength,
+                keyLength,
+                out target.ProducerIndex))
             {
                 return false;
             }
@@ -5749,10 +5855,10 @@ AddErrors_Next:
         ReturnPooled(ref _reuseTargetCursors);
         ReturnPooled(ref _reuseProducerCursors);
         ReturnPooled(ref _reuseTargetObjects);
-        ReturnPooled(ref _reuseMatches);
         ReturnPooled(ref _reuseProducerHits);
         ReturnPooled(ref _reuseProducerRows);
         ReturnPooled(ref _reuseKeys);
+        ReturnPooled(ref _previousTargetGroups);
         ReturnPooled(ref _leafRowOffsets);
         ReturnPooled(ref _leafRowOffsetEntries);
 
