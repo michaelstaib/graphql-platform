@@ -1195,6 +1195,45 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
     }
 
     [Fact]
+    public void Write_Should_WriteSameBytesAsPropertyRowPath_When_ValueLiesInFrontOfCachedChunk()
+    {
+        // arrange
+        // `id` is written first, and `count` starts one byte in front of the chunk that holds it
+        var operation = Compile(
+            """
+            {
+                item {
+                    id
+                    count
+                }
+            }
+            """);
+        const string dataStart = "{\"item\":{\"padding\":\"";
+        const string countName = "\",\"count\":";
+        var idChunk = SourceResultDocument.EncodeDataLocation(ChunkSchedule.RampLength + 1, 0);
+        var countStart = (int)SourceResultDocument.PackedToLinear(idChunk) - 1;
+        var padding = new string('p', countStart - dataStart.Length - countName.Length);
+        var data = dataStart + padding + countName + "123,\"id\":\"1\"}}";
+        using var document = Materialize(operation, data);
+
+        // act
+        var nameTables = Write(document, WriteMode.NameTables);
+        var propertyRows = Write(document, WriteMode.PropertyRows);
+        var reference = Write(document, WriteMode.Reference);
+
+        // assert
+        Assert.Equal(
+            idChunk - 1,
+            SourceResultDocument.LinearToPacked(data.IndexOf("123", StringComparison.Ordinal)));
+        Encoding.UTF8.GetString(nameTables).MatchInlineSnapshot(
+            """
+            {"item":{"id":"1","count":123}}
+            """);
+        Assert.Equal(reference, nameTables);
+        Assert.Equal(reference, propertyRows);
+    }
+
+    [Fact]
     public void Write_Should_WriteSameBytesAsReference_When_OutputSpansFillUp()
     {
         // arrange
