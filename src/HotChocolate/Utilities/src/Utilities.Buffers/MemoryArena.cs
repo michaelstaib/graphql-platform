@@ -106,6 +106,21 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
     /// <returns>A segment of exactly <paramref name="size"/> bytes.</returns>
     public MemorySegment Rent(int size)
     {
+        MemorySegment segment;
+
+        while (!TryClaim(size, out segment, out var pageIndex))
+        {
+            // slow path: the current page is full (or none exists yet); roll to a new page.
+            RollOver(pageIndex);
+        }
+
+        return segment;
+    }
+
+    // Claims a slab of the current page. Returns false when the page has no room for it, or when no
+    // page exists yet and the page index is -1.
+    private bool TryClaim(int size, out MemorySegment segment, out int pageIndex)
+    {
         if (size < 0 || size > JsonMemory.BufferSize)
         {
             throw new ArgumentOutOfRangeException(
@@ -114,68 +129,70 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
                 $"The size must be between 0 and {JsonMemory.BufferSize}.");
         }
 
-        var phase = Volatile.Read(ref _phase);
-
-#if NET10_0_OR_GREATER
-        ObjectDisposedException.ThrowIf(phase == Disposed, this);
-#else
-        if (phase == Disposed)
-        {
-            throw new ObjectDisposedException(nameof(MemoryArena));
-        }
-#endif
-
-        if (phase == Sealed)
-        {
-            throw new InvalidOperationException(
-                "The memory arena has been sealed and no longer accepts rentals.");
-        }
-
         while (true)
         {
-            var state = Volatile.Read(ref _state);
-            var pageIndex = (int)(state >> 32);
-            var offset = (int)state;
-
-            if (pageIndex >= 0 && offset + size <= JsonMemory.BufferSize)
-            {
-                // fast path: claim [offset, offset + size) by advancing the cursor atomically.
-                var next = ((long)pageIndex << 32) | (uint)(offset + size);
-
-                if (Interlocked.CompareExchange(ref _state, next, state) == state)
-                {
-                    // Re-read the pages after winning the claim: a concurrent dispose empties the
-                    // array, in which case the rental must fail as disposed instead of faulting on
-                    // the cleared page table.
-                    var pages = Volatile.Read(ref _pages);
+            // The phase is read on every attempt, so a rental that loses against a concurrent
+            // dispose fails as disposed.
+            var phase = Volatile.Read(ref _phase);
 
 #if NET10_0_OR_GREATER
-                    ObjectDisposedException.ThrowIf(pageIndex >= pages.Length, this);
+            ObjectDisposedException.ThrowIf(phase == Disposed, this);
 #else
-                    if (pageIndex >= pages.Length)
-                    {
-                        throw new ObjectDisposedException(nameof(MemoryArena));
-                    }
+            if (phase == Disposed)
+            {
+                throw new ObjectDisposedException(nameof(MemoryArena));
+            }
 #endif
 
-                    // Count this bump rental for the seal-time summary. The plain static flag keeps
-                    // the disabled path to a single field read and a not-taken branch; the counters
-                    // are interlocked because concurrent threads bump the same arena.
-                    if (IsTracingEnabled)
-                    {
-                        Interlocked.Increment(ref _rentCount);
-                        Interlocked.Add(ref _rentBytes, size);
-                    }
-
-                    return new MemorySegment(pages[pageIndex], offset, size);
-                }
-
-                // another thread advanced the cursor first; retry.
-                continue;
+            if (phase == Sealed)
+            {
+                throw new InvalidOperationException(
+                    "The memory arena has been sealed and no longer accepts rentals.");
             }
 
-            // slow path: the current page is full (or none exists yet); roll to a new page.
-            RollOver(pageIndex);
+            var state = Volatile.Read(ref _state);
+            pageIndex = (int)(state >> 32);
+            var offset = (int)state;
+
+            if (pageIndex < 0 || offset + size > JsonMemory.BufferSize)
+            {
+                segment = default;
+                return false;
+            }
+
+            // fast path: claim [offset, offset + size) by advancing the cursor atomically.
+            var next = ((long)pageIndex << 32) | (uint)(offset + size);
+
+            if (Interlocked.CompareExchange(ref _state, next, state) == state)
+            {
+                // Re-read the pages after winning the claim: a concurrent dispose empties the
+                // array, in which case the rental must fail as disposed instead of faulting on
+                // the cleared page table.
+                var pages = Volatile.Read(ref _pages);
+
+#if NET10_0_OR_GREATER
+                ObjectDisposedException.ThrowIf(pageIndex >= pages.Length, this);
+#else
+                if (pageIndex >= pages.Length)
+                {
+                    throw new ObjectDisposedException(nameof(MemoryArena));
+                }
+#endif
+
+                // Count this bump rental for the seal-time summary. The plain static flag keeps
+                // the disabled path to a single field read and a not-taken branch; the counters
+                // are interlocked because concurrent threads bump the same arena.
+                if (IsTracingEnabled)
+                {
+                    Interlocked.Increment(ref _rentCount);
+                    Interlocked.Add(ref _rentBytes, size);
+                }
+
+                segment = new MemorySegment(pages[pageIndex], offset, size);
+                return true;
+            }
+
+            // another thread advanced the cursor first; retry.
         }
     }
 
@@ -218,6 +235,27 @@ internal sealed class MemoryArena : IMemoryArena, IDisposable
             // We lost the rollover race or the arena was disposed; hand the page back.
             JsonMemory.Return(JsonMemoryKind.Arena, page);
         }
+    }
+
+    /// <summary>
+    /// Rents a slab of <paramref name="size"/> bytes from the current page, or from the first page
+    /// when the arena has none. Returns <c>false</c> when the current page has no room for it.
+    /// </summary>
+    /// <param name="size">The number of bytes to rent. Must not exceed the page size.</param>
+    /// <param name="segment">The rented slab, or the default value when nothing was rented.</param>
+    internal bool TryRentFromCurrentPage(int size, out MemorySegment segment)
+    {
+        while (!TryClaim(size, out segment, out var pageIndex))
+        {
+            if (pageIndex >= 0)
+            {
+                return false;
+            }
+
+            RollOver(pageIndex);
+        }
+
+        return true;
     }
 
     /// <summary>
