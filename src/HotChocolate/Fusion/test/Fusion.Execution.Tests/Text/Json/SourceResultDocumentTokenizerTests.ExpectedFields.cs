@@ -527,6 +527,32 @@ public sealed partial class SourceResultDocumentTokenizerTests
     }
 
     [Fact]
+    public void ParseFilled_Should_CreateRowsAndIdentifyObjects_When_TheParentIsOutOfOrder()
+    {
+        // arrange
+        // The first expected field of the data object is its last property.
+        var builder = new SourceResultShape.Builder();
+        var user = AddUser(builder, "name");
+        var data = builder.AddObject(
+            ["id", "review", "reviews", "user"],
+            [SourceResultShape.NoNode, ReviewNode, ReviewNode, user],
+            identify: true);
+        var shape = builder.Build(builder.AddObject(["data"], [data], identify: false));
+        const string json =
+            """{"data":{"review":{"body":"v","stars":1},"reviews":["""
+            + """{"body":"w","stars":2},{"body":"x","stars":3}],"user":"""
+            + """{"id":1,"name":"a","reviews":{"body":"y","stars":4}},"id":2}}""";
+
+        // act
+        var shapeIds = ParseShapeIds(json, shape);
+        var rows = ParseWithShape(json, shape);
+
+        // assert
+        Assert.Equal("- - review review review user review", shapeIds);
+        Assert.Equal(Parse(json), rows);
+    }
+
+    [Fact]
     public void ParseFilled_Should_CreateRowsAndIdentifyObjects_When_RowChunkBoundariesMove()
     {
         // arrange
@@ -837,13 +863,18 @@ public sealed partial class SourceResultDocumentTokenizerTests
     /// <summary>
     /// Parses <paramref name="json"/> with <paramref name="shape"/> behind each padding that places
     /// the end of the first data chunk at a position of the input, in each chunk layout, asserts
-    /// that each parse creates the rows of the input in a single chunk, and returns those rows.
+    /// that each parse creates the rows of the input in a single chunk and identifies its objects
+    /// as the same nodes or not at all, and returns those rows.
     /// </summary>
     private static string ParseWithShape(string json, SourceResultShape shape)
     {
         var input = Encoding.UTF8.GetBytes(json);
         var boundary = SourceResultDocument.GetDataChunkSize(0);
-        var expected = ParseFilled(input, padding: 0, ChunkLayout.Adjacent, shape);
+        var (expectedRows, expectedShapeIds) = ParseRowsAndShapeIds(
+            input,
+            padding: 0,
+            ChunkLayout.Adjacent,
+            shape);
 
         for (var position = 0; position <= Math.Min(input.Length, boundary); position++)
         {
@@ -852,18 +883,31 @@ public sealed partial class SourceResultDocumentTokenizerTests
 
             foreach (var layout in Enum.GetValues<ChunkLayout>())
             {
-                var rows = ParseFilled(padded, padding, layout, shape);
+                var (rows, shapeIds) = ParseRowsAndShapeIds(padded, padding, layout, shape);
 
-                // The failure names the parse whose rows differ.
-                if (rows != expected)
+                // The failure names the parse whose rows or identified objects differ.
+                if (rows != expectedRows || !HasOnlyExpectedShapeIds(shapeIds, expectedShapeIds))
                 {
-                    Assert.Equal($"{layout} {padding}\n{expected}", $"{layout} {padding}\n{rows}");
+                    Assert.Equal(
+                        $"{layout} {padding}\n{expectedShapeIds}\n{expectedRows}",
+                        $"{layout} {padding}\n{shapeIds}\n{rows}");
                 }
             }
         }
 
-        return expected;
+        return expectedRows;
     }
+
+    private static (string Rows, string ShapeIds) ParseRowsAndShapeIds(
+        byte[] input,
+        int padding,
+        ChunkLayout layout,
+        SourceResultShape shape)
+        => ParseAndDescribe(
+            input,
+            layout,
+            shape,
+            document => (DescribeRows(document, input, padding), DescribeShapeIds(document)));
 
     /// <summary>
     /// Parses <paramref name="input"/> and returns the message of the error that rejects it, or an
