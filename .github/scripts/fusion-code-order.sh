@@ -164,6 +164,7 @@ record() {
   local name=$1 flavor=$2 program="$WORK_DIR/publish-$3/eShop.Gateway" far=$4 idle=$5
   local run_dir="$WORK_DIR/$name"
   local script="$K6_DIR/$flavor/deep-recursion.js"
+  local status=0
   mkdir -p "$run_dir"
   cp "$far" "$run_dir/gateway.far"
   cp "$K6_DIR/$flavor/eShop.Gateway/appsettings.json" "$run_dir/"
@@ -191,12 +192,13 @@ record() {
   load "$run_dir" "$script" 10
   start_part "$name" 2
 
+  # The recorder returns the exit code of the gateway, which is 0 after SIGTERM.
   kill -TERM "$RECORDER_PID"
-  wait "$RECORDER_PID" || true
+  wait "$RECORDER_PID" || status=$?
   RECORDER_PID=""
   tail -n 1 "$run_dir/gateway.log"
-  if [ ! -s "$WORK_DIR/$name.order" ]; then
-    echo "The recorder wrote no methods for $name, see $run_dir/gateway.log" >&2
+  if [ "$status" -ne 0 ]; then
+    echo "The recording of $name ended with exit code $status, see $run_dir/gateway.log" >&2
     cat "$run_dir/gateway.log" >&2
     exit 1
   fi
