@@ -34,6 +34,11 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
         type Child {
           x: String
           y: Int
+          color: Color
+        }
+        enum Color {
+          RED
+          GREEN
         }
         interface Pet {
           name: String
@@ -359,6 +364,92 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
         Assert.Equal(
             JsonValueKind.Undefined,
             store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Fact]
+    public void AddPartialResults_Should_CreateTheElementAndThrow_When_AnEscapedStringIsReadAsAValidShapeNode()
+    {
+        // arrange
+        // d is node 4 of the shape and has four fields, and the escaped string has four bytes with
+        // its quotes, so only its token type tells it from an object with the expected fields
+        const string operation =
+            """
+            {
+              item {
+                a1: c { x }
+                a2: c { x }
+                a3: c { x }
+                a4: c { x }
+                d { x y z: x t: y }
+              }
+            }
+            """;
+        const string payload =
+            """
+            {"data":{"item":{"d":["\n",null,null,null,null,null,null,null,null]}}}
+            """;
+        var plan = PlanOperation(s_schema, operation);
+        var shape = OperationResultShape.Create(ParseOperation(operation)).Single;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+
+        // act
+        void Act() => AddResult(store, plan, shape, payload, sourceArena);
+
+        // assert
+        Assert.Equal(4, shape.Nodes[4].FieldCount);
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Equal(
+            JsonValueKind.Object,
+            store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_MaskUnknownAndEscapedEnumValues_When_TheyLieInNestedObjects(
+        bool withShape)
+    {
+        // arrange
+        const string operation =
+            """
+            {
+              item {
+                valid: c { color x }
+                unknown: c { color x }
+                escaped: c { color x }
+              }
+            }
+            """;
+        const string payload =
+            """
+            {
+              "data": {
+                "item": {
+                  "valid": { "color": "RED", "x": "a" },
+                  "unknown": { "color": "YELLOW", "x": "b" },
+                  "escaped": { "color": "R\u0045D", "x": "c" }
+                }
+              }
+            }
+            """;
+        var plan = PlanOperation(s_schema, operation);
+        var shape = withShape
+            ? OperationResultShape.Create(ParseOperation(operation)).Single
+            : null;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+
+        // act
+        using var store = CreateStore(plan, shape, payload, resultArena, sourceArena);
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"item":{"valid":{"color":"RED","x":"a"},"unknown":{"color":null,"x":"b"},"escaped":{"color":null,"x":"c"}}}
+            """);
+        Assert.Null(store.Errors);
     }
 
     /// <summary>
