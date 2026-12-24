@@ -841,7 +841,11 @@ public sealed partial class CompositeResultDocument : IDisposable
                 Debug.Assert(!source.HasComplexChildren);
 
                 ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
+
+                // The rows lie in one chunk, so the packed cursor value advances by plain
+                // increments.
                 TrackValueReplacement(
+                    new Cursor(startCursor.Value + fieldRowOffsets[j]),
                     DbRow.ReadTokenType(
                         Unsafe.ReadUnaligned<int>(
                             ref Unsafe.Add(ref dstRow, DbRow.SourceAndTypeOffset))));
@@ -1034,10 +1038,12 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
-        => TrackValueReplacement(_metaDb.GetElementTokenType(target, resolveReferences: false));
+        => TrackValueReplacement(
+            target,
+            _metaDb.GetElementTokenType(target, resolveReferences: false));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void TrackValueReplacement(ElementTokenType replacedTokenType)
+    private void TrackValueReplacement(Cursor target, ElementTokenType replacedTokenType)
     {
         if (replacedTokenType is ElementTokenType.None)
         {
@@ -1045,6 +1051,11 @@ public sealed partial class CompositeResultDocument : IDisposable
         }
 
         _valueVersion++;
+
+        if (_hasSharedFormattedObjects)
+        {
+            _metaDb.ClearSharedFormattedBit(target);
+        }
 
         if (replacedTokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)

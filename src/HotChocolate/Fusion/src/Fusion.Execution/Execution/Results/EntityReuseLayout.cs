@@ -28,8 +28,8 @@ internal sealed class EntityReuseLayout(
     public ReadOnlySpan<int> FieldRowOffsets => fieldRowOffsets;
 
     /// <summary>
-    /// Gets whether targets with equal values can refer to one object. Every selection is an
-    /// unconditional leaf field, and no value is replaced once all of them are set.
+    /// Gets whether targets with equal values can share their formatted JSON. Every selection is
+    /// an unconditional leaf field, and no operation writes to the targets after the lookup.
     /// </summary>
     public bool CanShareTargets => canShareTargets;
 

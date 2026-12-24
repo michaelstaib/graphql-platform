@@ -2087,22 +2087,6 @@ AddErrors_Next:
                 }
             }
 
-            if (canShareLayout)
-            {
-                var canonicalValue = canonicalLeafTargets[producerIndex];
-
-                if (canonicalValue >= 0
-                    && result.TryShareLeafEntity(
-                        new CompositeResultDocument.Cursor(targets[i]),
-                        target.StartCursor,
-                        new CompositeResultDocument.Cursor(canonicalValue),
-                        fieldRowOffsets,
-                        otherLeafRowOffsets))
-                {
-                    continue;
-                }
-            }
-
             var fieldRows = producerRows.Slice(producerIndex * fieldCount, fieldCount);
             result.AssignLeafValues(
                 target.StartCursor,
@@ -2110,9 +2094,22 @@ AddErrors_Next:
                 fieldRows,
                 layoutRequiredRows);
 
-            if (canShareLayout
-                && canonicalLeafTargets[producerIndex] < 0
-                && result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
+            if (!canShareLayout)
+            {
+                continue;
+            }
+
+            var canonicalValue = canonicalLeafTargets[producerIndex];
+
+            if (canonicalValue >= 0)
+            {
+                result.TryShareLeafEntity(
+                    new CompositeResultDocument.Cursor(targets[i]),
+                    target.StartCursor,
+                    new CompositeResultDocument.Cursor(canonicalValue),
+                    otherLeafRowOffsets);
+            }
+            else if (result.AreLeafRowsPopulated(target.StartCursor, otherLeafRowOffsets))
             {
                 canonicalLeafTargets[producerIndex] = target.StartCursor.Value;
             }

@@ -764,7 +764,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CreateVariableValueSets_Should_FillEveryTarget_When_PreviousLookupSharedObjects(
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_PreviousLookupSharedTargets(
         bool linked)
     {
         // arrange
@@ -788,13 +788,13 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             linked ? previous : null,
             enableLeafSharing: true);
         scenario.CreateVariableValueSets(previous, out _);
-        var sharedObjectCount = scenario.CountDistinctFooObjects();
+        var formattedFooCount = scenario.CountFormattedFoos();
 
         // act
         var remaining = scenario.CreateVariableValueSets(candidates, out var reusedCount);
 
         // assert
-        Assert.Equal(2, sharedObjectCount);
+        Assert.Equal(2, formattedFooCount);
         Assert.Empty(remaining);
         Assert.Equal(2, reusedCount);
         scenario.RenderEachFoo().MatchInlineSnapshots(
@@ -1342,7 +1342,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         // assert
         Assert.Empty(remaining);
         Assert.Equal(producerCount, reusedCount);
-        Assert.Equal(producerCount, scenario.CountDistinctFooObjects());
+        Assert.Equal(producerCount, scenario.CountFormattedFoos());
         Assert.Equal(
             $$"""{"foos":[{{bars}},{{bars}}],"bars":[{{bars}}],"others":null}""",
             scenario.RenderDocumentMinimized());
@@ -1359,7 +1359,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
     [Theory]
     [InlineData("", false)]
     [InlineData(",\"name\":\"old\"", true)]
-    public void CreateVariableValueSets_Should_ChangeValueVersion_When_SharingReplacesSetValue(
+    public void CreateVariableValueSets_Should_ChangeValueVersion_When_ReusedValueReplacesSetValue(
         string nameOfSecondFoo,
         bool isReplaced)
     {
@@ -1378,7 +1378,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         scenario.CreateVariableValueSets(["key"], out _, enableLeafSharing: true);
 
         // assert
-        Assert.Equal(1, scenario.CountDistinctFooObjects());
+        Assert.Equal(1, scenario.CountFormattedFoos());
         Assert.Equal("\"new\"", scenario.RenderFooName(1));
         Assert.Equal(isReplaced, scenario.ValueVersion != valueVersion);
     }
@@ -1644,25 +1644,20 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         }
 
         /// <summary>
-        /// Counts the objects that the elements of the <c>foos</c> refer to. Elements that share
-        /// an object count once.
+        /// Counts the elements of the <c>foos</c> that are formatted on their own. Elements that
+        /// share their formatted JSON count once.
         /// </summary>
-        public int CountDistinctFooObjects()
+        public int CountFormattedFoos()
         {
-            var startCursors = new HashSet<int>();
+            var canonicalValues = new HashSet<int>();
 
             foreach (var foo in _store.Result.Data.GetProperty("foos").EnumerateArray())
             {
-                Assert.True(
-                    _store.Result.TryGetSelectionSetObject(
-                        foo.Cursor,
-                        out var startCursor,
-                        out _,
-                        out _));
-                startCursors.Add(startCursor.Value);
+                var row = _store.Result._metaDb.Get(foo.Cursor);
+                canonicalValues.Add(row.SizeOrLength == 0 ? row.Location : row.SizeOrLength);
             }
 
-            return startCursors.Count;
+            return canonicalValues.Count;
         }
 
         public int GetFirstFooSelectionId(string responseName)

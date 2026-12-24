@@ -41,16 +41,19 @@ public sealed partial class CompositeResultDocument
         => _metaDb.AreLeafRowsPopulated(startCursor, rowOffsets);
 
     /// <summary>
-    /// Points <paramref name="referenceSlot"/> to the object at <paramref name="canonicalStart"/>
-    /// if both objects hold the same other leaf values. Values that were set at
-    /// <paramref name="fieldRowOffsets"/> of the object the slot referred to count as replaced.
+    /// Lets the object at <paramref name="expectedTarget"/>, which
+    /// <paramref name="referenceSlot"/> refers to, share the formatted JSON of the object at
+    /// <paramref name="canonicalStart"/> until one of its values is replaced.
     /// </summary>
+    /// <returns>
+    /// <c>true</c> if the values at <paramref name="otherLeafRowOffsets"/> are the same in both
+    /// objects; otherwise, <c>false</c> and nothing is shared.
+    /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryShareLeafEntity(
         Cursor referenceSlot,
         Cursor expectedTarget,
         Cursor canonicalStart,
-        ReadOnlySpan<int> fieldRowOffsets,
         ReadOnlySpan<int> otherLeafRowOffsets)
     {
         if (!_metaDb.TryShareLeafEntity(referenceSlot, expectedTarget, canonicalStart, otherLeafRowOffsets))
@@ -59,15 +62,6 @@ public sealed partial class CompositeResultDocument
         }
 
         _hasSharedFormattedObjects = true;
-
-        if (expectedTarget != canonicalStart)
-        {
-            foreach (var offset in fieldRowOffsets)
-            {
-                TrackValueReplacement(expectedTarget + offset);
-            }
-        }
-
         return true;
     }
 

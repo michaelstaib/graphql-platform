@@ -746,7 +746,6 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             children[2].Cursor,
             document.GetStartCursor(children[2].Cursor),
             document.GetStartCursor(children[1].Cursor),
-            fieldRowOffsets: [],
             otherLeafRowOffsets: []);
         var buffer = new ReusedSpanBufferWriter();
         var writer = new JsonWriter(
@@ -760,6 +759,49 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
         // assert
         Assert.True(isShared);
         Assert.Equal(payload, Encoding.UTF8.GetString(buffer.ToArray()));
+    }
+
+    [Theory]
+    [InlineData(0, """{"item":{"children":[{"name":"new"},{"name":"old"},{"name":"new"}]}}""")]
+    [InlineData(1, """{"item":{"children":[{"name":"old"},{"name":"new"},{"name":"new"}]}}""")]
+    public void Write_Should_KeepObjectsApart_When_LeafValuesReplaceValueOfSharedObject(
+        int replacedIndex,
+        string expected)
+    {
+        // arrange
+        var operation = Compile(
+            """
+            {
+                item {
+                    children {
+                        name
+                    }
+                }
+            }
+            """);
+        using var document = Materialize(
+            operation,
+            """{"item":{"children":[{"name":"old"},{"name":"old"},{"name":"new"}]}}""");
+        var children = document.Data.GetProperty("item").GetProperty("children");
+        var isShared = document.TryShareLeafEntity(
+            children[1].Cursor,
+            document.GetStartCursor(children[1].Cursor),
+            document.GetStartCursor(children[0].Cursor),
+            otherLeafRowOffsets: []);
+        var newName = document._metaDb.Get(children[2].GetProperty("name").Cursor);
+
+        // act
+        document.AssignLeafValues(
+            document.GetStartCursor(children[replacedIndex].Cursor),
+            fieldRowOffsets: [1],
+            fieldRows: [newName],
+            requiredRows: 2);
+
+        // assert
+        Assert.True(isShared);
+        Assert.Equal(expected, Encoding.UTF8.GetString(Write(document, WriteMode.NameTables)));
+        Assert.Equal(expected, Encoding.UTF8.GetString(Write(document, WriteMode.PropertyRows)));
+        Assert.Equal(expected, Encoding.UTF8.GetString(Write(document, WriteMode.Reference)));
     }
 
     private static Operation Compile(string operationText)
