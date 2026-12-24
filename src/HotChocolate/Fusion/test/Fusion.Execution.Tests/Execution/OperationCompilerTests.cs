@@ -416,6 +416,29 @@ public sealed class OperationCompilerTests : FusionTestBase
     }
 
     [Fact]
+    public void GetSelectionSet_Should_AddPropertyNameTable_When_StorageGrows()
+    {
+        // arrange
+        var compiler = new OperationCompiler(CreateSchema(), _fieldMapPool);
+        var definition = CreateStorageGrowthDefinition(lazy: true, selectionCount: 160);
+        var operation = compiler.Compile("large", "large", "large", definition);
+        var rootSelectionSet = operation.RootSelectionSet;
+        var previousTables = operation.PropertyNamesById;
+        var rootTable = previousTables[rootSelectionSet.Id]!;
+
+        // act
+        var selectionSet = operation.GetSelectionSet(rootSelectionSet.Selections[0]);
+
+        // assert
+        // a table holds the number of property rows of its objects and one start row
+        var tables = operation.PropertyNamesById;
+        Assert.NotSame(previousTables, tables);
+        Assert.Equal(2, PropertyNameTable.GetRowCount(rootTable));
+        Assert.Same(rootTable, tables[rootSelectionSet.Id]);
+        Assert.Equal(161, PropertyNameTable.GetRowCount(tables[selectionSet.Id]!));
+    }
+
+    [Fact]
     public void GetSelectionSet_Should_Throw_When_OperationHasTooManySelections()
     {
         // arrange

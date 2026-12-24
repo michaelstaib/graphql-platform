@@ -36,6 +36,10 @@ internal static class PropertyNameTable
     // A name token is read as one block that starts at the token or one byte after it.
     private const int Padding = 8;
 
+    // The slot metadata of an entry without a name token. It has bits outside of
+    // DbRow.PreserveSlotMask, so it never equals the slot metadata of a property row.
+    private const int NoSlot = -1;
+
     /// <summary>
     /// Creates the table for <paramref name="selections"/> from the object template rows of
     /// their selection set.
@@ -51,8 +55,6 @@ internal static class PropertyNameTable
             var entry = table.AsSpan(HeaderSize + (i * EntrySize), EntrySize);
             var propertyRow = templateRows.Slice((i + 1) * DbRow.Size, DbRow.Size);
             var selectionAndFlags = MemoryMarshal.Read<int>(propertyRow[DbRow.SelectionAndFlagsOffset..]);
-            MemoryMarshal.Write(entry, in selectionAndFlags);
-
             var name = selections[i].Utf8JsonPropertyName;
             var length = name.Length + 1;
 
@@ -60,9 +62,14 @@ internal static class PropertyNameTable
                 && (DbRow.ReadFlags(selectionAndFlags) & (ElementFlags.IsInternal | ElementFlags.IsExcluded))
                     == ElementFlags.None)
             {
+                MemoryMarshal.Write(entry, in selectionAndFlags);
                 MemoryMarshal.Write(entry[LengthOffset..], in length);
                 entry[TokenOffset] = (byte)',';
                 name.CopyTo(entry[(TokenOffset + 1)..]);
+            }
+            else
+            {
+                MemoryMarshal.Write(entry, NoSlot);
             }
         }
 
@@ -73,6 +80,6 @@ internal static class PropertyNameTable
     /// Gets the number of rows an object of the table's selection set spans, without its end row.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetRowCount(ReadOnlySpan<byte> table)
-        => Unsafe.ReadUnaligned<int>(ref MemoryMarshal.GetReference(table));
+    public static int GetRowCount(byte[] table)
+        => Unsafe.ReadUnaligned<int>(ref MemoryMarshal.GetArrayDataReference(table));
 }
