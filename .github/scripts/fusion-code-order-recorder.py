@@ -6,6 +6,8 @@ Usage: fusion-code-order-recorder.py --symbols <file> --output <file> -- <progra
 <symbols> is the debug file of the program, or the program itself when it still has its symbol table. Before the
 program runs its first instruction, a breakpoint is written to the entry of every method. The first time a method is
 entered, its breakpoint is removed and its name is appended to the output file, so every method stops the program once.
+SIGUSR1 writes the removed breakpoints again and starts a new part of the output file. An empty line
+separates the parts, and each part lists the methods in the order of their first execution in it.
 
 Linux on x86-64 only. SIGTERM and SIGINT are passed on to the program. The exit code is the one of the program.
 """
@@ -132,6 +134,7 @@ def main():
 
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGUSR1, forward)
 
     os.waitpid(pid, WAIT_ALL)
     ptrace(
@@ -143,7 +146,7 @@ def main():
     load_address = None
     original = {}
     armed = set()
-    executed = 0
+    executed = set()
     threads = {pid}
     exit_status = None
 
@@ -189,11 +192,18 @@ def main():
                         os.pwrite(memory, bytes([original[address]]), load_address + address)
                         for name in methods[address][1]:
                             output.write(name + "\n")
-                        executed += 1
+                        executed.add(address)
                     # Continue at the restored first instruction of the method.
                     ptrace(PTRACE_POKEUSER, tid, 8 * RIP, load_address + address)
                 else:
                     deliver = stop_signal
+            elif stop_signal == signal.SIGUSR1:
+                # Not delivered, the default action of the signal ends the program.
+                for address in original.keys() - armed:
+                    os.pwrite(memory, bytes([BREAKPOINT]), load_address + address)
+                armed.update(original)
+                output.write("\n")
+                output.flush()
             elif stop_signal == signal.SIGSTOP and tid not in threads:
                 # The first stop of a new thread.
                 pass
@@ -208,7 +218,7 @@ def main():
                 output.flush()
                 last_flush = time.monotonic()
 
-    print(f"{executed} of {len(methods)} methods were executed.", file=sys.stderr)
+    print(f"{len(executed)} of {len(methods)} methods were executed.", file=sys.stderr)
     if exit_status is None:
         return 1
     return os.WEXITSTATUS(exit_status) if os.WIFEXITED(exit_status) else 128 + os.WTERMSIG(exit_status)
