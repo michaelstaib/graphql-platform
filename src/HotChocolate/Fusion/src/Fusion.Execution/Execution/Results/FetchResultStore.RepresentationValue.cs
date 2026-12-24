@@ -1244,6 +1244,14 @@ internal sealed partial class FetchResultStore
         ITypeNode? elementType,
         JsonWriter writer)
     {
+        // A scalar can have a JSON list as its runtime value, which only the
+        // backing document can serialize.
+        if (array.IsSourceValue)
+        {
+            array.WriteTo(writer);
+            return true;
+        }
+
         writer.WriteStartArray();
 
         foreach (var item in array.EnumerateArray())
