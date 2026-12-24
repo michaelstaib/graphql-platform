@@ -94,9 +94,6 @@
   <data name="SubscriptionResult_ResultHasErrors" xml:space="preserve">
     <value>This result has errors and cannot read from the response stream.</value>
   </data>
-  <data name="ThrowHelper_ExecutionConcurrencyGate_WaitNotCompleted" xml:space="preserve">
-    <value>The wait for an execution slot has not completed yet.</value>
-  </data>
   <data name="VariableBatchRequest_Variables_Must_Be_Array" xml:space="preserve">
     <value>VariableValues must be a JSON array or objects.</value>
   </data>

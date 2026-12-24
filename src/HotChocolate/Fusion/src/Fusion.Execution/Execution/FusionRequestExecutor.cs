@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Features;
 using HotChocolate.Fusion.Policies.Auditing;
@@ -105,6 +106,8 @@ internal sealed class FusionRequestExecutor : IRequestExecutor, IAsyncDisposable
             {
                 context.Features.Set(auditInvocation);
             }
+
+            context.AttachMemory(new MemoryArena());
 
             await _requestDelegate(context).ConfigureAwait(false);
 

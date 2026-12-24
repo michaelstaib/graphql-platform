@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.Nodes;
@@ -52,11 +51,6 @@ internal sealed class OperationExecutionMiddleware
         {
             context.Result = ErrorHelper.OperationKindNotAllowed(GetRequiredFlag(operation));
             return;
-        }
-
-        if (context.Memory is null)
-        {
-            context.AttachMemory(new MemoryArena());
         }
 
         using (_diagnosticEvents.ExecuteOperation(context))
