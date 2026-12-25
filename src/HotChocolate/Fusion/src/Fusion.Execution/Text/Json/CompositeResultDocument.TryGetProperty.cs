@@ -445,6 +445,11 @@ public sealed partial class CompositeResultDocument
         out CompositeResultElement value)
         => TryGetNamedPropertyValue(startCursor, endCursor, propertyName, out value);
 
+    /// <summary>
+    /// Gets the property of the selection with the ID <paramref name="selectionId"/>. When the
+    /// object was upgraded to another selection set, the property with the same response name is
+    /// returned.
+    /// </summary>
     internal CompositeResultElement GetPropertyBySelectionId(
         Cursor startCursor,
         int selectionId)
@@ -456,6 +461,13 @@ public sealed partial class CompositeResultDocument
         Debug.Assert(row.OperationReferenceType is OperationReferenceType.SelectionSet);
 
         var selectionSetId = row.OperationReferenceId;
+
+        // The IDs of the selections follow the ID of their selection set without a gap.
+        if ((uint)(selectionId - selectionSetId - 1) >= (uint)row.SizeOrLength)
+        {
+            selectionId = GetSelectionIdByResponseName(selectionSetId, selectionId);
+        }
+
         var propertyIndex = selectionId - selectionSetId - 1;
         var propertyRowIndex = (propertyIndex * 2) + 1;
         var propertyCursor = startCursor + propertyRowIndex;
@@ -463,6 +475,24 @@ public sealed partial class CompositeResultDocument
         Debug.Assert(_metaDb.Get(propertyCursor).OperationReferenceId == selectionId);
 
         return new CompositeResultElement(this, propertyCursor + 1);
+    }
+
+    /// <summary>
+    /// Gets the ID of the selection in the selection set <paramref name="selectionSetId"/> that has
+    /// the response name of the selection <paramref name="selectionId"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int GetSelectionIdByResponseName(int selectionSetId, int selectionId)
+    {
+        var responseName = _operation.GetSelectionById(selectionId).ResponseName;
+
+        if (!_operation.GetSelectionSetById(selectionSetId)
+            .TryGetSelection(responseName, out var selection))
+        {
+            throw ThrowHelper.ResponseNameNotSelected(responseName);
+        }
+
+        return selection.Id;
     }
 
     internal Cursor GetStartCursor(Cursor cursor)

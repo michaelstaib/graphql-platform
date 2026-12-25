@@ -1622,6 +1622,14 @@ TryCompleteList_MoveNext:
                     "Cannot initialize a result object without a selection set.");
             target.InitializeObjectValue(objectSelectionSet, out objectContext);
         }
+        else if (objectContext.SelectionSet is { Type.Kind: TypeKind.Interface }
+            && objectType is IObjectTypeDefinition)
+        {
+            // The object is still interface-typed from an @interfaceObject stand-in, and the
+            // source has its concrete type.
+            _store.Result.UpgradeObject(target, parentSelection.GetSelectionSet(objectType)!);
+            objectContext = target.GetObjectContext();
+        }
 
         if (resultSelectionSet is { HasSourceResponseNameMappings: true })
         {
