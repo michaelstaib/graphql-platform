@@ -730,6 +730,12 @@ AddErrors_Next:
 
             for (var i = 0; i < segments.Length; i++)
             {
+                // The value of a scalar has no elements or fields in the composite result.
+                if (element.IsSourceValue)
+                {
+                    return false;
+                }
+
                 switch (segments[i])
                 {
                     case string fieldName:

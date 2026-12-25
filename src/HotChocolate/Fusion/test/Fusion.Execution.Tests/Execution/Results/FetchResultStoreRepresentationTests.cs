@@ -3207,9 +3207,10 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
             ParseLookupField("{ fooBySize(size: $__fusion_1_size) { weight } }"));
 
         // assert
-        Assert.Equal(
-            """{"representations":[{"__typename":"Foo","size":["a"]}]}""",
-            Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()));
+        Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","size":["a"]}]}
+            """);
     }
 
     [Fact]
@@ -3777,6 +3778,49 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
         RenderData(store).MatchInlineSnapshot(
             """
             {"foos":[null],"bars":[]}
+            """);
+    }
+
+    [Fact]
+    public void AddRepresentationResult_Should_ReportError_When_ErrorPathLeadsIntoListValuedScalar()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            MergeSchemaA + "\nextend type Foo { tags: JSON }\nscalar JSON",
+            MergeSchemaB);
+        var plan = PlanOperation(schema, "{ foos { id tags name } bars { id title } }");
+        var fooDefinition = GetLookupDefinition(plan, "fooById");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateMergeStore(
+            schema,
+            plan,
+            """{"data":{"foos":[{"id":"1","tags":["a"]}],"bars":[]}}""",
+            resultArena,
+            sourceArena);
+
+        var representation = CreateLookupRepresentation(store, schema, "Foo", fooDefinition);
+        var response = CreateResponse(
+            sourceArena,
+            """{"errors":[{"message":"boom","path":["_entities",0,"tags",0]}]}""");
+
+        // act
+        var added = store.AddRepresentationResult(
+            SelectionPath.Root.AppendField("_entities"),
+            response,
+            representation,
+            fooDefinition.ResultSelectionSet,
+            containsErrors: true);
+
+        // assert
+        Assert.True(added);
+        var error = Assert.Single(store.Errors!);
+        Assert.Equal("boom", error.Message);
+        Assert.Equal("foos[0].tags[0]", error.Path!.Print());
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"foos":[{"id":"1","tags":["a"],"name":null}],"bars":[]}
             """);
     }
 
