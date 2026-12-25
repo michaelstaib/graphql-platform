@@ -8,23 +8,26 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class OperationPlanMiddleware
+internal sealed class OperationPlanMiddleware : RequestPipelineStep
 {
+    private readonly RequestPipelineStep _next;
     private readonly OperationPlanner _planner;
     private readonly IOperationPlannerInterceptor[] _interceptors;
     private readonly IFusionExecutionDiagnosticEvents _diagnosticsEvents;
 
     private OperationPlanMiddleware(
+        RequestDelegate next,
         OperationPlanner planner,
         IEnumerable<IOperationPlannerInterceptor>? interceptors,
         IFusionExecutionDiagnosticEvents diagnosticsEvents)
     {
+        _next = FromDelegate(next);
         _planner = planner;
         _interceptors = interceptors?.ToArray() ?? [];
         _diagnosticsEvents = diagnosticsEvents;
     }
 
-    public ValueTask InvokeAsync(RequestContext context, RequestDelegate next)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var operationDocumentInfo = context.OperationDocumentInfo;
 
@@ -36,12 +39,12 @@ internal sealed class OperationPlanMiddleware
 
         if (context.GetOperationPlan() is not null)
         {
-            return next(context);
+            return _next.InvokeAsync(context);
         }
 
         PlanOperation(context, operationDocumentInfo, context.GetNormalizedOperation());
 
-        return next(context);
+        return _next.InvokeAsync(context);
     }
 
     private void PlanOperation(
@@ -116,10 +119,11 @@ internal sealed class OperationPlanMiddleware
                 var interceptors = fc.SchemaServices.GetService<IEnumerable<IOperationPlannerInterceptor>>();
                 var diagnosticEvents = fc.SchemaServices.GetRequiredService<IFusionExecutionDiagnosticEvents>();
                 var middleware = new OperationPlanMiddleware(
+                    next,
                     planner,
                     interceptors,
                     diagnosticEvents);
-                return requestContext => middleware.InvokeAsync(requestContext, next);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.OperationPlanMiddleware);
 }

@@ -128,10 +128,17 @@ public static class EndpointRouteBuilderExtensions
         var serverOptions = services.GetServerOptions(schemaName);
 
         applicationBuilder
-            .Use(MiddlewareFactory.CreateCancellationMiddleware())
-            .Use(MiddlewareFactory.CreateWebSocketSubscriptionMiddleware(executor, serverOptions))
+            .Use(MiddlewareFactory.CreateSynchronousExceptionMiddleware())
+            .UseWhen(
+                context => context.WebSockets.IsWebSocketRequest,
+                branch => branch
+                    .Use(MiddlewareFactory.CreateCancellationMiddleware())
+                    .Use(MiddlewareFactory.CreateWebSocketSessionMiddleware(
+                        executor,
+                        serverOptions)))
             .Use(MiddlewareFactory.CreateHttpContentNegotiationMiddleware(path))
-            .Use(MiddlewareFactory.CreateHttpPostMiddleware(executor, serverOptions))
+            .Use(MiddlewareFactory.CreateHttpJsonPostMiddleware(executor, serverOptions))
+            .Use(MiddlewareFactory.CreateCancellationMiddleware())
             .Use(MiddlewareFactory.CreateHttpMultipartMiddleware(executor, serverOptions, formOptions))
             .Use(MiddlewareFactory.CreateHttpQueryMiddleware(executor, serverOptions))
             .Use(MiddlewareFactory.CreateHttpGetMiddleware(executor, serverOptions))
@@ -213,9 +220,10 @@ public static class EndpointRouteBuilderExtensions
         var serverOptions = services.GetServerOptions(schemaNameOrDefault);
 
         requestPipeline
-            .Use(MiddlewareFactory.CreateCancellationMiddleware())
+            .Use(MiddlewareFactory.CreateSynchronousExceptionMiddleware())
             .Use(MiddlewareFactory.CreateHttpContentNegotiationMiddleware(path: null))
-            .Use(MiddlewareFactory.CreateHttpPostMiddleware(executor, serverOptions))
+            .Use(MiddlewareFactory.CreateHttpJsonPostMiddleware(executor, serverOptions))
+            .Use(MiddlewareFactory.CreateCancellationMiddleware())
             .Use(MiddlewareFactory.CreateHttpMultipartMiddleware(executor, serverOptions, formOptions))
             .Use(MiddlewareFactory.CreateHttpQueryMiddleware(executor, serverOptions))
             .Use(MiddlewareFactory.CreateHttpGetMiddleware(executor, serverOptions))

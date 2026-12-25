@@ -5,9 +5,9 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class DocumentParserMiddleware
+internal sealed class DocumentParserMiddleware : RequestPipelineStep
 {
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
     private readonly IDocumentHashProvider _documentHashProvider;
     private readonly IErrorHandler _errorHandler;
@@ -26,14 +26,14 @@ internal sealed class DocumentParserMiddleware
         ArgumentNullException.ThrowIfNull(errorHandler);
         ArgumentNullException.ThrowIfNull(parserOptions);
 
-        _next = next;
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
         _documentHashProvider = documentHashProvider;
         _errorHandler = errorHandler;
         _parserOptions = parserOptions;
     }
 
-    public ValueTask InvokeAsync(RequestContext context)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var documentInfo = context.OperationDocumentInfo;
         if (documentInfo.Document is null && context.Request.Document is not null)
@@ -94,7 +94,7 @@ internal sealed class DocumentParserMiddleware
             }
         }
 
-        return _next(context);
+        return _next.InvokeAsync(context);
     }
 
     private OperationDocumentHash CreateDocumentHash(
@@ -141,7 +141,7 @@ internal sealed class DocumentParserMiddleware
                 var errorHandler = core.SchemaServices.GetRequiredService<IErrorHandler>();
                 var parserOptions = core.SchemaServices.GetRequiredService<ParserOptions>();
                 var middleware = Create(next, diagnosticEvents, documentHashProvider, errorHandler, parserOptions);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.DocumentParserMiddleware);
 

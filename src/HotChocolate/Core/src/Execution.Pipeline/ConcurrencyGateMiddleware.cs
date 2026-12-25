@@ -2,9 +2,9 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class ConcurrencyGateMiddleware
+internal sealed class ConcurrencyGateMiddleware : RequestPipelineStep
 {
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly ExecutionConcurrencyGate _gate;
 
     private ConcurrencyGateMiddleware(
@@ -14,11 +14,11 @@ internal sealed class ConcurrencyGateMiddleware
         ArgumentNullException.ThrowIfNull(next);
         ArgumentNullException.ThrowIfNull(gate);
 
-        _next = next;
+        _next = FromDelegate(next);
         _gate = gate;
     }
 
-    public async ValueTask InvokeAsync(RequestContext context)
+    public override async ValueTask InvokeAsync(RequestContext context)
     {
         // Delegates to the schema-wide execution concurrency gate; see
         // ExecutionConcurrencyGate for ordering and timeout semantics.
@@ -26,7 +26,7 @@ internal sealed class ConcurrencyGateMiddleware
 
         try
         {
-            await _next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
         }
         finally
         {
@@ -44,11 +44,11 @@ internal sealed class ConcurrencyGateMiddleware
                 {
                     // No gate is configured — skip the middleware entirely so there is
                     // no per-request overhead on the hot path.
-                    return context => next(context);
+                    return next;
                 }
 
                 var middleware = new ConcurrencyGateMiddleware(next, gate);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.ConcurrencyGateMiddleware);
 }
