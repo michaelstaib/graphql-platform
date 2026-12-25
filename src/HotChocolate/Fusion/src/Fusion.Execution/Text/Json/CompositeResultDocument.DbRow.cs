@@ -237,6 +237,18 @@ public sealed partial class CompositeResultDocument
         internal static ElementFlags ReadFlags(int selectionAndFlags)
             => (ElementFlags)((selectionAndFlags >>> FlagsShift) & FlagsMask);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int ReadSelectionAndFlags(ref byte row)
+            => Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, SelectionAndFlagsOffset));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int ReadLocationOrRows(ref byte row)
+            => ReadLocationOrRows(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, LocationOrRowsOffset)));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ElementTokenType ReadTokenType(ref byte row)
+            => ReadTokenType(Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, SourceAndTypeOffset)));
+
         /// <summary>
         /// True for primitive JSON values (strings, numbers, booleans, null).
         /// </summary>

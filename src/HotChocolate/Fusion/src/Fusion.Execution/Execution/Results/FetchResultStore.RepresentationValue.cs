@@ -658,8 +658,13 @@ internal sealed partial class FetchResultStore
             stackalloc int[MaxRowShapeLength]);
         rowShape.Initialize(requiredShape, entityTypeName);
 
-        if (!rowShape.IsSupported
-            || !CanWriteRowRepresentationsUnsafe(ref rowShape, elements, requiredShape))
+        // One byte is left for the closing brace.
+        var maxValuesLength = MaxRowRepresentationLength
+            - rowShape.Prefix.Length
+            - rowShape.PropertyPrefixesLength
+            - 1;
+
+        if (!rowShape.IsSupported || maxValuesLength < 0)
         {
             return false;
         }
@@ -683,12 +688,18 @@ internal sealed partial class FetchResultStore
 
             foreach (var result in elements)
             {
-                TryGetShapeRowsUnsafe(ref rowShape, result, requiredShape, out var startCursor);
-                var propertiesLength = CopyRowPropertiesUnsafe(
-                    startCursor,
-                    rowShape.RowOffsets,
-                    requiredShape,
-                    propertyBuffer);
+                if (!TryGetShapeRowsUnsafe(ref rowShape, result, requiredShape, out var startCursor)
+                    || !TryCopyRowPropertiesUnsafe(
+                        startCursor,
+                        rowShape.RowOffsets,
+                        requiredShape,
+                        maxValuesLength,
+                        propertyBuffer,
+                        out var propertiesLength))
+                {
+                    return false;
+                }
+
                 var fullHash = ChunkedArrayWriter.ComputeHashCore(
                     prefixHash,
                     propertyBuffer[..propertiesLength]);
@@ -741,68 +752,45 @@ internal sealed partial class FetchResultStore
     }
 
     /// <summary>
-    /// Gets whether the shape values of all entities are non-null leaf values and no
-    /// representation is longer than <see cref="MaxRowRepresentationLength"/>.
-    /// </summary>
-    private bool CanWriteRowRepresentationsUnsafe(
-        ref RowShape rowShape,
-        ReadOnlySpan<CompositeResultElement> elements,
-        ImmutableArray<RepresentationShapeNode> shape)
-    {
-        // one byte is left for the closing brace
-        var maxValuesLength = MaxRowRepresentationLength
-            - rowShape.Prefix.Length
-            - rowShape.PropertyPrefixesLength
-            - 1;
-
-        foreach (var element in elements)
-        {
-            if (!TryGetShapeRowsUnsafe(ref rowShape, element, shape, out var startCursor))
-            {
-                return false;
-            }
-
-            var remaining = maxValuesLength;
-
-            foreach (var rowOffset in rowShape.RowOffsets)
-            {
-                if (!_result.TryGetLeafValueLength(startCursor + rowOffset, out var length)
-                    || length > remaining)
-                {
-                    return false;
-                }
-
-                remaining -= length;
-            }
-        }
-
-        return true;
-    }
-
-    /// <summary>
     /// Copies the properties of a representation and its closing brace to
-    /// <paramref name="destination"/> and returns their length. The values are those in the rows
+    /// <paramref name="destination"/> and gets their length. The values are those in the rows
     /// at <paramref name="rowOffsets"/> of the object that starts at
     /// <paramref name="startCursor"/>.
     /// </summary>
-    private int CopyRowPropertiesUnsafe(
+    /// <returns>
+    /// <c>false</c> if a value is not a non-null leaf value or the values together are longer than
+    /// <paramref name="maxValuesLength"/>.
+    /// </returns>
+    private bool TryCopyRowPropertiesUnsafe(
         CompositeResultDocument.Cursor startCursor,
         ReadOnlySpan<int> rowOffsets,
         ImmutableArray<RepresentationShapeNode> shape,
-        Span<byte> destination)
+        int maxValuesLength,
+        Span<byte> destination,
+        out int length)
     {
-        var length = 0;
+        length = 0;
 
         for (var i = 0; i < rowOffsets.Length; i++)
         {
             var propertyPrefix = shape[i].PropertyPrefixUtf8;
             propertyPrefix.CopyTo(destination[length..]);
             length += propertyPrefix.Length;
-            length += _result.CopyLeafValue(startCursor + rowOffsets[i], destination[length..]);
+
+            if (!_result.TryCopyLeafValue(
+                startCursor + rowOffsets[i],
+                destination.Slice(length, maxValuesLength),
+                out var valueLength))
+            {
+                return false;
+            }
+
+            length += valueLength;
+            maxValuesLength -= valueLength;
         }
 
         destination[length++] = (byte)'}';
-        return length;
+        return true;
     }
 
     // The writer that buffers one representation at a time. It is bound to the buffer of the

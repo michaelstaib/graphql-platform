@@ -26,7 +26,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         {
           foos { key code flag name }
           bars { key code flag name }
-          others { key }
+          others { name flag code key }
         }
         """;
 
@@ -62,6 +62,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
 
     private static readonly SelectionPath s_foos = SelectionPath.Root.AppendField("foos");
     private static readonly SelectionPath s_bars = SelectionPath.Root.AppendField("bars");
+    private static readonly SelectionPath s_others = SelectionPath.Root.AppendField("others");
 
     [Fact]
     public void CreateVariableValueSets_Should_FillEveryTarget_When_ProducersHoldSameKey()
@@ -1494,6 +1495,230 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             + """,{"key":"very-long-identifier-exceeding-8-bytes","code":null,"flag":null,"name":null}]""");
     }
 
+    [Theory]
+    [InlineData(20)]
+    [InlineData(21)]
+    [InlineData(22)]
+    [InlineData(23)]
+    [InlineData(24)]
+    [InlineData(25)]
+    public void CreateVariableValueSets_Should_FillAndShareEveryTarget_When_TargetsReachChunkBorder(
+        int fooCount)
+    {
+        // arrange
+        // A foo takes six rows and every further foo moves the first one by a row, so the end of
+        // the first chunk of the result falls on each row of a foo in one of the cases.
+        const string bars =
+            """{"key":"a","code":1,"flag":true,"name":"bar-a"},{"key":"b","code":2,"flag":false,"name":"bar-b"}""";
+        var indexes = Enumerable.Range(0, fooCount).ToArray();
+        var foos = string.Join(",", indexes.Select(i => RenderFoo(i, "null")));
+        var filledFoos = string.Join(",", indexes.Select(i => RenderFoo(i, $"\"bar-{GetKey(i)}\"")));
+        using var scenario = Scenario.Create(foos, bars);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            ["key"],
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(2, scenario.CountSharingGroups());
+        Assert.Equal(
+            $$"""{"foos":[{{filledFoos}}],"bars":[{{bars}}],"others":null}""",
+            scenario.RenderDocumentMinimized());
+
+        static string GetKey(int index) => index % 2 == 0 ? "a" : "b";
+
+        // A code and a flag are null, because only equal rows can be shared.
+        static string RenderFoo(int index, string name)
+            => $$"""{"key":"{{GetKey(index)}}","code":null,"flag":null,"name":{{name}}}""";
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void CreateVariableValueSets_Should_CompareEveryKeyByte_When_NumberKeyHasLength(int keyLength)
+    {
+        // arrange
+        // The two keys differ in their last byte. A key of up to eight bytes is compared as one
+        // number of that size.
+        var first = new string('1', keyLength);
+        var second = new string('1', keyLength - 1) + "2";
+        using var scenario = Scenario.Create(
+            foos:
+            $$"""{"key":"x","code":{{second}},"flag":true,"name":null}"""
+            + $$""",{"key":"y","code":{{first}},"flag":true,"name":null}"""
+            + $$""",{"key":"z","code":{{second}},"flag":true,"name":null}""",
+            bars:
+            $$"""{"key":"p","code":{{first}},"flag":true,"name":"first"}"""
+            + $$""",{"key":"q","code":{{second}},"flag":true,"name":"second"}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["code"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(
+            $$"""[{"key":"x","code":{{second}},"flag":true,"name":"second"}"""
+            + $$""",{"key":"y","code":{{first}},"flag":true,"name":"first"}"""
+            + $$""",{"key":"z","code":{{second}},"flag":true,"name":"second"}]""",
+            scenario.RenderFoos());
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FillTarget_When_KeyIsLastValueOfItsSource()
+    {
+        // arrange
+        // The key of the second foo comes from a fetch whose answer ends right behind the key, so
+        // the key cannot be read together with the bytes that follow it.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"b","code":1,"flag":true,"name":null},
+            {"code":2,"flag":true,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":7,"flag":true,"name":"bar-a"},
+            {"key":"b","code":8,"flag":true,"name":"bar-b"}
+            """);
+        scenario.AddFooResult(1, "{ key }", """{"data":{"key":"a"}}""");
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """
+            [{"key":"b","code":1,"flag":true,"name":"bar-b"},{"key":"a","code":2,"flag":true,"name":"bar-a"}]
+            """);
+    }
+
+    [Theory]
+    [InlineData("\"|key-2\"")]
+    [InlineData("\"key|-2\"")]
+    [InlineData("\"key-2|\"")]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_KeyCrossesSourceChunkBorder(
+        string borderKey)
+    {
+        // arrange
+        // The keys of the first two foos start in the first chunk, all later ones lie in the
+        // second chunk.
+        using var scenario = Scenario.CreateWithChunkBorder(
+            foos:
+            $$"""
+            {"key":"key-1","code":null,"flag":null,"name":null},
+            {"key":{{borderKey}},"code":null,"flag":null,"name":null},
+            {"key":"key-3","code":null,"flag":null,"name":null},
+            {"key":"key-2","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"key-1","code":null,"flag":null,"name":"bar-1"},
+            {"key":"key-2","code":null,"flag":null,"name":"bar-2"},
+            {"key":"key-3","code":null,"flag":null,"name":"bar-3"}
+            """);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(
+            ["key"],
+            out var reusedCount,
+            enableLeafSharing: true);
+
+        // assert
+        // Only targets that were matched on the raw bytes of their keys share their JSON.
+        Assert.Empty(remaining);
+        Assert.Equal(3, reusedCount);
+        Assert.Equal(3, scenario.CountSharingGroups());
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"key-1","code":null,"flag":null,"name":"bar-1"}"""
+            + """,{"key":"key-2","code":null,"flag":null,"name":"bar-2"}"""
+            + """,{"key":"key-3","code":null,"flag":null,"name":"bar-3"}"""
+            + """,{"key":"key-2","code":null,"flag":null,"name":"bar-2"}]""");
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_KeepTargetWithLongKey_When_ProducerKeysAreShort()
+    {
+        // arrange
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":1,"flag":true,"name":null},
+            {"key":"key-longer-than-8-bytes","code":2,"flag":true,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":7,"flag":true,"name":"bar-a"}
+            """);
+
+        // act
+        var remaining = scenario.CreateVariableValueSets(["key"], out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Single(remaining).MatchInlineSnapshot(
+            """
+            {"__fusion_1_key":"key-longer-than-8-bytes"}
+            """);
+        scenario.RenderFoos().MatchInlineSnapshot(
+            """[{"key":"a","code":1,"flag":true,"name":"bar-a"}"""
+            + """,{"key":"key-longer-than-8-bytes","code":2,"flag":true,"name":null}]""");
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FillEveryTarget_When_SelectionSetsOrderFieldsDifferently()
+    {
+        // arrange
+        // The others select the fields of the foos in reverse order, so the key and the name have
+        // another row offset in each selection set.
+        using var scenario = Scenario.Create(
+            foos:
+            """
+            {"key":"a","code":null,"flag":null,"name":null},
+            {"key":"b","code":null,"flag":null,"name":null},
+            {"key":"a","code":null,"flag":null,"name":null}
+            """,
+            bars:
+            """
+            {"key":"a","code":null,"flag":null,"name":"bar-a"},
+            {"key":"b","code":null,"flag":null,"name":"bar-b"}
+            """);
+        scenario.AddOthers(
+            """
+            {"name":null,"flag":null,"code":null,"key":"b"},
+            {"name":null,"flag":null,"code":null,"key":"a"},
+            {"name":null,"flag":null,"code":null,"key":"b"}
+            """);
+
+        // act
+        var remaining = scenario.CreateVariableValueSetsOfFoosAndOthers(
+            ["key"],
+            out var reusedCount);
+
+        // assert
+        // Only targets that were matched on the raw bytes of their keys share their JSON.
+        Assert.Empty(remaining);
+        Assert.Equal(2, reusedCount);
+        Assert.Equal(2, scenario.CountSharingGroups());
+        scenario.RenderDocumentMinimized().MatchInlineSnapshot(
+            """{"foos":[{"key":"a","code":null,"flag":null,"name":"bar-a"}"""
+            + """,{"key":"b","code":null,"flag":null,"name":"bar-b"}"""
+            + """,{"key":"a","code":null,"flag":null,"name":"bar-a"}]"""
+            + ""","bars":[{"key":"a","code":null,"flag":null,"name":"bar-a"}"""
+            + """,{"key":"b","code":null,"flag":null,"name":"bar-b"}]"""
+            + ""","others":[{"name":"bar-b","flag":null,"code":null,"key":"b"}"""
+            + """,{"name":"bar-a","flag":null,"code":null,"key":"a"}"""
+            + """,{"name":"bar-b","flag":null,"code":null,"key":"b"}]}""");
+    }
+
     private sealed class Scenario : IDisposable
     {
         private readonly OperationPlan _plan = PlanOperation(s_schema, OperationText);
@@ -1505,7 +1730,18 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         public static Scenario Create(string foos, string bars)
         {
             var scenario = new Scenario();
-            scenario.Initialize(foos, bars);
+            scenario.Initialize(foos, bars, Parse);
+            return scenario;
+        }
+
+        /// <summary>
+        /// Creates a scenario whose source lies in two chunks. The first chunk ends at the
+        /// <c>|</c> in the JSON, which is not part of the source.
+        /// </summary>
+        public static Scenario CreateWithChunkBorder(string foos, string bars)
+        {
+            var scenario = new Scenario();
+            scenario.Initialize(foos, bars, ParseTwoChunks);
             return scenario;
         }
 
@@ -1515,7 +1751,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         public void Restart(string foos, string bars)
         {
             _store.Clean(maxCollectTargetRetainLength: 256, maxDictionaryRetainCapacity: 256);
-            Initialize(foos, bars);
+            Initialize(foos, bars, Parse);
         }
 
         /// <summary>
@@ -1554,6 +1790,27 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         }
 
         /// <summary>
+        /// Runs a lookup of the <c>foos</c> and the <c>others</c> that takes the name of every
+        /// entity from the <c>bars</c>, and returns the variables of the entities that still
+        /// have to be fetched.
+        /// </summary>
+        public List<string> CreateVariableValueSetsOfFoosAndOthers(
+            string[] keyFields,
+            out int reusedCount)
+        {
+            var remaining = _store.CreateVariableValueSets(
+                [s_foos, s_others],
+                [],
+                CreateRequirements(keyFields, nonNullKeys: false),
+                CreateCandidates(keyFields, ["name"], enableLeafSharing: true),
+                out reusedCount);
+
+            return remaining
+                .Select(t => Encoding.UTF8.GetString(t.Values.AsSequence().ToArray()))
+                .ToList();
+        }
+
+        /// <summary>
         /// Runs a lookup of the <c>bars</c> that takes the fields of every bar from the
         /// <c>foos</c>.
         /// </summary>
@@ -1582,7 +1839,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         public void AddOthers(string others)
             => AddResult(
                 CompactPath.Root,
-                "{ others { key } }",
+                "{ others { name flag code key } }",
                 $$$"""{"data":{"others":[{{{others}}}]}}""");
 
         public void InvalidateFoo(int index)
@@ -1719,8 +1976,7 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
         {
             var sourceArena = new MemoryArena();
             _arenas.Add(sourceArena);
-            var bytes = Encoding.UTF8.GetBytes(payload);
-            var document = SourceResultDocument.Parse(sourceArena, bytes, bytes.Length);
+            var document = Parse(sourceArena, payload);
             var added = _store.AddPartialResults(
                 SelectionPath.Root,
                 [new SourceSchemaResult(path, document)],
@@ -1736,7 +1992,40 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
 
-        private void Initialize(string foos, string bars)
+        private static SourceResultDocument Parse(MemoryArena arena, string payload)
+        {
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            return SourceResultDocument.Parse(arena, bytes, bytes.Length);
+        }
+
+        private static SourceResultDocument ParseTwoChunks(MemoryArena arena, string payload)
+        {
+            // White space in front of the payload moves the border to the end of the first chunk.
+            // The gap behind that chunk holds none of the bytes that follow in the second one.
+            const int gap = 8;
+            var firstLength = SourceResultDocument.GetDataChunkSize(0);
+            var secondLength = SourceResultDocument.GetDataChunkSize(1);
+            var border = payload.IndexOf('|');
+            var borderOffset = Encoding.UTF8.GetByteCount(payload.AsSpan(0, border));
+            var padding = new string(' ', firstLength - borderOffset);
+            var bytes = Encoding.UTF8.GetBytes(padding + payload.Remove(border, 1));
+            var buffer = new byte[firstLength + gap + secondLength];
+            var first = new MemorySegment(buffer, 0, firstLength);
+            var second = new MemorySegment(buffer, firstLength + gap, secondLength);
+            bytes.AsSpan(0, firstLength).CopyTo(first.Span);
+            bytes.AsSpan(firstLength).CopyTo(second.Span);
+
+            return SourceResultDocument.ParseFilled(
+                arena,
+                [first, second],
+                usedChunks: 2,
+                lastLength: bytes.Length - firstLength);
+        }
+
+        private void Initialize(
+            string foos,
+            string bars,
+            Func<MemoryArena, string, SourceResultDocument> parse)
         {
             var resultArena = new MemoryArena();
             var sourceArena = new MemoryArena();
@@ -1754,8 +2043,9 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
                 pathSegmentLocalPoolCapacity: 16);
 
             var node = Assert.IsType<OperationExecutionNode>(Assert.Single(_plan.RootNodes));
-            var payload = Encoding.UTF8.GetBytes($$$"""{"data":{"foos":[{{{foos}}}],"bars":[{{{bars}}}]}}""");
-            var document = SourceResultDocument.Parse(sourceArena, payload, payload.Length);
+            var document = parse(
+                sourceArena,
+                $$$"""{"data":{"foos":[{{{foos}}}],"bars":[{{{bars}}}]}}""");
             var added = _store.AddPartialResults(
                 SelectionPath.Root,
                 [new SourceSchemaResult(CompactPath.Root, document)],
@@ -1796,7 +2086,8 @@ public sealed class FetchResultStoreEntityReuseTests : FusionTestBase
             bool enableLeafSharing)
             => [
                 CreateLayout("foos", keyFields, responseNames, enableLeafSharing),
-                CreateLayout("bars", keyFields, responseNames, enableLeafSharing)
+                CreateLayout("bars", keyFields, responseNames, enableLeafSharing),
+                CreateLayout("others", keyFields, responseNames, enableLeafSharing)
             ];
 
         private EntityReuseLayout CreateLayout(

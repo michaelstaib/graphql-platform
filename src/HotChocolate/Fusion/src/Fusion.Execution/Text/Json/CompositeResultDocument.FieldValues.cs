@@ -26,26 +26,30 @@ public sealed partial class CompositeResultDocument
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
+        var rows = new MetaDb.RowReader(in _metaDb);
+
         for (var i = start; i < objects.Length; i++)
         {
             var cursor = new Cursor(objects[i]);
-            var row = _metaDb.GetValue(ref cursor);
+            ref var row = ref rows.GetValueRow(ref cursor);
+            var selectionAndFlags = DbRow.ReadSelectionAndFlags(ref row);
 
-            if (row.TokenType is not ElementTokenType.StartObject
-                || row.OperationReferenceType is not OperationReferenceType.SelectionSet)
+            if (DbRow.ReadTokenType(ref row) is not ElementTokenType.StartObject
+                || DbRow.ReadOperationReferenceType(selectionAndFlags) is not OperationReferenceType.SelectionSet)
             {
                 return i;
             }
 
             // Only one row means it was EndObject.
-            if (row.NumberOfRows == 1)
+            if (DbRow.ReadLocationOrRows(ref row) == 1)
             {
                 continue;
             }
 
-            var selectionSetId = row.OperationReferenceId;
+            var selectionSetId = DbRow.ReadOperationReferenceId(selectionAndFlags);
+            var sameLayout = memo.Valid && memo.LastSelectionSetId == selectionSetId;
 
-            if (!memo.Valid || memo.LastSelectionSetId != selectionSetId)
+            if (!sameLayout)
             {
                 UpdatePropertyLookupMemo(selectionSetId, fieldName, ref memo);
             }
@@ -55,78 +59,131 @@ public sealed partial class CompositeResultDocument
                 continue;
             }
 
-            var valueCursor = cursor + memo.PropertyRowIndex;
-            var rawRow = _metaDb.Get(valueCursor);
-            var tokenType = rawRow.TokenType;
+            var valueCursor = cursor;
+            ref var valueRow = ref rows.GetRow(ref valueCursor, memo.PropertyRowIndex);
+            var tokenType = DbRow.ReadTokenType(ref valueRow);
 
-            if (tokenType is ElementTokenType.None or ElementTokenType.Null)
+            if (memo.IsObjectField)
             {
+                if (tokenType is ElementTokenType.Reference or ElementTokenType.StartObject)
+                {
+                    AppendCursor(ref values, ref count, valueCursor.Value);
+                }
+                else if (tokenType is not (ElementTokenType.None or ElementTokenType.Null))
+                {
+                    return i;
+                }
+
+                // The second object with one selection set starts a run of such objects.
+                if (sameLayout && i + 1 < objects.Length)
+                {
+                    i += AppendObjectFieldValues(
+                        objects[(i + 1)..],
+                        selectionAndFlags,
+                        memo.PropertyRowIndex,
+                        values,
+                        ref count);
+                }
+
                 continue;
             }
+
+            var valueStart = valueCursor;
 
             if (tokenType is ElementTokenType.Reference)
             {
-                if (memo.IsObjectField)
-                {
-                    AppendCursor(ref values, ref count, valueCursor.Value);
-                    continue;
-                }
-
-                var valueStart = new Cursor(rawRow.Location);
-                var valueRow = _metaDb.GetValue(ref valueStart);
-
-                if (valueRow.TokenType is ElementTokenType.StartArray)
-                {
-                    if (memo.IsFlatList)
-                    {
-                        AppendFlatListElements(valueStart, valueRow.NumberOfRows, ref values, ref count);
-                    }
-                    else
-                    {
-                        AppendListElements(valueStart, valueRow.NumberOfRows, ref values, ref count);
-                    }
-
-                    continue;
-                }
-
-                if (valueRow.TokenType is ElementTokenType.StartObject)
-                {
-                    AppendCursor(ref values, ref count, valueCursor.Value);
-                    continue;
-                }
-
-                if (valueRow.TokenType is ElementTokenType.None or ElementTokenType.Null)
-                {
-                    continue;
-                }
-
-                return i;
-            }
-
-            if (tokenType is ElementTokenType.StartObject)
-            {
-                AppendCursor(ref values, ref count, valueCursor.Value);
-                continue;
+                valueStart = new Cursor(DbRow.ReadLocationOrRows(ref valueRow));
+                valueRow = ref rows.GetValueRow(ref valueStart);
+                tokenType = DbRow.ReadTokenType(ref valueRow);
             }
 
             if (tokenType is ElementTokenType.StartArray)
             {
                 if (memo.IsFlatList)
                 {
-                    AppendFlatListElements(valueCursor, rawRow.NumberOfRows, ref values, ref count);
+                    AppendFlatListElements(
+                        valueStart,
+                        ref valueRow,
+                        rows.GetRemainingBytes(valueStart),
+                        ref values,
+                        ref count);
                 }
                 else
                 {
-                    AppendListElements(valueCursor, rawRow.NumberOfRows, ref values, ref count);
+                    AppendListElements(
+                        valueStart,
+                        DbRow.ReadLocationOrRows(ref valueRow),
+                        ref values,
+                        ref count);
                 }
-
-                continue;
             }
-
-            return i;
+            else if (tokenType is ElementTokenType.StartObject)
+            {
+                AppendCursor(ref values, ref count, valueCursor.Value);
+            }
+            else if (tokenType is not (ElementTokenType.None or ElementTokenType.Null))
+            {
+                return i;
+            }
         }
 
         return objects.Length;
+    }
+
+    /// <summary>
+    /// Appends the cursors of the non-null values of the object field at
+    /// <paramref name="rowOffset"/> for the leading objects that have the selection set in
+    /// <paramref name="selectionAndFlags"/>. It stops at an object with another selection set, at
+    /// one whose field lies in another chunk and when <paramref name="values"/> is full.
+    /// </summary>
+    /// <returns>
+    /// The number of objects that were handled.
+    /// </returns>
+    private int AppendObjectFieldValues(
+        ReadOnlySpan<int> objects,
+        int selectionAndFlags,
+        int rowOffset,
+        int[] values,
+        ref int count)
+    {
+        const int referenceMask = (1 << DbRow.FlagsShift) - 1;
+        var selectionSet = selectionAndFlags & referenceMask;
+        var byteOffset = rowOffset * DbRow.Size;
+        var rows = new MetaDb.RowReader(in _metaDb);
+        var written = count;
+        var i = 0;
+
+        for (; i < objects.Length; i++)
+        {
+            var cursor = new Cursor(objects[i]);
+            ref var row = ref rows.GetValueRow(ref cursor);
+
+            if (DbRow.ReadTokenType(ref row) is not ElementTokenType.StartObject
+                || (DbRow.ReadSelectionAndFlags(ref row) & referenceMask) != selectionSet
+                || byteOffset + DbRow.Size > rows.GetRemainingBytes(cursor))
+            {
+                break;
+            }
+
+            var tokenType = DbRow.ReadTokenType(ref Unsafe.Add(ref row, byteOffset));
+
+            if (tokenType is ElementTokenType.Reference or ElementTokenType.StartObject)
+            {
+                if ((uint)written >= (uint)values.Length)
+                {
+                    break;
+                }
+
+                values[written++] = cursor.Value + rowOffset;
+            }
+            else if (tokenType is not (ElementTokenType.None or ElementTokenType.Null))
+            {
+                break;
+            }
+        }
+
+        count = written;
+        return i;
     }
 
     private void UpdatePropertyLookupMemo(int selectionSetId, string fieldName, ref PropertyLookupMemo memo)
@@ -153,8 +210,16 @@ public sealed partial class CompositeResultDocument
         memo.IsObjectField = false;
     }
 
-    private void AppendFlatListElements(Cursor list, int numberOfRows, ref int[] values, ref int count)
+    // The remaining bytes reach from the first row of the list to the end of its chunk.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AppendFlatListElements(
+        Cursor list,
+        ref byte listRow,
+        int remainingBytes,
+        ref int[] values,
+        ref int count)
     {
+        var numberOfRows = DbRow.ReadLocationOrRows(ref listRow);
         var elementCount = numberOfRows - 1;
 
         if (elementCount <= 0)
@@ -162,11 +227,7 @@ public sealed partial class CompositeResultDocument
             return;
         }
 
-        var first = list + 1;
-        ref var chunk = ref _metaDb.GetChunk(first.Chunk, out var chunkBytes);
-        var firstByteOffset = first.ByteOffset;
-
-        if ((long)elementCount * DbRow.Size <= chunkBytes - firstByteOffset)
+        if ((long)numberOfRows * DbRow.Size <= remainingBytes)
         {
             var required = count + elementCount;
 
@@ -175,15 +236,14 @@ public sealed partial class CompositeResultDocument
                 GrowCursors(ref values, count, required);
             }
 
-            ref var rowRef = ref Unsafe.Add(ref chunk, firstByteOffset);
+            ref var rowRef = ref Unsafe.Add(ref listRow, DbRow.Size);
             ref var dst = ref MemoryMarshal.GetArrayDataReference(values);
             var outCount = count;
-            var cursorVal = first.Value;
+            var cursorVal = list.Value + 1;
 
             for (var i = 0; i < elementCount; i++)
             {
-                var tokenType = DbRow.ReadTokenType(
-                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref rowRef, DbRow.SourceAndTypeOffset)));
+                var tokenType = DbRow.ReadTokenType(ref rowRef);
 
                 if (tokenType is ElementTokenType.Reference
                     or ElementTokenType.StartObject

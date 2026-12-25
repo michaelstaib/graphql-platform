@@ -93,12 +93,14 @@ public sealed partial class CompositeResultDocument
     }
 
     /// <summary>
-    /// Gets the number of raw bytes of a non-null leaf value.
+    /// Copies the raw bytes of a non-null leaf value to the start of
+    /// <paramref name="destination"/> and gets their number.
     /// </summary>
     /// <returns>
-    /// <c>false</c> if the value is null, a null marker, an object, a list or not yet set.
+    /// <c>false</c> if the value is null, a null marker, an object, a list or not yet set, or if
+    /// it is longer than <paramref name="destination"/>.
     /// </returns>
-    internal bool TryGetLeafValueLength(Cursor cursor, out int length)
+    internal bool TryCopyLeafValue(Cursor cursor, Span<byte> destination, out int length)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
@@ -110,33 +112,22 @@ public sealed partial class CompositeResultDocument
             return false;
         }
 
-        length = IsSourceStringOrNumber(row) ? row.SizeOrLength : ReadRawValue(row).Length;
-        return true;
-    }
-
-    /// <summary>
-    /// Copies the raw bytes of a non-null leaf value to the start of
-    /// <paramref name="destination"/>, which must have room for them, and returns their number.
-    /// </summary>
-    internal int CopyLeafValue(Cursor cursor, Span<byte> destination)
-    {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
-
-        var row = _metaDb.Get(cursor);
-        Debug.Assert(IsNonNullLeafValue(row));
-
         if (IsSourceStringOrNumber(row))
         {
-            _sources[row.SourceDocumentId].CopyRawValueTo(
-                row.Location,
-                row.SizeOrLength,
-                destination);
-            return row.SizeOrLength;
+            length = row.SizeOrLength;
+
+            if (length > destination.Length)
+            {
+                return false;
+            }
+
+            _sources[row.SourceDocumentId].CopyRawValueTo(row.Location, length, destination);
+            return true;
         }
 
         var value = ReadRawValue(row);
-        value.CopyTo(destination);
-        return value.Length;
+        length = value.Length;
+        return value.TryCopyTo(destination);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

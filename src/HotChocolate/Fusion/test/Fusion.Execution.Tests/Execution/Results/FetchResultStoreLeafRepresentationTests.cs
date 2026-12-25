@@ -200,6 +200,29 @@ public sealed class FetchResultStoreLeafRepresentationTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateRepresentationVariableValue_Should_SkipEntities_When_LaterSelectionSetLacksAKeyField()
+    {
+        // arrange
+        // The representation of the foo is written before the first bar shows that the bars
+        // need another way.
+        using var scenario = Scenario.Create(
+            "{ foos { key code } bars { key } }",
+            """
+            {"data":{"foos":[{"key":"a","code":1}],"bars":[{"key":"a"},{"key":"b"}]}}
+            """);
+
+        // act
+        var representation = scenario.CreateRepresentation([s_foos, s_bars], ["key", "code"]);
+
+        // assert
+        scenario.Render(representation).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","key":"a","code":1}]}
+            foos[0]
+            """);
+    }
+
+    [Fact]
     public void CreateRepresentationVariableValue_Should_ReadAliasedField_When_ResponseNameDiffers()
     {
         // arrange
