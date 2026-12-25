@@ -7,20 +7,22 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class OperationExecutionMiddleware
+internal sealed class OperationExecutionMiddleware : RequestPipelineStep
 {
+    private readonly RequestPipelineStep _next;
     private readonly IFusionExecutionDiagnosticEvents _diagnosticEvents;
 
-    private OperationExecutionMiddleware(IFusionExecutionDiagnosticEvents diagnosticEvents)
+    private OperationExecutionMiddleware(
+        RequestDelegate next,
+        IFusionExecutionDiagnosticEvents diagnosticEvents)
     {
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
     }
 
-    public async ValueTask InvokeAsync(
-        RequestContext context,
-        RequestDelegate next,
-        CancellationToken cancellationToken)
+    public override async ValueTask InvokeAsync(RequestContext context)
     {
+        var cancellationToken = context.RequestAborted;
         var operationPlan = context.GetOperationPlan();
 
         if (operationPlan is null)
@@ -150,7 +152,7 @@ internal sealed class OperationExecutionMiddleware
             }
         }
 
-        await next(context).ConfigureAwait(false);
+        await _next.InvokeAsync(context).ConfigureAwait(false);
     }
 
     private static bool IsIncrementalDeliveryAllowed(
@@ -191,11 +193,8 @@ internal sealed class OperationExecutionMiddleware
             (fc, next) =>
             {
                 var diagnosticEvents = fc.SchemaServices.GetRequiredService<IFusionExecutionDiagnosticEvents>();
-                var middleware = new OperationExecutionMiddleware(diagnosticEvents);
-                return context => middleware.InvokeAsync(
-                    context,
-                    next,
-                    context.RequestAborted);
+                var middleware = new OperationExecutionMiddleware(next, diagnosticEvents);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.OperationExecutionMiddleware);
 }

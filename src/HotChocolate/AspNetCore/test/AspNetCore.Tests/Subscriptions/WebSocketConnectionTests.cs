@@ -1,6 +1,10 @@
 using System.Net.WebSockets;
 using System.Text;
 using HotChocolate.AspNetCore.Tests.Utilities;
+using HotChocolate.Types;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -76,6 +80,36 @@ public sealed class WebSocketConnectionTests(TestServerFactory serverFactory)
         Assert.Equal(WebSocketCloseStatus.MessageTooBig, webSocket.CloseStatus);
     }
 
+    [Fact]
+    public async Task MapGraphQL_Should_AcceptConnection_When_FeatureReportsWebSocketRequestOnce()
+    {
+        // arrange
+        using var testServer = ServerFactory.Create(
+            services => services
+                .AddRouting()
+                .AddGraphQLServer()
+                .AddQueryType(d => d.Name("Query").Field("foo").Resolve("bar")),
+            app => app
+                .Use(next => context =>
+                {
+                    var feature = context.Features.Get<IHttpWebSocketFeature>()!;
+                    context.Features.Set<IHttpWebSocketFeature>(
+                        new SingleAnswerWebSocketFeature(feature));
+                    return next(context);
+                })
+                .UseRouting()
+                .UseEndpoints(endpoints => endpoints.MapGraphQL()));
+        var client = CreateWebSocketClient(testServer, ["graphql-transport-ws"]);
+
+        // act
+        using var webSocket = await client.ConnectAsync(
+            s_subscriptionUri,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal("graphql-transport-ws", webSocket.SubProtocol);
+    }
+
     private static WebSocketClient CreateWebSocketClient(
         TestServer testServer,
         string[] protocols)
@@ -88,5 +122,20 @@ public sealed class WebSocketConnectionTests(TestServerFactory serverFactory)
         }
 
         return client;
+    }
+
+    /// <summary>
+    /// Reports a WebSocket request only for the first read.
+    /// </summary>
+    private sealed class SingleAnswerWebSocketFeature(IHttpWebSocketFeature inner)
+        : IHttpWebSocketFeature
+    {
+        private int _readCount;
+
+        public bool IsWebSocketRequest
+            => Interlocked.Increment(ref _readCount) == 1 && inner.IsWebSocketRequest;
+
+        public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context)
+            => inner.AcceptAsync(context);
     }
 }

@@ -5,9 +5,9 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class DocumentValidationMiddleware
+internal sealed class DocumentValidationMiddleware : RequestPipelineStep
 {
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
     private readonly DocumentValidator _documentValidator;
 
@@ -20,12 +20,12 @@ internal sealed class DocumentValidationMiddleware
         ArgumentNullException.ThrowIfNull(diagnosticEvents);
         ArgumentNullException.ThrowIfNull(documentValidator);
 
-        _next = next;
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
         _documentValidator = documentValidator;
     }
 
-    public ValueTask InvokeAsync(RequestContext context)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var documentInfo = context.OperationDocumentInfo;
         if (documentInfo.Document is null
@@ -82,7 +82,7 @@ internal sealed class DocumentValidationMiddleware
                 }
             }
 
-            return _next(context);
+            return _next.InvokeAsync(context);
         }
 
         return default;
@@ -95,7 +95,7 @@ internal sealed class DocumentValidationMiddleware
                 var diagnosticEvents = core.SchemaServices.GetRequiredService<ICoreExecutionDiagnosticEvents>();
                 var documentValidator = core.SchemaServices.GetRequiredService<DocumentValidator>();
                 var middleware = Create(next, diagnosticEvents, documentValidator);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.DocumentValidationMiddleware);
 

@@ -4,9 +4,9 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class ExceptionMiddleware
+internal sealed class ExceptionMiddleware : RequestPipelineStep
 {
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly IErrorHandler _errorHandler;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
 
@@ -19,16 +19,16 @@ internal sealed class ExceptionMiddleware
         ArgumentNullException.ThrowIfNull(diagnosticEvents);
         ArgumentNullException.ThrowIfNull(errorHandler);
 
-        _next = next;
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
         _errorHandler = errorHandler;
     }
 
-    public async ValueTask InvokeAsync(RequestContext context)
+    public override async ValueTask InvokeAsync(RequestContext context)
     {
         try
         {
-            await _next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex)
         {
@@ -73,7 +73,7 @@ internal sealed class ExceptionMiddleware
                 var errorHandler = core.SchemaServices.GetRequiredService<IErrorHandler>();
                 var diagnosticEvents = core.SchemaServices.GetRequiredService<ICoreExecutionDiagnosticEvents>();
                 var middleware = Create(next, diagnosticEvents, errorHandler);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.ExceptionMiddleware);
 

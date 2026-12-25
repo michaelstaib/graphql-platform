@@ -22,6 +22,48 @@ internal static class MiddlewareFactory
         };
     }
 
+    /// <summary>
+    /// Creates a middleware that never throws synchronously. A cancellation thrown by the next
+    /// middleware completes the request, and any other exception is returned as a faulted task.
+    /// </summary>
+    internal static Func<RequestDelegate, RequestDelegate> CreateSynchronousExceptionMiddleware()
+    {
+        return next => context =>
+        {
+            try
+            {
+                return next(context);
+            }
+            catch (OperationCanceledException)
+            {
+                // we just catch cancellations here and do nothing.
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        };
+    }
+
+    /// <summary>
+    /// Creates a middleware that handles every POST request with JSON content, including its
+    /// asynchronous cancellation, and passes any other request to the next middleware.
+    /// </summary>
+    internal static Func<RequestDelegate, RequestDelegate> CreateHttpJsonPostMiddleware(
+        HttpRequestExecutorProxy executor,
+        GraphQLServerOptions serverOptions)
+    {
+        return next =>
+        {
+            var middleware = new HttpPostMiddleware(next, executor, serverOptions);
+            return context => HttpMethods.IsPost(context.Request.Method)
+                && context.ParseContentType() is RequestContentType.Json
+                    ? middleware.InvokeJsonPostAsync(context)
+                    : next(context);
+        };
+    }
+
     internal static Func<RequestDelegate, RequestDelegate> CreateWebSocketSubscriptionMiddleware(
         HttpRequestExecutorProxy executor,
         GraphQLServerOptions serverOptions)
@@ -30,6 +72,21 @@ internal static class MiddlewareFactory
         {
             var middleware = new WebSocketSubscriptionMiddleware(next, executor, serverOptions);
             return context => middleware.InvokeAsync(context);
+        };
+    }
+
+    /// <summary>
+    /// Creates a middleware that handles every request as a WebSocket request and never calls the
+    /// next middleware.
+    /// </summary>
+    internal static Func<RequestDelegate, RequestDelegate> CreateWebSocketSessionMiddleware(
+        HttpRequestExecutorProxy executor,
+        GraphQLServerOptions serverOptions)
+    {
+        return next =>
+        {
+            var middleware = new WebSocketSubscriptionMiddleware(next, executor, serverOptions);
+            return context => middleware.InvokeSessionAsync(context);
         };
     }
 

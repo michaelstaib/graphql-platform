@@ -8,14 +8,14 @@ using Microsoft.Extensions.ObjectPool;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class TimeoutMiddleware
+internal sealed class TimeoutMiddleware : RequestPipelineStep
 {
     private const int MaxRetainedTimeoutSources = 256;
 
     private static readonly Action<object?> s_cancel =
         static state => Unsafe.As<CancellationTokenSource>(state)!.Cancel();
 
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly FusionSchemaDefinition _schema;
     private readonly TimeSpan _timeout;
     private readonly bool _setsDeadline;
@@ -30,7 +30,7 @@ internal sealed class TimeoutMiddleware
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(options);
 
-        _next = next;
+        _next = FromDelegate(next);
         _schema = schema;
         _timeout = options.ExecutionTimeout;
         _setsDeadline = _timeout <= ExecutionDeadline.MaxTimeout;
@@ -39,12 +39,12 @@ internal sealed class TimeoutMiddleware
             MaxRetainedTimeoutSources);
     }
 
-    public async ValueTask InvokeAsync(RequestContext context)
+    public override async ValueTask InvokeAsync(RequestContext context)
     {
         // if the debugger is attached we will skip the current middleware.
         if (Debugger.IsAttached)
         {
-            await _next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
             return;
         }
 
@@ -75,7 +75,7 @@ internal sealed class TimeoutMiddleware
                 deadline.Set(timeout.Token);
             }
 
-            await _next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
 
             if (IsTimedOut(timeout, requestAborted, schemaAborted))
             {
@@ -143,7 +143,7 @@ internal sealed class TimeoutMiddleware
                 var schema = (FusionSchemaDefinition)fc.Schema;
                 var options = fc.SchemaServices.GetRequiredService<FusionRequestOptions>();
                 var middleware = new TimeoutMiddleware(next, schema, options);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.TimeoutMiddleware);
 

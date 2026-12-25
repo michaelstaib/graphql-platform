@@ -10,6 +10,7 @@ using HotChocolate.AspNetCore.Instrumentation;
 using HotChocolate.AspNetCore.Parsers;
 using HotChocolate.AspNetCore.Tests.Utilities;
 using HotChocolate.Execution;
+using HotChocolate.Execution.Configuration;
 using HotChocolate.Language;
 using HotChocolate.Text.Json;
 using HotChocolate.Transport.Formatters;
@@ -17,8 +18,11 @@ using HotChocolate.Transport.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
+using HttpRequestDelegate = Microsoft.AspNetCore.Http.RequestDelegate;
 
 namespace HotChocolate.AspNetCore;
 
@@ -1836,6 +1840,293 @@ public sealed class HttpPostMiddlewareTests(TestServerFactory serverFactory)
         Assert.Equal(expectedRegistrations, listener.Registrations.Count(t => t is GraphQLRequest));
     }
 
+    [Theory]
+    [InlineData(AbortStage.SessionCreation, false)]
+    [InlineData(AbortStage.SessionCreation, true)]
+    [InlineData(AbortStage.DiagnosticScope, false)]
+    [InlineData(AbortStage.DiagnosticScope, true)]
+    public async Task Post_Should_CompleteWithoutBody_When_RequestIsAborted(
+        AbortStage stage,
+        bool httpOnlyEndpoint)
+    {
+        // arrange
+        using var requestAborted = new CancellationTokenSource();
+        var server = CreatePostServer(
+            httpOnlyEndpoint,
+            builder => builder
+                .AddQueryType<NullListQuery>()
+                .AddDiagnosticEventListener(_ => new AbortingListener(stage, requestAborted)),
+            next => context =>
+            {
+                context.RequestAborted = requestAborted.Token;
+                return next(context);
+            });
+        var client = server.CreateClient();
+        using var request = CreatePostRequest(
+            s_url,
+            """{ "query": "{ __typename }" }""",
+            "application/graphql-response+json");
+
+        if (stage is AbortStage.SessionCreation)
+        {
+            await requestAborted.CancelAsync();
+        }
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        var content = await response.Content.ReadAsStringAsync(
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("", content);
+    }
+
+    [Theory]
+    [InlineData(AbortStage.BodyRead, false)]
+    [InlineData(AbortStage.BodyRead, true)]
+    [InlineData(AbortStage.Execution, false)]
+    [InlineData(AbortStage.Execution, true)]
+    public async Task Post_Should_CancelPendingOperation_When_RequestIsAborted(
+        AbortStage stage,
+        bool httpOnlyEndpoint)
+    {
+        // arrange
+        var timeout = TimeSpan.FromSeconds(10);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var requestAborted = new CancellationTokenSource();
+        var operation = new PendingOperation();
+        Task? endpoint = null;
+        var server = CreatePostServer(
+            httpOnlyEndpoint,
+            builder => builder
+                .AddQueryType<PendingQuery>()
+                .Services
+                .AddSingleton(operation),
+            next => context =>
+            {
+                context.RequestAborted = requestAborted.Token;
+
+                if (stage is AbortStage.BodyRead)
+                {
+                    context.Features.Set(CreatePendingBody(operation));
+                }
+
+                endpoint = next(context);
+                return endpoint;
+            });
+        var client = server.CreateClient();
+        using var request = CreatePostRequest(
+            s_url,
+            """{ "query": "{ pending }" }""",
+            "application/graphql-response+json");
+
+        // act
+        var responseTask = client.SendAsync(request, cancellationToken);
+        await operation.Started.WaitAsync(timeout, cancellationToken);
+        await requestAborted.CancelAsync();
+        await operation.Canceled.WaitAsync(timeout, cancellationToken);
+        using var response = await responseTask.WaitAsync(timeout, cancellationToken);
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
+        await endpoint!.WaitAsync(timeout, cancellationToken);
+
+        // assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("", content);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Post_Should_CompleteRequest_When_ResultCleanupIsCanceled(
+        bool httpOnlyEndpoint)
+    {
+        // arrange
+        var listener = new CanceledCleanupListener();
+        Task? endpoint = null;
+        var server = CreatePostServer(
+            httpOnlyEndpoint,
+            builder => builder
+                .AddQueryType<NullListQuery>()
+                .AddDiagnosticEventListener(_ => listener),
+            next => context => endpoint = next(context));
+        var client = server.CreateClient();
+        using var request = CreatePostRequest(
+            s_url,
+            """{ "query": "{ nullValues }" }""",
+            "application/graphql-response+json");
+
+        // act
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        var content = await response.Content.ReadAsStringAsync(
+            TestContext.Current.CancellationToken);
+        await endpoint!;
+
+        // assert
+        Assert.True(listener.CleanupRan);
+        content.MatchInlineSnapshot("""{"data":{"nullValues":[null,"abc",null]}}""");
+    }
+
+    [Theory]
+    [InlineData(nameof(IHttpRequestFeature.Method), false, "")]
+    [InlineData(nameof(IHttpRequestFeature.Method), true, "")]
+    [InlineData(nameof(IHttpRequestFeature.Headers), false, "Accept")]
+    [InlineData(nameof(IHttpRequestFeature.Headers), true, "Accept")]
+    public async Task Endpoint_Should_CompleteRequest_When_RequestFeatureAccessIsCanceled(
+        string canceledProperty,
+        bool httpOnlyEndpoint,
+        string expectedVary)
+    {
+        // arrange
+        var endpoint = CreatePostEndpoint(httpOnlyEndpoint);
+        var request = new Mock<IHttpRequestFeature>();
+        request.SetupGet(t => t.Path).Returns("/graphql");
+
+        if (canceledProperty is nameof(IHttpRequestFeature.Method))
+        {
+            request.SetupGet(t => t.Method).Throws<OperationCanceledException>();
+        }
+        else
+        {
+            request.SetupGet(t => t.Method).Returns(HttpMethods.Post);
+            request.SetupGet(t => t.Headers).Throws<OperationCanceledException>();
+        }
+
+        var context = new DefaultHttpContext();
+        context.Features.Set(request.Object);
+
+        // act
+        await endpoint(context);
+
+        // assert
+        Assert.Equal(expectedVary, context.Response.Headers.Vary.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Endpoint_Should_ReturnCompletedTask_When_ResponseFeatureAccessIsCanceled(
+        bool httpOnlyEndpoint)
+    {
+        // arrange
+        var endpoint = CreatePostEndpoint(httpOnlyEndpoint);
+        var response = new Mock<IHttpResponseFeature>();
+        response.SetupGet(t => t.Headers).Throws<OperationCanceledException>();
+        var context = CreateJsonPostContext();
+        context.Features.Set(response.Object);
+
+        // act
+        var task = endpoint(context);
+
+        // assert
+        Assert.Equal(TaskStatus.RanToCompletion, task.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Endpoint_Should_ReturnFaultedTask_When_ResponseFeatureAccessFails(
+        bool httpOnlyEndpoint)
+    {
+        // arrange
+        var endpoint = CreatePostEndpoint(httpOnlyEndpoint);
+        var response = new Mock<IHttpResponseFeature>();
+        response.SetupGet(t => t.Headers).Throws<InvalidOperationException>();
+        var context = CreateJsonPostContext();
+        context.Features.Set(response.Object);
+
+        // act
+        var task = endpoint(context);
+
+        // assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvokeAsync_Should_PropagateCancellation_When_MiddlewareIsCalledDirectly(
+        bool customMiddleware)
+    {
+        // arrange
+        await using var services = CreateNullListServices();
+        using var executor = HttpRequestExecutorProxy.Create(
+            services,
+            ISchemaDefinition.DefaultName);
+        var options = new GraphQLServerOptions();
+        HttpPostMiddlewareBase middleware = customMiddleware
+            ? new CustomPostMiddleware(executor, options)
+            : new HttpPostMiddleware(_ => Task.CompletedTask, executor, options);
+        var context = CreateJsonPostContext();
+        context.RequestAborted = new CancellationToken(canceled: true);
+
+        // act
+        var exception = await Record.ExceptionAsync(() => middleware.InvokeAsync(context));
+
+        // assert
+        Assert.IsAssignableFrom<OperationCanceledException>(exception);
+    }
+
+    private TestServer CreatePostServer(
+        bool httpOnlyEndpoint,
+        Action<IRequestExecutorBuilder> configureBuilder,
+        Func<HttpRequestDelegate, HttpRequestDelegate> middleware)
+        => ServerFactory.Create(
+            services => configureBuilder(services.AddRouting().AddGraphQLServer()),
+            app => app
+                .Use(middleware)
+                .UseRouting()
+                .UseEndpoints(endpoints =>
+                {
+                    if (httpOnlyEndpoint)
+                    {
+                        endpoints.MapGraphQLHttp();
+                    }
+                    else
+                    {
+                        endpoints.MapGraphQL();
+                    }
+                }));
+
+    private HttpRequestDelegate CreatePostEndpoint(bool httpOnlyEndpoint)
+    {
+        var server = CreatePostServer(
+            httpOnlyEndpoint,
+            builder => builder.AddQueryType<NullListQuery>(),
+            next => next);
+        var dataSource = server.Services.GetRequiredService<EndpointDataSource>();
+        return Assert.Single(dataSource.Endpoints).RequestDelegate!;
+    }
+
+    private static IRequestBodyPipeFeature CreatePendingBody(PendingOperation operation)
+    {
+        var reader = new Mock<PipeReader>();
+        reader
+            .Setup(t => t.ReadAsync(It.IsAny<CancellationToken>()))
+            .Returns(async (CancellationToken cancellationToken) =>
+            {
+                await operation.WaitAsync(cancellationToken);
+                return default;
+            });
+        return Mock.Of<IRequestBodyPipeFeature>(t => t.Reader == reader.Object);
+    }
+
+    private static ServiceProvider CreateNullListServices()
+        => new ServiceCollection()
+            .AddGraphQLServer()
+            .AddQueryType<NullListQuery>()
+            .Services
+            .BuildServiceProvider();
+
+    private static DefaultHttpContext CreateJsonPostContext()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Path = "/graphql";
+        context.Request.ContentType = "application/json";
+        return context;
+    }
+
     private static HttpRequestMessage CreatePostRequest(Uri url, string body, string acceptHeader)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -1907,6 +2198,90 @@ public sealed class HttpPostMiddlewareTests(TestServerFactory serverFactory)
         public override void StartSingleRequest(HttpContext context, GraphQLRequest request)
             => Request = request;
     }
+
+    public enum AbortStage
+    {
+        SessionCreation,
+        DiagnosticScope,
+        BodyRead,
+        Execution
+    }
+
+    public sealed class AbortingListener(AbortStage stage, CancellationTokenSource requestAborted)
+        : ServerDiagnosticEventListener
+    {
+        public override IDisposable ExecuteHttpRequest(HttpContext context, HttpRequestKind kind)
+        {
+            if (stage is AbortStage.DiagnosticScope)
+            {
+                requestAborted.Cancel();
+                requestAborted.Token.ThrowIfCancellationRequested();
+            }
+
+            return EmptyScope;
+        }
+    }
+
+    public sealed class PendingOperation
+    {
+        private readonly TaskCompletionSource _started =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _canceled =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => _started.Task;
+
+        public Task Canceled => _canceled.Task;
+
+        public async Task WaitAsync(CancellationToken cancellationToken)
+        {
+            _started.TrySetResult();
+
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                _canceled.TrySetResult();
+                throw;
+            }
+        }
+    }
+
+    public sealed class PendingQuery
+    {
+        public async Task<string> GetPendingAsync(
+            [Service] PendingOperation operation,
+            CancellationToken cancellationToken)
+        {
+            await operation.WaitAsync(cancellationToken);
+            return "completed";
+        }
+    }
+
+    public sealed class CanceledCleanupListener : ServerDiagnosticEventListener
+    {
+        public bool CleanupRan { get; private set; }
+
+        public override IDisposable FormatHttpResponse(HttpContext context, OperationResult result)
+        {
+            result.RegisterForCleanup(CancelCleanupAsync);
+            return EmptyScope;
+        }
+
+        private async ValueTask CancelCleanupAsync()
+        {
+            await Task.Yield();
+            CleanupRan = true;
+            new CancellationToken(canceled: true).ThrowIfCancellationRequested();
+        }
+    }
+
+    private sealed class CustomPostMiddleware(
+        HttpRequestExecutorProxy executor,
+        GraphQLServerOptions options)
+        : HttpPostMiddlewareBase(_ => Task.CompletedTask, executor, options);
 
     public sealed class RegistrationListener : ServerDiagnosticEventListener
     {

@@ -3,25 +3,27 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class InstrumentationMiddleware
+internal sealed class InstrumentationMiddleware : RequestPipelineStep
 {
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
 
-    private InstrumentationMiddleware(RequestDelegate next,
+    private InstrumentationMiddleware(
+        RequestDelegate next,
         ICoreExecutionDiagnosticEvents diagnosticEvents)
     {
-        _next = next ??
-            throw new ArgumentNullException(nameof(next));
-        _diagnosticEvents = diagnosticEvents ??
-            throw new ArgumentNullException(nameof(diagnosticEvents));
+        ArgumentNullException.ThrowIfNull(next);
+        ArgumentNullException.ThrowIfNull(diagnosticEvents);
+
+        _next = FromDelegate(next);
+        _diagnosticEvents = diagnosticEvents;
     }
 
-    public async ValueTask InvokeAsync(RequestContext context)
+    public override async ValueTask InvokeAsync(RequestContext context)
     {
         using (_diagnosticEvents.ExecuteRequest(context))
         {
-            await _next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
         }
     }
 
@@ -38,7 +40,7 @@ internal sealed class InstrumentationMiddleware
                 }
 
                 var middleware = new InstrumentationMiddleware(next, diagnosticEvents);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.InstrumentationMiddleware);
 }
