@@ -407,6 +407,14 @@ public sealed partial class CompositeResultDocument : IDisposable
         return (flags & ElementFlags.IsExcluded) == ElementFlags.IsExcluded;
     }
 
+    internal bool IsSourceValue(Cursor current)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        var row = _metaDb.GetValue(ref current);
+        return (row.Flags & ElementFlags.SourceResult) == ElementFlags.SourceResult;
+    }
+
     internal bool IsEnumValueProperty(Cursor current)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);

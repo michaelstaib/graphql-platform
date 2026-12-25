@@ -298,6 +298,20 @@ public readonly partial struct CompositeResultElement
     }
 
     /// <summary>
+    /// Gets a value indicating whether the value of this element lies in a source result document.
+    /// The elements or properties of such a value are not part of the composite result.
+    /// </summary>
+    internal bool IsSourceValue
+    {
+        get
+        {
+            CheckValidInstance();
+
+            return _parent.IsSourceValue(_cursor);
+        }
+    }
+
+    /// <summary>
     /// Gets a value indicating whether this element represents an enum value.
     /// </summary>
     public bool IsEnumValue

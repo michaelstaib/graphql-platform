@@ -763,6 +763,66 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void FinalizeInaccessibleRuntimeTypes_Should_KeepParent_When_InternalValueFollowsListValuedScalar()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the fourth chunk of the source document.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              product: Product
+              owner: Owner
+            }
+
+            type Product {
+              tags: JSON
+              owner: Owner!
+            }
+
+            interface Owner {
+              name: String
+            }
+
+            type Person implements Owner @inaccessible {
+              name: String
+            }
+
+            type Company implements Owner {
+              name: String
+            }
+
+            scalar JSON
+            """);
+        const string owner = """{"__typename":"Person","name":"secret"}""";
+        var product = $$"""{"tags":["a"],"owner":{{owner}}}""";
+        var padding = CreateJsonListSpanningChunks(3);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              product { tags owner @fusion__requirement { __typename name } }
+              owner { __typename name }
+            }
+            """,
+            $$$"""{"data":{"padding":{{{padding}}},"product":{{{product}}},"owner":{{{owner}}}}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        store.FinalizePocketedErrors();
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"product":{"tags":["a"]},"owner":null}
+            """);
+    }
+
+    [Fact]
     public void AddPartialResults_Should_MaskUnknownEnumValue_When_EnumValueIsListElement()
     {
         // arrange
@@ -3814,6 +3874,152 @@ public sealed class FetchResultStoreTests : FusionTestBase
         Normalize(entry.Values).MatchInlineSnapshot(
             """
             {"__fusion_1_size":{"width":1,"height":2}}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CopyListScalarValue_When_RequirementPathResolvesListValuedScalar()
+    {
+        // arrange
+        // The multi-segment path routes through the type-aware mapper, whose
+        // leaf value is a JSON list of the 'JSON' scalar.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              meta: Meta
+            }
+
+            type Meta {
+              size: JSON
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id meta { size } } }",
+            """{"data":{"foos":[{"id":"1","meta":{"size":["a",["b"],{"c":null},null]}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_size", "meta.size", new NamedTypeNode("JSON"))]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_size":["a",["b"],{"c":null},null]}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CopyListScalarElements_When_RequirementIsListValuedScalarList()
+    {
+        // arrange
+        // The null belongs to the value of a 'JSON' scalar, so the element type
+        // 'JSON!' of the requirement does not apply to it.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              dimensions: [JSON!]
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id dimensions } }",
+            """{"data":{"foos":[{"id":"1","dimensions":[["a"],["b",null]]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement(
+                    "__fusion_1_dims",
+                    "dimensions",
+                    new ListTypeNode(new NonNullTypeNode(new NamedTypeNode("JSON"))))
+            ]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_dims":[["a"],["b",null]]}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_NotCopyNextElement_When_ListValuedScalarIsInLaterSourceChunk()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the third chunk of the source document.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              dimensions: [JSON!]
+            }
+
+            scalar JSON
+            """);
+        var padding = CreateJsonListSpanningChunks(2);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id dimensions } }",
+            $$$"""{"data":{"padding":{{{padding}}},"foos":[{"id":"1","dimensions":[["a"],"b"]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement(
+                    "__fusion_1_dims",
+                    "dimensions",
+                    new ListTypeNode(new NonNullTypeNode(new NamedTypeNode("JSON"))))
+            ]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_dims":[["a"],"b"]}
             """);
     }
 

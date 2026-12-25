@@ -3017,6 +3017,244 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
             """);
     }
 
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_CopyListScalarValue_When_RequirementIsListValuedScalar()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              size: JSON
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id size } }",
+            """{"data":{"foos":[{"id":"1","size":["a",["b"],{"c":null},null]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var representation = CreateRepresentation(
+            store,
+            schema,
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement("__fusion_1_id", "id"),
+                Requirement("__fusion_2_size", "size", new NamedTypeNode("JSON"))
+            ],
+            "Foo",
+            ParseLookupField("{ fooById(id: $__fusion_1_id, size: $__fusion_2_size) { id } }"));
+
+        // assert
+        Normalize(representation.Value).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","id":"1","size":["a",["b"],{"c":null},null]}]}
+            """);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_CopyListScalarElements_When_RequirementIsListValuedScalarList()
+    {
+        // arrange
+        // The null belongs to the value of a 'JSON' scalar, so the element type
+        // 'JSON!' of the requirement does not apply to it.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              dimensions: [JSON!]
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id dimensions } }",
+            """{"data":{"foos":[{"id":"1","dimensions":[["a"],["b",null]]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var representation = CreateRepresentation(
+            store,
+            schema,
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement("__fusion_1_id", "id"),
+                Requirement(
+                    "__fusion_2_dims",
+                    "dimensions",
+                    new ListTypeNode(new NonNullTypeNode(new NamedTypeNode("JSON"))))
+            ],
+            "Foo",
+            ParseLookupField("{ fooById(id: $__fusion_1_id, dims: $__fusion_2_dims) { id } }"));
+
+        // assert
+        Normalize(representation.Value).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","id":"1","dimensions":[["a"],["b",null]]}]}
+            """);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_KeepEntitiesApart_When_KeysAreDifferentLists()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              key: JSON
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { key } }",
+            """{"data":{"foos":[{"key":["a"]},{"key":["b"]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var representation = CreateRepresentation(
+            store,
+            schema,
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_key", "key", new NamedTypeNode("JSON"))],
+            "Foo",
+            ParseLookupField("{ fooByKey(key: $__fusion_1_key) { key } }"));
+
+        // assert
+        RenderRepresentation(store, representation).MatchInlineSnapshot(
+            """
+            Representations: {"representations":[{"__typename":"Foo","key":["a"]},{"__typename":"Foo","key":["b"]}]}
+            Path: foos[0]
+            Additional paths: []
+            Path: foos[1]
+            Additional paths: []
+            """);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_NotCopyNextField_When_ListValuedScalarIsInLaterSourceChunk()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the third chunk of the source document.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              size: JSON
+              weight: Int
+            }
+
+            scalar JSON
+            """);
+        var padding = CreateJsonListSpanningChunks(2);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { size weight } }",
+            $$$"""{"data":{"padding":{{{padding}}},"foos":[{"size":["a"],"weight":1}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var representation = CreateRepresentation(
+            store,
+            schema,
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_size", "size", new NamedTypeNode("JSON"))],
+            "Foo",
+            ParseLookupField("{ fooBySize(size: $__fusion_1_size) { weight } }"));
+
+        // assert
+        Encoding.UTF8.GetString(representation.Value.AsSequence().ToArray()).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","size":["a"]}]}
+            """);
+    }
+
+    [Fact]
+    public void CreateRepresentationVariableValue_Should_CopyListValue_When_FieldIsDeclaredAsString()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              upc: String
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { upc } }",
+            """{"data":{"foos":[{"upc":["3"]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var representation = CreateRepresentation(
+            store,
+            schema,
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_upc", "upc")],
+            "Foo",
+            ParseLookupField("{ fooByUpc(upc: $__fusion_1_upc) { upc } }"));
+
+        // assert
+        Normalize(representation.Value).MatchInlineSnapshot(
+            """
+            {"representations":[{"__typename":"Foo","upc":["3"]}]}
+            """);
+    }
+
     private const string MergeSchemaA =
         """
         # name: a
@@ -3540,6 +3778,49 @@ public sealed class FetchResultStoreRepresentationTests : FusionTestBase
         RenderData(store).MatchInlineSnapshot(
             """
             {"foos":[null],"bars":[]}
+            """);
+    }
+
+    [Fact]
+    public void AddRepresentationResult_Should_ReportError_When_ErrorPathLeadsIntoListValuedScalar()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            MergeSchemaA + "\nextend type Foo { tags: JSON }\nscalar JSON",
+            MergeSchemaB);
+        var plan = PlanOperation(schema, "{ foos { id tags name } bars { id title } }");
+        var fooDefinition = GetLookupDefinition(plan, "fooById");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateMergeStore(
+            schema,
+            plan,
+            """{"data":{"foos":[{"id":"1","tags":["a"]}],"bars":[]}}""",
+            resultArena,
+            sourceArena);
+
+        var representation = CreateLookupRepresentation(store, schema, "Foo", fooDefinition);
+        var response = CreateResponse(
+            sourceArena,
+            """{"errors":[{"message":"boom","path":["_entities",0,"tags",0]}]}""");
+
+        // act
+        var added = store.AddRepresentationResult(
+            SelectionPath.Root.AppendField("_entities"),
+            response,
+            representation,
+            fooDefinition.ResultSelectionSet,
+            containsErrors: true);
+
+        // assert
+        Assert.True(added);
+        var error = Assert.Single(store.Errors!);
+        Assert.Equal("boom", error.Message);
+        Assert.Equal("foos[0].tags[0]", error.Path!.Print());
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"foos":[{"id":"1","tags":["a"],"name":null}],"bars":[]}
             """);
     }
 

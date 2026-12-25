@@ -11,6 +11,7 @@ using HotChocolate.Fusion.Logging;
 using HotChocolate.Fusion.Options;
 using HotChocolate.Fusion.Planning;
 using HotChocolate.Fusion.Policies;
+using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Types;
 using HotChocolate.Language;
 using Microsoft.AspNetCore.Builder;
@@ -542,6 +543,22 @@ public abstract class FusionTestBase : IAsyncDisposable
         var planner = new OperationPlanner(schema, compiler, options, policyResolver);
         const string id = "123456789101112";
         return planner.CreatePlan(id, id, id, operation);
+    }
+
+    /// <summary>
+    /// Creates a JSON list of numbers that takes at least as many rows of a source result document
+    /// as its first <paramref name="chunkCount"/> chunks hold.
+    /// </summary>
+    protected static string CreateJsonListSpanningChunks(int chunkCount)
+    {
+        var rows = 0;
+
+        for (var chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++)
+        {
+            rows += SourceResultDocument.Cursor.RowsPerChunkFor(chunkIndex);
+        }
+
+        return $"[{string.Join(',', Enumerable.Repeat(0, rows))}]";
     }
 
     protected static void MatchInline(
