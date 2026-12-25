@@ -6,12 +6,12 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class DocumentCacheMiddleware
+internal sealed class DocumentCacheMiddleware : RequestPipelineStep
 {
     private static readonly Encoding s_utf8 = Encoding.UTF8;
     private static readonly ArrayPool<byte> s_pool = ArrayPool<byte>.Shared;
 
-    private readonly RequestDelegate _next;
+    private readonly RequestPipelineStep _next;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
     private readonly IDocumentCache _documentCache;
     private readonly IDocumentHashProvider _hashProvider;
@@ -27,13 +27,13 @@ internal sealed class DocumentCacheMiddleware
         ArgumentNullException.ThrowIfNull(documentCache);
         ArgumentNullException.ThrowIfNull(documentHashProvider);
 
-        _next = next;
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
         _documentCache = documentCache;
         _hashProvider = documentHashProvider;
     }
 
-    public ValueTask InvokeAsync(RequestContext context)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var documentInfo = context.OperationDocumentInfo;
         var request = context.Request;
@@ -78,7 +78,7 @@ internal sealed class DocumentCacheMiddleware
 
         if (!addToCache)
         {
-            return _next(context);
+            return _next.InvokeAsync(context);
         }
 
         return InvokeAndAddToCacheAsync(context, documentInfo);
@@ -113,7 +113,7 @@ internal sealed class DocumentCacheMiddleware
 
     private async ValueTask InvokeAndAddToCacheAsync(RequestContext context, OperationDocumentInfo documentInfo)
     {
-        await _next(context).ConfigureAwait(false);
+        await _next.InvokeAsync(context).ConfigureAwait(false);
 
         if (!OperationDocumentId.IsNullOrEmpty(documentInfo.Id)
             && documentInfo.Document != null
@@ -149,7 +149,7 @@ internal sealed class DocumentCacheMiddleware
                 var documentCache = factoryContext.SchemaServices.GetRequiredService<IDocumentCache>();
                 var documentHashProvider = factoryContext.SchemaServices.GetRequiredService<IDocumentHashProvider>();
                 var middleware = Create(next, diagnosticEvents, documentCache, documentHashProvider);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.DocumentCacheMiddleware);
 

@@ -7,20 +7,25 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class OperationPlanCacheMiddleware
+internal sealed class OperationPlanCacheMiddleware : RequestPipelineStep
 {
+    private readonly RequestPipelineStep _next;
     private readonly Cache<OperationPlan> _cache;
     private readonly IFusionExecutionDiagnosticEvents _diagnosticEvents;
     private readonly ConcurrentDictionary<string, Lazy<TaskCompletionSource<OperationPlan>>> _inFlightPlans =
         new(StringComparer.Ordinal);
 
-    private OperationPlanCacheMiddleware(Cache<OperationPlan> cache, IFusionExecutionDiagnosticEvents diagnosticEvents)
+    private OperationPlanCacheMiddleware(
+        RequestDelegate next,
+        Cache<OperationPlan> cache,
+        IFusionExecutionDiagnosticEvents diagnosticEvents)
     {
+        _next = FromDelegate(next);
         _cache = cache;
         _diagnosticEvents = diagnosticEvents;
     }
 
-    public ValueTask InvokeAsync(RequestContext context, RequestDelegate next)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var operationId = context.GetOperationId();
 
@@ -28,13 +33,13 @@ internal sealed class OperationPlanCacheMiddleware
         {
             context.SetOperationPlan(plan);
             _diagnosticEvents.RetrievedOperationPlanFromCache(context, operationId);
-            return next(context);
+            return _next.InvokeAsync(context);
         }
 
-        return InvokeUncachedAsync(context, next, operationId);
+        return InvokeUncachedAsync(context, operationId);
     }
 
-    private async ValueTask InvokeUncachedAsync(RequestContext context, RequestDelegate next, string operationId)
+    private async ValueTask InvokeUncachedAsync(RequestContext context, string operationId)
     {
         var retried = false;
         var resolved = false;
@@ -97,13 +102,13 @@ internal sealed class OperationPlanCacheMiddleware
 
         if (leaderEntry is null)
         {
-            await next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
             return;
         }
 
         try
         {
-            await next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -157,8 +162,8 @@ internal sealed class OperationPlanCacheMiddleware
             {
                 var cache = fc.SchemaServices.GetRequiredService<Cache<OperationPlan>>();
                 var diagnosticEvents = fc.SchemaServices.GetRequiredService<IFusionExecutionDiagnosticEvents>();
-                var middleware = new OperationPlanCacheMiddleware(cache, diagnosticEvents);
-                return requestContext => middleware.InvokeAsync(requestContext, next);
+                var middleware = new OperationPlanCacheMiddleware(next, cache, diagnosticEvents);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.OperationPlanCacheMiddleware);
 }

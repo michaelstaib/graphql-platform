@@ -17,11 +17,14 @@ public sealed class WebSocketSubscriptionMiddleware : MiddlewareBase
     public Task InvokeAsync(HttpContext context)
     {
         return context.WebSockets.IsWebSocketRequest
-            ? HandleWebSocketSessionAsync(context)
+            ? InvokeSessionAsync(context)
             : NextAsync(context);
     }
 
-    private async Task HandleWebSocketSessionAsync(HttpContext context)
+    /// <summary>
+    /// Handles a request that the caller has already identified as a WebSocket request.
+    /// </summary>
+    internal async Task InvokeSessionAsync(HttpContext context)
     {
         var session = await Executor
             .GetOrCreateSessionAsync(context.RequestAborted)

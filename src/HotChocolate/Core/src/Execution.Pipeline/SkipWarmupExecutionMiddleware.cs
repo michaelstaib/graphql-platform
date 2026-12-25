@@ -1,8 +1,10 @@
 namespace HotChocolate.Execution.Pipeline;
 
-internal sealed class SkipWarmupExecutionMiddleware(RequestDelegate next)
+internal sealed class SkipWarmupExecutionMiddleware(RequestDelegate next) : RequestPipelineStep
 {
-    public ValueTask InvokeAsync(RequestContext context)
+    private readonly RequestPipelineStep _next = FromDelegate(next);
+
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         if (context.IsWarmupRequest())
         {
@@ -10,7 +12,7 @@ internal sealed class SkipWarmupExecutionMiddleware(RequestDelegate next)
             return default;
         }
 
-        return next(context);
+        return _next.InvokeAsync(context);
     }
 
     public static RequestMiddlewareConfiguration Create()
@@ -18,7 +20,7 @@ internal sealed class SkipWarmupExecutionMiddleware(RequestDelegate next)
             (_, next) =>
             {
                 var middleware = new SkipWarmupExecutionMiddleware(next);
-                return context => middleware.InvokeAsync(context);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.SkipWarmupExecutionMiddleware);
 }

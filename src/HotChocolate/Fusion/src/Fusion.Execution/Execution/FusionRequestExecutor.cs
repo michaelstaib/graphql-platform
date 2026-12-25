@@ -13,7 +13,7 @@ namespace HotChocolate.Fusion.Execution;
 internal sealed class FusionRequestExecutor : IRequestExecutor, IAsyncDisposable
 {
     private readonly IServiceProvider _applicationServices;
-    private readonly RequestDelegate _requestDelegate;
+    private readonly RequestPipelineStep _pipeline;
     private readonly ObjectPool<PooledRequestContext> _contextPool;
     private List<Task>? _taskList;
 
@@ -31,7 +31,7 @@ internal sealed class FusionRequestExecutor : IRequestExecutor, IAsyncDisposable
         Schema = schema;
         Version = version;
 
-        _requestDelegate = requestDelegate;
+        _pipeline = RequestPipelineStep.FromDelegate(requestDelegate);
         _applicationServices = applicationServices;
         _contextPool = requestContextPool;
     }
@@ -109,7 +109,7 @@ internal sealed class FusionRequestExecutor : IRequestExecutor, IAsyncDisposable
 
             context.AttachMemory(new MemoryArena());
 
-            await _requestDelegate(context).ConfigureAwait(false);
+            await _pipeline.InvokeAsync(context).ConfigureAwait(false);
 
             if (context.Result is null)
             {
