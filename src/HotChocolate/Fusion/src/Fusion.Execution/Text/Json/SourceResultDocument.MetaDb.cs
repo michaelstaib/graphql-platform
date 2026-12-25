@@ -68,7 +68,7 @@ public sealed partial class SourceResultDocument
 
             // Rent the first chunk now to avoid branching on first append. The document always
             // starts at chunk 0 (Size1K) and ramps up as it grows.
-            var first = chunks[0] = arena.Rent(1 << (10 + (int)Cursor.ChunkSizeFor(0)));
+            var first = chunks[0] = arena.RentDetached(1 << (10 + (int)Cursor.ChunkSizeFor(0)));
             log.ChunkAllocated(1, 0);
 
             return new MetaDb
@@ -126,7 +126,7 @@ public sealed partial class SourceResultDocument
             if (chunk.Buffer is null)
             {
                 var chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(chunkIndex));
-                chunk = _chunks[chunkIndex] = _arena.Rent(chunkBytes);
+                chunk = _chunks[chunkIndex] = _arena.RentDetached(chunkBytes);
                 Log.ChunkAllocated(1, chunkIndex);
             }
 
