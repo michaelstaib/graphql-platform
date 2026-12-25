@@ -123,6 +123,41 @@ public sealed class OperationPlanContextPoolingTests : FusionTestBase
         Assert.Same(smallDependent, dependent);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RentEngineCancellation_Should_KeepStoredSignal_When_RequestIsAborted(
+        bool processingWasCanceled)
+    {
+        // arrange
+        await using var fixture = await PoolingTestFixture.CreateAsync();
+        await using var rental = fixture.Rent();
+        using var requestAborted = new CancellationTokenSource();
+        rental.Initialize(CreateSmallPlan(fixture.DefaultOperation).Plan);
+        var context = rental.Context;
+        var state = context.ExecutionState;
+        var (engine, registration) = context.RentEngineCancellation(requestAborted.Token);
+        state.Initialize(collectTelemetry: false, engine);
+
+        if (processingWasCanceled)
+        {
+            state.CancelProcessing();
+        }
+
+        // the last node completes while nobody awaits the signal
+        state.Signal.Set();
+
+        // act
+        requestAborted.Cancel();
+
+        // assert
+        Assert.True(state.Signal.IsSignaled);
+        Assert.True(engine.IsCancellationRequested);
+
+        registration.Dispose();
+        context.ReturnEngineCancellation();
+    }
+
     [Fact]
     public async Task Return_Should_KeepContextsUpToHighestLevel_When_PoolHasGrown()
     {

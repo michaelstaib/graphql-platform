@@ -432,9 +432,28 @@ internal sealed class ExecutionState
 
     public void ApplyMerge(OperationPlanContext context, in PendingMerge merge)
     {
+        var next = 0;
+        var pathsReturned = false;
+
         try
         {
-            merge.Apply(context);
+            do
+            {
+                pathsReturned = ApplyMerge(context, in merge, ref next);
+            }
+            while (merge.HasItemsLeft(next));
+        }
+        finally
+        {
+            merge.ReleaseItems(context, pathsReturned);
+        }
+    }
+
+    private bool ApplyMerge(OperationPlanContext context, in PendingMerge merge, ref int next)
+    {
+        try
+        {
+            return merge.Apply(context, ref next);
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
@@ -459,6 +478,8 @@ internal sealed class ExecutionState
                 CancelProcessing();
             }
         }
+
+        return false;
     }
 
     /// <summary>

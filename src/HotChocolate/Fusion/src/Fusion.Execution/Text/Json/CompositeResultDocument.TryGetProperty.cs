@@ -1,8 +1,6 @@
-using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using HotChocolate.Fusion.Execution.Nodes;
-using HotChocolate.Text.Json;
 
 namespace HotChocolate.Fusion.Text.Json;
 
@@ -38,70 +36,8 @@ public sealed partial class CompositeResultDocument
                 value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
-
-            value = default;
-            return false;
         }
 
-        var maxBytes = s_utf8Encoding.GetMaxByteCount(propertyName.Length);
-        var endCursor = startCursor + (numberOfRows - 1);
-
-        if (maxBytes < JsonConstants.StackallocByteThreshold)
-        {
-            Span<byte> utf8Name = stackalloc byte[JsonConstants.StackallocByteThreshold];
-            var len = s_utf8Encoding.GetBytes(propertyName, utf8Name);
-            utf8Name = utf8Name[..len];
-
-            return TryGetNamedPropertyValue(
-                startCursor + 1,
-                endCursor,
-                utf8Name,
-                out value);
-        }
-
-        // Unescaping the property name will make the string shorter (or the same)
-        // So the first viable candidate is one whose length in bytes matches, or
-        // exceeds, our length in chars.
-        //
-        // The maximal escaping seems to be 6 -> 1 ("\u0030" => "0"), but just transcode
-        // and switch once one viable long property is found.
-
-        var minBytes = propertyName.Length;
-        var candidate = endCursor;
-
-        while (candidate > startCursor)
-        {
-            row = _metaDb.Get(candidate);
-            Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
-            var currentPropertyName = _operation.GetSelectionById(row.OperationReferenceId).Utf8ResponseName;
-
-            if (currentPropertyName.Length >= minBytes)
-            {
-                var tmpUtf8 = ArrayPool<byte>.Shared.Rent(maxBytes);
-                Span<byte> utf8Name = default;
-
-                try
-                {
-                    var len = s_utf8Encoding.GetBytes(propertyName, tmpUtf8);
-                    utf8Name = tmpUtf8.AsSpan(0, len);
-
-                    return TryGetNamedPropertyValue(
-                        startCursor + 1,
-                        candidate,
-                        utf8Name,
-                        out value);
-                }
-                finally
-                {
-                    utf8Name.Clear();
-                    ArrayPool<byte>.Shared.Return(tmpUtf8);
-                }
-            }
-
-            candidate--;
-        }
-
-        // None of the property names were within the range that the UTF-8 encoding would have been.
         value = default;
         return false;
     }
@@ -169,12 +105,10 @@ public sealed partial class CompositeResultDocument
 
             memo.PropertyRowIndex = 0;
             memo.Hit = false;
-            value = default;
-            return false;
         }
 
-        // Raw objects keep the existing linear lookup and do not participate in the memo.
-        return TryGetNamedPropertyValue(startCursor, propertyName, out value);
+        value = default;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -276,18 +210,10 @@ public sealed partial class CompositeResultDocument
                 value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
-
-            value = default;
-            return false;
         }
 
-        var endCursor = startCursor + (numberOfRows - 1);
-
-        return TryGetNamedPropertyValue(
-            startCursor + 1,
-            endCursor,
-            propertyName,
-            out value);
+        value = default;
+        return false;
     }
 
     internal bool TryGetNamedPropertyValue(
@@ -323,48 +249,10 @@ public sealed partial class CompositeResultDocument
                 value = new CompositeResultElement(this, propertyCursor);
                 return true;
             }
-
-            value = default;
-            selection = null!;
-            return false;
-        }
-
-        var endCursor = startCursor + (numberOfRows - 1);
-
-        if (TryGetNamedPropertyValue(startCursor + 1, endCursor, propertyName, out value))
-        {
-            selection = value.AssertSelection();
-            return true;
-        }
-
-        selection = null!;
-        return false;
-    }
-
-    private bool TryGetNamedPropertyValue(
-        Cursor startCursor,
-        Cursor endCursor,
-        ReadOnlySpan<byte> propertyName,
-        out CompositeResultElement value)
-    {
-        var cursor = endCursor;
-
-        while (cursor >= startCursor)
-        {
-            var row = _metaDb.Get(cursor);
-            Debug.Assert(row.OperationReferenceType is OperationReferenceType.Selection);
-            var currentPropertyName = _operation.GetSelectionById(row.OperationReferenceId).Utf8ResponseName;
-
-            if (currentPropertyName.SequenceEqual(propertyName))
-            {
-                value = new CompositeResultElement(this, cursor);
-                return true;
-            }
-
-            cursor--;
         }
 
         value = default;
+        selection = null!;
         return false;
     }
 
@@ -437,13 +325,6 @@ public sealed partial class CompositeResultDocument
 
         return new CompositeObjectContext(this, startCursor, selectionSet, numberOfRows);
     }
-
-    internal bool TryFindPropertyLinear(
-        Cursor startCursor,
-        Cursor endCursor,
-        ReadOnlySpan<byte> propertyName,
-        out CompositeResultElement value)
-        => TryGetNamedPropertyValue(startCursor, endCursor, propertyName, out value);
 
     /// <summary>
     /// Gets the property of the selection with the ID <paramref name="selectionId"/>. When the

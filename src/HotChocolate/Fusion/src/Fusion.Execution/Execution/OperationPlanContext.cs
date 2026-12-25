@@ -976,21 +976,33 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         }
     }
 
-    internal void AddPartialResultsNoErrors(
+    internal bool AddPartialResultsNoErrors(
         SelectionPath sourcePath,
         SourceResultDocument document,
         IDisposable documentOwner,
         ReadOnlySpan<AliasBatchMergeItem> items,
-        ResultSelectionSet resultSelectionSet)
+        ResultSelectionSet resultSelectionSet,
+        ref int next)
     {
         var canExecutionContinue =
-            _resultStore.AddPartialResultsNoErrors(sourcePath, document, documentOwner, items, resultSelectionSet);
+            _resultStore.AddPartialResultsNoErrors(
+                sourcePath,
+                document,
+                documentOwner,
+                items,
+                resultSelectionSet,
+                ref next);
 
         if (!canExecutionContinue)
         {
             ExecutionState.CancelProcessing();
         }
+
+        return canExecutionContinue;
     }
+
+    internal void ReturnPathSegments(ReadOnlySpan<AliasBatchMergeItem> items)
+        => _resultStore.ReturnPathSegments(items);
 
     internal void AddPartialResults(SourceResultDocument result, ResultSelectionSet resultSelectionSet)
     {

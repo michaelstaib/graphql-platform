@@ -523,6 +523,60 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         Assert.Equal(JsonValueKind.String, productBySlug.GetProperty("name").ValueKind);
     }
 
+    [Theory]
+    [InlineData("{ item { json name } }", 300, 2)]
+    [InlineData("{ item { json name } }", 700, 3)]
+    [InlineData("{ item { name json } }", 300, 2)]
+    [InlineData("{ item { name json } }", 700, 3)]
+    public void TryGetProperty_Should_ReturnFalse_When_LeafValueIsAnObject(
+        string operation,
+        int leadingNumbers,
+        int sourceChunk)
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              item: Item
+            }
+
+            type Item {
+              json: JSON
+              name: String
+            }
+
+            scalar JSON
+            """);
+        var plan = PlanOperation(schema, operation);
+        var numbers = string.Join(",", Enumerable.Range(0, leadingNumbers));
+        var payload = Encoding.UTF8.GetBytes(
+            $$$"""{"numbers":[{{{numbers}}}],"json":{"name":"a"}}""");
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+        var sourceValue = source.Root.GetProperty("json");
+
+        var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            plan.Operation,
+            0);
+        var item = document.Data.GetProperty("item");
+        item.SetObjectValue(plan.Operation.GetSelectionSet(item.AssertSelection()));
+        var json = item.GetProperty("json");
+        json.SetLeafValue(sourceValue);
+
+        // act
+        var foundByString = json.TryGetProperty("name", out _);
+        var foundByUtf8Name = json.TryGetProperty("name"u8, out _);
+
+        // assert
+        Assert.Equal(sourceChunk, sourceValue._cursor.Chunk);
+        Assert.False(foundByString);
+        Assert.False(foundByUtf8Name);
+    }
+
     [Fact]
     public void Invalidate_Object()
     {

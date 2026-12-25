@@ -141,13 +141,8 @@ public sealed partial class OperationPlanContext
         CancellationToken cancellationToken)
     {
         var registration = cancellationToken.UnsafeRegister(
-            static state =>
-            {
-                var context = Unsafe.As<OperationPlanContext>(state)!;
-                context._executionState.Signal.TryResetToIdle();
-                context._engineCancellationSource.Cancel();
-            },
-            this);
+            static state => Unsafe.As<CancellationTokenSource>(state)!.Cancel(),
+            _engineCancellationSource);
         return (_engineCancellationSource, registration);
     }
 

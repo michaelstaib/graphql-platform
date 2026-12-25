@@ -71,8 +71,8 @@ internal readonly struct CompositeObjectContext
         out CompositeResultElement value,
         out Selection selection)
     {
-        // An object that a selection set describes resolves the property by its selection;
-        // a single row (EndObject only) has no properties.
+        // Only an object that a selection set describes has properties;
+        // a single row (EndObject only) has none.
         if (_selectionSet is { } selectionSet && _numberOfRows != 1)
         {
             if (selectionSet.TryGetSelection(propertyName, out var found))
@@ -86,13 +86,11 @@ internal readonly struct CompositeObjectContext
                 value = new CompositeResultElement(_document, valueCursor);
                 return true;
             }
-
-            value = default;
-            selection = null!;
-            return false;
         }
 
-        return TryGetRawObjectProperty(propertyName, out value, out selection);
+        value = default;
+        selection = null!;
+        return false;
     }
 
     public bool TryGetVisibleProperty(
@@ -113,36 +111,6 @@ internal readonly struct CompositeObjectContext
 
         value = default;
         selection = null;
-        return false;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool TryGetRawObjectProperty(
-        ReadOnlySpan<byte> propertyName,
-        out CompositeResultElement value,
-        out Selection selection)
-    {
-        // Only one row means it was EndObject.
-        if (_numberOfRows == 1)
-        {
-            value = default;
-            selection = null!;
-            return false;
-        }
-
-        var endCursor = _objectStartCursor + (_numberOfRows - 1);
-
-        if (_document.TryFindPropertyLinear(
-            _objectStartCursor + 1,
-            endCursor,
-            propertyName,
-            out value))
-        {
-            selection = value.AssertSelection();
-            return true;
-        }
-
-        selection = null!;
         return false;
     }
 }

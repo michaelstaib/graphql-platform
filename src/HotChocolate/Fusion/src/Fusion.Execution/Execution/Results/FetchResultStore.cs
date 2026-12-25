@@ -174,13 +174,33 @@ internal sealed partial class FetchResultStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Merges the items from <paramref name="next"/> on until one of them fails.
+    /// </summary>
+    /// <param name="sourcePath">The path of the merged data in the response of an item.</param>
+    /// <param name="document">The document that holds the responses of all items.</param>
+    /// <param name="documentOwner">The owner of the document, which the first call takes over.</param>
+    /// <param name="items">The items, the same ones in every call.</param>
+    /// <param name="resultSelectionSet">The selection set that the items provide data for.</param>
+    /// <param name="next">
+    /// The index of the first item to merge. It is set to the item behind the last one that was
+    /// tried.
+    /// </param>
+    /// <returns>
+    /// <c>true</c> if no item is left and the paths of all items were returned to the path pool.
+    /// <c>false</c> if the execution cannot continue.
+    /// </returns>
     public bool AddPartialResultsNoErrors(
         SelectionPath sourcePath,
         SourceResultDocument document,
         IDisposable documentOwner,
         ReadOnlySpan<AliasBatchMergeItem> items,
-        ResultSelectionSet resultSelectionSet)
+        ResultSelectionSet resultSelectionSet,
+        ref int next)
     {
+        var first = next;
+        next = items.Length;
+
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(sourcePath);
 
@@ -188,25 +208,6 @@ internal sealed partial class FetchResultStore : IDisposable
         {
             throw ThrowHelper.ResultsEmpty(nameof(items));
         }
-
-        var returnDataElements = items.Length > MaxRetainedDataElementStagingLength;
-        SourceResultElement[] dataElements;
-
-        if (returnDataElements)
-        {
-            dataElements = ArrayPool<SourceResultElement>.Shared.Rent(items.Length);
-        }
-        else
-        {
-            if (_dataElementStaging.Length < items.Length)
-            {
-                _dataElementStaging = CreateDataElementStaging(items.Length);
-            }
-
-            dataElements = _dataElementStaging;
-        }
-
-        var dataElementsSpan = dataElements.AsSpan(0, items.Length);
 
         byte[]? rentedUtf8FieldNames = null;
         int[]? rentedUtf8FieldNameEnds = null;
@@ -229,82 +230,42 @@ internal sealed partial class FetchResultStore : IDisposable
             TranscodeFieldSegments(sourcePath, utf8FieldNames, utf8FieldNameEnds);
         }
 
-        SourceResultElement documentData = default;
-        var resolvedDocumentData = false;
-
         try
         {
-            for (var i = 0; i < items.Length; i++)
-            {
-                var lookupData = items[i].LookupData;
-
-                if (lookupData.ValueKind is not JsonValueKind.Undefined)
-                {
-                    dataElementsSpan[i] = GetDataElement(
-                        sourcePath,
-                        utf8FieldNames,
-                        utf8FieldNameEnds,
-                        lookupData,
-                        firstSegment: 1);
-                }
-                else
-                {
-                    if (!resolvedDocumentData)
-                    {
-                        document.Root.TryGetProperty("data"u8, out documentData);
-                        resolvedDocumentData = true;
-                    }
-
-                    dataElementsSpan[i] = GetDataElement(
-                        sourcePath,
-                        utf8FieldNames,
-                        utf8FieldNameEnds,
-                        documentData,
-                        firstSegment: 0);
-                }
-            }
-
             lock (_lock)
             {
-                _memory.Add(documentOwner);
-
-                try
+                if (first == 0)
                 {
-                    var resultData = _result.Data;
+                    _memory.Add(documentOwner);
+                }
 
-                    for (var i = 0; i < items.Length; i++)
+                var resultData = _result.Data;
+                next = first;
+
+                while (next < items.Length)
+                {
+                    ref readonly var item = ref items[next++];
+                    var dataElement =
+                        GetDataElement(sourcePath, utf8FieldNames, utf8FieldNameEnds, document, in item);
+
+                    if (!SaveSafeResult(
+                            resultData,
+                            item.Path,
+                            item.AdditionalPaths,
+                            dataElement,
+                            errorTrie: null,
+                            resultSelectionSet))
                     {
-                        ref readonly var item = ref items[i];
-
-                        if (!SaveSafeResult(
-                                resultData,
-                                item.Path,
-                                item.AdditionalPaths,
-                                dataElementsSpan[i],
-                                errorTrie: null,
-                                resultSelectionSet))
-                        {
-                            return false;
-                        }
+                        return false;
                     }
+                }
 
-                    return true;
-                }
-                finally
-                {
-                    ReturnPathSegmentsUnsafe(items);
-                }
+                ReturnPathSegmentsUnsafe(items);
+                return true;
             }
         }
         finally
         {
-            dataElementsSpan.Clear();
-
-            if (returnDataElements)
-            {
-                ArrayPool<SourceResultElement>.Shared.Return(dataElements);
-            }
-
             if (rentedUtf8FieldNames is not null)
             {
                 s_bytePool.Return(rentedUtf8FieldNames);
@@ -3969,14 +3930,19 @@ AddErrors_Next:
                     var hash = (int)(((ChunkedArrayWriter.ComputeHashCore(prefixHash, raw) * 31u)
                         + (byte)'}') & 0x7FFFFFFF);
 
-                    if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                    if (_variableDedupTable.TryGetOrAdd(
+                        writer,
+                        hash,
+                        nextIndex,
+                        startPosition,
+                        length,
+                        out var existingIndex))
                     {
                         additionalPaths.Add(existingIndex, result);
                         writer.ResetTo(startPosition);
                         continue;
                     }
 
-                    _variableDedupTable.Add(hash, nextIndex, startPosition, length);
                     variableValueSets[nextIndex++] = new VariableValues(
                         result.CompactPath,
                         JsonSegment.Create(writer.GetSequence(startPosition, length)));
@@ -4211,14 +4177,19 @@ AddErrors_Next:
                 h = ChunkedArrayWriter.ComputeHashCore(h, raw2);
                 var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
 
-                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                if (_variableDedupTable.TryGetOrAdd(
+                    writer,
+                    hash,
+                    nextIndex,
+                    startPosition,
+                    length,
+                    out var existingIndex))
                 {
                     additionalPaths.Add(existingIndex, result);
                     writer.ResetTo(startPosition);
                     continue;
                 }
 
-                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
                 variableValueSets[nextIndex++] = new VariableValues(
                     result.CompactPath,
                     JsonSegment.Create(writer.GetSequence(startPosition, length)));
@@ -4504,14 +4475,19 @@ AddErrors_Next:
                 h = ChunkedArrayWriter.ComputeHashCore(h, raw3);
                 var hash = (int)(((h * 31u) + (byte)'}') & 0x7FFFFFFF);
 
-                if (_variableDedupTable.TryGet(writer, hash, startPosition, length, out var existingIndex))
+                if (_variableDedupTable.TryGetOrAdd(
+                    writer,
+                    hash,
+                    nextIndex,
+                    startPosition,
+                    length,
+                    out var existingIndex))
                 {
                     additionalPaths.Add(existingIndex, result);
                     writer.ResetTo(startPosition);
                     continue;
                 }
 
-                _variableDedupTable.Add(hash, nextIndex, startPosition, length);
                 variableValueSets[nextIndex++] = new VariableValues(
                     result.CompactPath,
                     JsonSegment.Create(writer.GetSequence(startPosition, length)));
@@ -4814,7 +4790,7 @@ AddErrors_Next:
         key.Hash = key.Hasher.ToHashCode();
         key.Length = length;
 
-        if (key.Table.TryGet(key.Writer, key.Hash, key.Start, length, out index))
+        if (key.Table.TryGet(key.Writer, key.Hash, key.Start, length, out index, out _))
         {
             DiscardLeafKeyUnsafe(ref key);
             return true;
@@ -4944,7 +4920,13 @@ AddErrors_Next:
 
         // A target whose variables were already written for an earlier target is merged from
         // the same fetch, so it is tracked as an additional target of the existing entry.
-        if (_variableDedupTable.TryGet(_variableWriter, hash, startPosition, length, out var existingIndex))
+        if (_variableDedupTable.TryGetOrAdd(
+            _variableWriter,
+            hash,
+            nextIndex,
+            startPosition,
+            length,
+            out var existingIndex))
         {
             dedupIndex = existingIndex;
             additionalPaths.Add(existingIndex, target);
@@ -4953,7 +4935,6 @@ AddErrors_Next:
         }
 
         dedupIndex = nextIndex;
-        _variableDedupTable.Add(hash, nextIndex, startPosition, length);
         return new VariableValues(
             default,
             JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)))
@@ -4977,7 +4958,13 @@ AddErrors_Next:
         // on the existing index.
         //
         // this allows us to fetch once and then insert the data at different locations.
-        if (_variableDedupTable.TryGet(_variableWriter, hash, startPosition, length, out var existingIndex))
+        if (_variableDedupTable.TryGetOrAdd(
+            _variableWriter,
+            hash,
+            nextIndex,
+            startPosition,
+            length,
+            out var existingIndex))
         {
             dedupIndex = existingIndex;
             additionalPaths.Add(existingIndex, path);
@@ -4986,7 +4973,6 @@ AddErrors_Next:
         }
 
         dedupIndex = nextIndex;
-        _variableDedupTable.Add(hash, nextIndex, startPosition, length);
         return new VariableValues(path, JsonSegment.Create(_variableWriter.GetSequence(startPosition, length)));
     }
 
@@ -5604,6 +5590,25 @@ AddErrors_Next:
         return current;
     }
 
+    private SourceResultElement GetDataElement(
+        SelectionPath sourcePath,
+        ReadOnlySpan<byte> utf8FieldNames,
+        ReadOnlySpan<int> utf8FieldNameEnds,
+        SourceResultDocument document,
+        in AliasBatchMergeItem item)
+    {
+        var data = item.LookupData;
+        var firstSegment = 1;
+
+        if (data.ValueKind is JsonValueKind.Undefined)
+        {
+            document.Root.TryGetProperty("data"u8, out data);
+            firstSegment = 0;
+        }
+
+        return GetDataElement(sourcePath, utf8FieldNames, utf8FieldNameEnds, data, firstSegment);
+    }
+
     private bool TryMatchInlineFragmentType(SourceResultElement current, string typeCondition)
     {
         if (!current.TryGetProperty(IntrospectionFieldNames.TypeNameSpan, out var typeNameProperty)
@@ -6005,6 +6010,17 @@ AddErrors_Next:
         _valueCompletion.Clean();
     }
 
+    /// <summary>
+    /// Returns the paths of <paramref name="items"/> to the path pool. They must no longer be used.
+    /// </summary>
+    public void ReturnPathSegments(ReadOnlySpan<AliasBatchMergeItem> items)
+    {
+        lock (_lock)
+        {
+            ReturnPathSegmentsUnsafe(items);
+        }
+    }
+
     private void ReturnPathSegmentsUnsafe(ReadOnlySpan<AliasBatchMergeItem> items)
     {
         for (var i = 0; i < items.Length; i++)
@@ -6317,8 +6333,15 @@ AddErrors_Next:
         private int _writtenCount;
         private bool _clearFullTable;
 
+        /// <summary>
+        /// The entries that found no room under their hash, by a hash that is seeded per process.
+        /// </summary>
+        private VariableDedupTable? _collisions;
+
         public void Initialize(int capacity)
         {
+            _collisions?.Initialize(DefaultBucketCount);
+
             var bucketCount = NextPowerOfTwo(Math.Max(capacity, DefaultBucketCount));
             var totalSize = bucketCount * _bucketSize;
 
@@ -6379,15 +6402,16 @@ AddErrors_Next:
         }
 
         /// <summary>
-        /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal the
-        /// <paramref name="length"/> bytes at <paramref name="location"/>.
+        /// Gets the index and the location of an entry whose bytes in <paramref name="writer"/>
+        /// equal the <paramref name="length"/> bytes at <paramref name="location"/>.
         /// </summary>
         public bool TryGet(
             ArenaBufferWriter writer,
             int hash,
             int location,
             int length,
-            out int existingIndex)
+            out int existingIndex,
+            out int existingLocation)
         {
             var bucket = GetBucket(hash);
 
@@ -6403,6 +6427,7 @@ AddErrors_Next:
                     if (entry.Index == 0)
                     {
                         existingIndex = -1;
+                        existingLocation = -1;
                         return false;
                     }
 
@@ -6411,6 +6436,7 @@ AddErrors_Next:
                         && writer.SequenceEqual(entry.Location, location, length))
                     {
                         existingIndex = entry.Index - 1;
+                        existingLocation = entry.Location;
                         return true;
                     }
                 }
@@ -6420,6 +6446,7 @@ AddErrors_Next:
             }
 
             existingIndex = -1;
+            existingLocation = -1;
             return false;
         }
 
@@ -6562,19 +6589,95 @@ AddErrors_Next:
         /// full and the table already has at least two buckets per entry, so a later lookup of the
         /// same key misses.
         /// </summary>
-        public void Add(int hash, int index, int location, int length)
+        /// <returns>
+        /// <c>false</c> if the entry was not added.
+        /// </returns>
+        public bool Add(int hash, int index, int location, int length)
         {
             while (!TryInsert(hash, index, location, length))
             {
                 if (_bucketCount >= 2 * _count)
                 {
-                    return;
+                    return false;
                 }
 
                 Grow();
             }
 
             _count++;
+            return true;
+        }
+
+        /// <summary>
+        /// Gets the index of an entry whose bytes in <paramref name="writer"/> equal the
+        /// <paramref name="length"/> bytes at <paramref name="location"/>, or adds an entry with
+        /// <paramref name="index"/> for them. The entry is dropped when neither the table nor its
+        /// table for collisions has room for it.
+        /// </summary>
+        /// <returns>
+        /// <c>true</c> if there was an entry.
+        /// </returns>
+        public bool TryGetOrAdd(
+            ArenaBufferWriter writer,
+            int hash,
+            int index,
+            int location,
+            int length,
+            out int existingIndex)
+        {
+            if (TryGet(writer, hash, location, length, out existingIndex, out _))
+            {
+                return true;
+            }
+
+            return (_collisions is { _count: > 0 } || !Add(hash, index, location, length))
+                && TryGetOrAddWithCollisions(writer, hash, index, location, length, out existingIndex);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryGetOrAddWithCollisions(
+            ArenaBufferWriter writer,
+            int hash,
+            int index,
+            int location,
+            int length,
+            out int existingIndex)
+        {
+            var hashCode = new HashCode();
+            var position = location;
+            var remaining = length;
+
+            while (remaining > 0)
+            {
+                // Equal keys can be split into different segments, so every byte is added alone.
+                foreach (var b in writer.Read(ref position, ref remaining))
+                {
+                    hashCode.Add(b);
+                }
+            }
+
+            var seededHash = hashCode.ToHashCode();
+            _collisions ??= new VariableDedupTable();
+
+            if (_collisions.TryGet(
+                writer,
+                seededHash,
+                location,
+                length,
+                out existingIndex,
+                out var existingLocation))
+            {
+                // This table may have grown since it had no room for the entry.
+                Add(hash, existingIndex, existingLocation, length);
+                return true;
+            }
+
+            if (!Add(hash, index, location, length))
+            {
+                _collisions.Add(seededHash, index, location, length);
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -6600,6 +6703,8 @@ AddErrors_Next:
         /// </summary>
         public void Trim(int maxEntryCount)
         {
+            _collisions?.Trim(maxEntryCount);
+
             if (_table.Length <= maxEntryCount)
             {
                 return;
@@ -6614,6 +6719,8 @@ AddErrors_Next:
 
         public void Dispose()
         {
+            _collisions?.Dispose();
+
             if (_table.Length > 0)
             {
                 ArrayPool<Entry>.Shared.Return(_table);

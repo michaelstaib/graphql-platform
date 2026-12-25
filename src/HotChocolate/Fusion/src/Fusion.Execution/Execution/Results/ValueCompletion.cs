@@ -1486,10 +1486,9 @@ TryCompleteList_MoveNext:
             var elementSnapshot = new SourceResultElementSnapshot(parent, cursor, row);
             Selection?[]? elementSelections = null;
 
-            if (shape is not null)
+            if (shape is not null && tokenType is JsonTokenType.StartObject)
             {
-                // The element ends one row before the next element. A value that is not an object
-                // is looked up the same way, which keeps what a malformed result leaves behind.
+                // The element ends one row before the next element.
                 var endRow = nextRow - 1;
                 var node = (uint)endRow < (uint)rows.Length
                     ? rows[endRow].ShapeNode

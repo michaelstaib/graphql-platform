@@ -461,6 +461,32 @@ public sealed class Utf8GraphQLRequestParserDocumentHashCacheTests
         Assert.Null(result.Variables);
     }
 
+    [Fact]
+    public void Parse_Should_CountDepthOfVariablesFromRequest_When_DocumentIsRemembered()
+    {
+        // arrange
+        var context = new ParserContext();
+        context.ParseUntilRemembered(Request);
+        var expected = Record.Exception(() => new ParserContext().Parse(CreateRequest(levels: 64)));
+
+        // act
+        var deepest = Record.Exception(() => context.Parse(CreateRequest(levels: 63)));
+        var tooDeep = Record.Exception(() => context.Parse(CreateRequest(levels: 64)));
+
+        // assert
+        Assert.Null(deepest);
+        Assert.NotNull(expected);
+        Assert.Equal(expected.GetType(), tooDeep?.GetType());
+        Assert.Equal(expected.Message, tooDeep?.Message);
+
+        static string CreateRequest(int levels)
+        {
+            var start = string.Concat(Enumerable.Repeat("{\"a\":", levels));
+            var variables = start + "1" + new string('}', levels);
+            return $$"""{ "query": "query GetA {\n  a\n}", "variables": {{variables}} }""";
+        }
+    }
+
     private sealed class ParserContext(int maxDocumentLength = 1024, IDocumentHashProvider? hashCacheProvider = null)
     {
         private DocumentHashCache? _hashCache;

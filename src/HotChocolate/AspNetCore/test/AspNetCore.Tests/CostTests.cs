@@ -4,8 +4,11 @@ using System.Net.Http.Json;
 #endif
 using System.Text;
 using System.Text.Json;
+using HotChocolate.AspNetCore.Instrumentation;
 using HotChocolate.AspNetCore.Tests.Utilities;
 using HotChocolate.Execution;
+using HotChocolate.Execution.Instrumentation;
+using HotChocolate.Language;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -100,6 +103,50 @@ public sealed class CostTests(TestServerFactory serverFactory) : ServerTestBase(
         var result = await response.Content.ReadFromJsonAsync<JsonDocument>(TestContext.Current.CancellationToken);
         Assert.NotNull(response);
         result?.RootElement.MatchSnapshot();
+    }
+
+    [Fact]
+    public async Task ValidateCost_Should_ReturnCostOnly_When_ListenerSetsHeaderInStartSingleRequest()
+    {
+        // arrange
+        var operationListener = new OperationListener();
+        var server = CreateStarWarsServer(
+            configureServices: services => services
+                .AddGraphQLServer()
+                .AddDiagnosticEventListener(_ => new ValidateCostListener())
+                .AddDiagnosticEventListener(_ => operationListener));
+
+        var uri = new Uri("http://localhost:5000/graphql");
+
+        const string requestBody =
+            """
+            {
+                "query" : "query Test($id: String!){human(id: $id){name}}",
+                "variables" : { "id" : "1000" }
+            }
+            """;
+
+        var content = new StringContent(requestBody, Encoding.UTF8, "application/json");
+
+        // act
+        using var httpClient = server.CreateClient();
+        using var response = await httpClient.PostAsync(uri, content, TestContext.Current.CancellationToken);
+
+        // assert
+        var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var result = JsonDocument.Parse(body);
+        result.RootElement.MatchInlineSnapshot(
+            """
+            {
+              "extensions": {
+                "operationCost": {
+                  "fieldCost": 1,
+                  "typeCost": 2
+                }
+              }
+            }
+            """);
+        Assert.False(operationListener.Executed);
     }
 
     [Fact]
@@ -401,6 +448,23 @@ public sealed class CostTests(TestServerFactory serverFactory) : ServerTestBase(
         var result = await response.Content.ReadFromJsonAsync<JsonDocument>(TestContext.Current.CancellationToken);
         Assert.NotNull(result);
         result!.RootElement.MatchSnapshot();
+    }
+
+    private sealed class ValidateCostListener : ServerDiagnosticEventListener
+    {
+        public override void StartSingleRequest(HttpContext context, GraphQLRequest request)
+            => context.Request.Headers[HttpHeaderKeys.Cost] = HttpHeaderValues.ValidateCost;
+    }
+
+    private sealed class OperationListener : ExecutionDiagnosticEventListener
+    {
+        public bool Executed { get; private set; }
+
+        public override IDisposable ExecuteOperation(RequestContext context)
+        {
+            Executed = true;
+            return EmptyScope;
+        }
     }
 
     public class CostInterceptor : DefaultHttpRequestInterceptor

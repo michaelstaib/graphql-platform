@@ -16,7 +16,8 @@ public sealed class SourceSchemaResult : IDisposable
     private readonly IDisposable? _documentOwner;
     private readonly TargetCursorPathSource? _pathSource;
     private readonly int _pathCursor;
-    private readonly CompactPath _path;
+    private CompactPath _path;
+    private bool _isPathCreated;
     private SourceSchemaErrors? _errors;
     private bool _errorsParsed;
 
@@ -101,6 +102,7 @@ public sealed class SourceSchemaResult : IDisposable
         _pathSource = pathSource;
         _pathCursor = pathCursor;
         _path = path;
+        _isPathCreated = pathSource is null;
         _errors = errors;
         _errorsParsed = errorsParsed;
         AdditionalPaths = additionalPaths;
@@ -112,7 +114,7 @@ public sealed class SourceSchemaResult : IDisposable
     /// Gets the primary path in the composite result into which this source schema result will be merged.
     /// </summary>
     public CompactPath Path
-        => _pathSource is null ? _path : _pathSource.CreatePath(_pathCursor);
+        => _isPathCreated ? _path : _pathSource!.CreatePath(_pathCursor);
 
     internal TargetCursorPathSource? PathSource => _pathSource;
 
@@ -188,6 +190,19 @@ public sealed class SourceSchemaResult : IDisposable
     /// Indicates whether this result represents the final message in a streaming response.
     /// </summary>
     public FinalMessage Final { get; }
+
+    /// <summary>
+    /// Creates <see cref="Path"/> if it does not exist yet. Reading the path does not access the
+    /// result store afterwards.
+    /// </summary>
+    internal void ResolvePath()
+    {
+        if (!_isPathCreated)
+        {
+            _path = _pathSource!.CreatePath(_pathCursor);
+            _isPathCreated = true;
+        }
+    }
 
     internal SourceSchemaResult WithPath(CompactPath path, CompactPathSegment additionalPaths)
         => new(

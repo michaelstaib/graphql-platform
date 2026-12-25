@@ -15,6 +15,13 @@ public ref struct Utf8GraphQLRequestParser
         AllowTrailingCommas = true,
         CommentHandling = JsonCommentHandling.Skip
     };
+
+    /// <summary>
+    /// The options for a reader that starts at the variables, one level below the request.
+    /// </summary>
+    private static readonly JsonReaderOptions s_variablesJsonOptions =
+        s_jsonOptions with { MaxDepth = 63 };
+
     private static readonly ArrayPool<GraphQLRequest> s_requestPool = ArrayPool<GraphQLRequest>.Shared;
     private static readonly ArrayPool<byte> s_bytePool = ArrayPool<byte>.Shared;
 
@@ -219,7 +226,7 @@ public ref struct Utf8GraphQLRequestParser
 
                     if (next is (byte)'{' or (byte)'[')
                     {
-                        var valueReader = new Utf8JsonReader(requestData.Slice(pos), s_jsonOptions);
+                        var valueReader = new Utf8JsonReader(requestData.Slice(pos), s_variablesJsonOptions);
 
                         try
                         {

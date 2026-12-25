@@ -342,11 +342,10 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
     }
 
     [Fact]
-    public void AddPartialResults_Should_ThrowBeforeTheElementIsCreated_When_AShapedListElementIsALongEscapedString()
+    public void AddPartialResults_Should_CreateTheElementAndThrow_When_AShapedListElementIsALongEscapedString()
     {
         // arrange
-        // the row of an escaped string is read as the end row of an identified object, with the
-        // length of the string as a node that the shape does not have
+        // the shape has no node for the length of the string
         var plan = PlanOperation(s_schema, "{ item { d { x y } } }");
         const string payload =
             """
@@ -360,10 +359,69 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
         void Act() => AddResult(store, plan, GetShape(plan), payload, sourceArena);
 
         // assert
-        Assert.Throws<IndexOutOfRangeException>(Act);
+        Assert.Throws<InvalidOperationException>(Act);
         Assert.Equal(
-            JsonValueKind.Undefined,
+            JsonValueKind.Object,
             store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Fact]
+    public void AddPartialResults_Should_CreateTheElementAndThrow_When_AnotherElementOfTheListHasAnError()
+    {
+        // arrange
+        var plan = PlanOperation(s_schema, "{ item { d { x y } } }");
+        const string payload =
+            """
+            {
+              "errors": [{ "message": "boom", "path": ["item", "d", 1, "x"] }],
+              "data": {
+                "item": {
+                  "d": ["a \n string with more bytes than the shape has nodes", { "x": null, "y": 1 }]
+                }
+              }
+            }
+            """;
+        using var resultArena = new MemoryArena();
+        using var shapedResultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+        using var shapedStore = CreateStore(plan, shapedResultArena);
+
+        // act
+        void Act() => AddResult(store, plan, shape: null, payload, sourceArena);
+        void ActShaped() => AddResult(shapedStore, plan, GetShape(plan), payload, sourceArena);
+
+        // assert
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Throws<InvalidOperationException>(ActShaped);
+        Assert.Equal(JsonValueKind.Object, GetFirstElement(store).ValueKind);
+        Assert.Equal(JsonValueKind.Object, GetFirstElement(shapedStore).ValueKind);
+
+        static CompositeResultElement GetFirstElement(FetchResultStore store)
+            => store.Result.Data.GetProperty("item").GetProperty("d")[0];
+    }
+
+    [Fact]
+    public void AddPartialResults_Should_CreateTheObjectAndThrow_When_AnObjectIsAnEmptyArray()
+    {
+        // arrange
+        var plan = PlanOperation(s_schema, "{ item { a b } }");
+        const string payload = """{"data":{"item":[]}}""";
+        using var resultArena = new MemoryArena();
+        using var shapedResultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+        using var shapedStore = CreateStore(plan, shapedResultArena);
+
+        // act
+        void Act() => AddResult(store, plan, shape: null, payload, sourceArena);
+        void ActShaped() => AddResult(shapedStore, plan, GetShape(plan), payload, sourceArena);
+
+        // assert
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Throws<InvalidOperationException>(ActShaped);
+        Assert.Equal(JsonValueKind.Object, store.Result.Data.GetProperty("item").ValueKind);
+        Assert.Equal(JsonValueKind.Object, shapedStore.Result.Data.GetProperty("item").ValueKind);
     }
 
     [Fact]

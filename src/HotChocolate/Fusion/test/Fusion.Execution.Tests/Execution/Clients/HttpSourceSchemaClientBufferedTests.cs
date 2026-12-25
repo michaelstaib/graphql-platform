@@ -6,6 +6,7 @@ using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
+using HotChocolate.Fusion.Execution.Results;
 using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Transport.Http;
 using HotChocolate.Language;
@@ -730,6 +731,73 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
         Assert.IsType<ObjectDisposedException>(Record.Exception(() => seen[1].Data));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_Should_CreatePathBeforeCallback_When_TargetIsCursor(bool buffered)
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var seen = new List<(bool IsCreated, string Path)>();
+        await using var client = CreatePathRecordingClient(
+            SourceSchemaClientCapabilities.Default,
+            "application/json",
+            """{"data":{"field":"a"}}""",
+            seen);
+        var context = fixture.CreateContext();
+        var request = CreateCursorRequest(fixture.RootNode, context);
+        var path = FormatPath(context, request.Variables[0].Path);
+
+        // act
+        _ = buffered
+            ? await ExecuteBufferedAsync(client, context, request)
+            : await ExecuteStreamedAsync(client, context, request);
+
+        // assert
+        Assert.Equal("field", path);
+        Assert.Equal(new[] { (true, path) }, seen);
+    }
+
+    [Theory]
+    [InlineData(SourceSchemaClientCapabilities.RequestBatching, false)]
+    [InlineData(SourceSchemaClientCapabilities.RequestBatching, true)]
+    [InlineData(SourceSchemaClientCapabilities.AliasBatching, false)]
+    [InlineData(SourceSchemaClientCapabilities.AliasBatching, true)]
+    public async Task ExecuteBatchAsync_Should_CreatePathBeforeCallback_When_TargetsAreCursors(
+        SourceSchemaClientCapabilities capabilities,
+        bool buffered)
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var usesAliases = capabilities is SourceSchemaClientCapabilities.AliasBatching;
+        var seen = new List<(bool IsCreated, string Path)>();
+        await using var client = CreatePathRecordingClient(
+            capabilities,
+            usesAliases ? "application/json" : JsonLines,
+            usesAliases
+                ? """{"data":{"_0_field":"a","_1_field":"b"}}"""
+                : """
+                  {"requestIndex":0,"data":{"field":"a"}}
+                  {"requestIndex":1,"data":{"field":"b"}}
+
+                  """,
+            seen);
+        var context = fixture.CreateContext();
+        var requests = ImmutableArray.Create(
+            CreateCursorRequest(fixture.RootNode, context),
+            CreateCursorRequest(fixture.RootNode, context));
+        var path = FormatPath(context, requests[0].Variables[0].Path);
+
+        // act
+        _ = buffered
+            ? await ExecuteBatchBufferedAsync(client, context, requests)
+            : await ExecuteBatchStreamedAsync(client, context, requests);
+
+        // assert
+        Assert.Equal("field", path);
+        Assert.Equal(new[] { (true, path), (true, path) }, seen);
+    }
+
     [Fact]
     public async Task ExecuteBatchBufferedAsync_Should_SendRequestOnItsOwn_When_RequestCannotJoinAliasBatch()
     {
@@ -1396,6 +1464,61 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             LookupTypeName = lookupTypeName
         };
     }
+
+    /// <summary>
+    /// Creates a client whose result callback adds to <paramref name="seen"/> the path of the
+    /// result, and whether the result already held it, so that reading it did not use the store.
+    /// </summary>
+    private static HttpSourceSchemaClient CreatePathRecordingClient(
+        SourceSchemaClientCapabilities capabilities,
+        string contentType,
+        string response,
+        List<(bool IsCreated, string Path)> seen)
+    {
+        var content = Encoding.UTF8.GetBytes(response);
+        var graphQLClient = new DefaultGraphQLHttpClient(
+            new HttpClient(new StaticResponseHandler(() => new MemoryStream(content), contentType)),
+            disposeInnerClient: true);
+
+        return new HttpSourceSchemaClient(
+            graphQLClient,
+            new HttpSourceSchemaClientConfiguration(
+                "A",
+                new Uri("http://localhost:5000/graphql"),
+                capabilities: capabilities,
+                onSourceSchemaResult: (context, _, result) =>
+                {
+                    var created = result.RawPath.UnsafeGetBackingArray();
+                    var path = result.Path;
+                    seen.Add((
+                        ReferenceEquals(created, path.UnsafeGetBackingArray()),
+                        FormatPath(context, path)));
+                }));
+    }
+
+    /// <summary>
+    /// Creates a request whose variable value set targets the result field <c>field</c> by its
+    /// cursor.
+    /// </summary>
+    private static SourceSchemaClientRequest CreateCursorRequest(
+        ExecutionNode node,
+        OperationPlanContext context)
+    {
+        var store = context.GetResultStoreForChildDefer();
+        var variables = new VariableValues(default, JsonSegment.Empty)
+        {
+            PathSource = new TargetCursorPathSource(store, store.Result),
+            PathCursor = store.Result.Data.GetProperty("field").Cursor.Value
+        };
+
+        return CreateRequest(node, variableCount: 1, lookupTypeName: "Query") with
+        {
+            Variables = [variables]
+        };
+    }
+
+    private static string FormatPath(OperationPlanContext context, CompactPath path)
+        => path.ToPath(context.OperationPlan.Operation).Print();
 
     private static SourceSchemaClientRequest CreateUploadRequest(
         ExecutionNode node,

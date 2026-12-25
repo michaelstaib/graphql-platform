@@ -101,6 +101,8 @@ public sealed class ExecutorSession
         RequestFlags flags,
         GraphQLServerOptions options)
     {
+        _diagnosticEvents.StartSingleRequest(context, request);
+
         if (_isDefaultRequestInterceptor
             && (request.Variables is null || request.Variables.RootElement.ValueKind is JsonValueKind.Object)
             && (request.Document is not null || !OperationDocumentId.IsNullOrEmpty(request.DocumentId))
@@ -108,8 +110,6 @@ public sealed class ExecutorSession
             && !context.IncludeOperationPlan()
             && context.TryGetCostSwitch() is null)
         {
-            _diagnosticEvents.StartSingleRequest(context, request);
-
             var user = context.User;
             var userState = new UserState(user);
             var operationRequest = new OperationRequest(
@@ -137,8 +137,6 @@ public sealed class ExecutorSession
         RequestFlags flags,
         GraphQLServerOptions options)
     {
-        _diagnosticEvents.StartSingleRequest(context, request);
-
         var requestBuilder = OperationRequestBuilder.From(request);
         requestBuilder.SetFlags(flags);
         requestBuilder.SetServices(context.RequestServices);

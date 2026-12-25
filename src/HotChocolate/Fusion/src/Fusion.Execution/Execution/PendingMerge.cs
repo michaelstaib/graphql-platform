@@ -185,7 +185,48 @@ internal readonly struct PendingMerge
             secondary: items,
             count: count);
 
-    public void Apply(OperationPlanContext context)
+    /// <summary>
+    /// Gets whether <see cref="Apply"/> has to be called again for the items from
+    /// <paramref name="next"/> on. Only the items of an <see cref="OperationBatchExecutionNode"/>
+    /// fail one by one.
+    /// </summary>
+    public bool HasItemsLeft(int next)
+        => _kind is PendingMergeKind.SharedDocumentBatch
+            && next < _count
+            && Node is OperationBatchExecutionNode;
+
+    /// <summary>
+    /// Returns the items of a shared document to their pool, and their paths too unless
+    /// <paramref name="pathsReturned"/> is set. The merge must neither be applied nor report
+    /// errors afterwards.
+    /// </summary>
+    public void ReleaseItems(OperationPlanContext context, bool pathsReturned)
+    {
+        if (_kind is not PendingMergeKind.SharedDocumentBatch)
+        {
+            return;
+        }
+
+        var aliasItems = Unsafe.As<AliasBatchMergeItem[]>(_secondary)!;
+        var items = aliasItems.AsSpan(0, _count);
+
+        if (!pathsReturned)
+        {
+            context.ReturnPathSegments(items);
+        }
+
+        items.Clear();
+        ArrayPool<AliasBatchMergeItem>.Shared.Return(aliasItems);
+    }
+
+    /// <summary>
+    /// Applies the merge. The items of a shared document are merged from <paramref name="next"/>
+    /// on, which is set to the item behind the last one that was tried.
+    /// </summary>
+    /// <returns>
+    /// <c>true</c> if the paths of the items of a shared document were returned to their pool.
+    /// </returns>
+    public bool Apply(OperationPlanContext context, ref int next)
     {
         switch (_kind)
         {
@@ -252,22 +293,16 @@ internal readonly struct PendingMerge
                 var document = _primary is SourceResultDocument doc
                     ? doc
                     : Unsafe.As<SourceResultDocumentOwner>(_primary)!.Document;
-                try
-                {
-                    context.AddPartialResultsNoErrors(
-                        SourcePath,
-                        document,
-                        owner,
-                        aliasItems.AsSpan(0, _count),
-                        ResultSelectionSet);
-                }
-                finally
-                {
-                    aliasItems.AsSpan(0, _count).Clear();
-                    ArrayPool<AliasBatchMergeItem>.Shared.Return(aliasItems);
-                }
-                break;
+                return context.AddPartialResultsNoErrors(
+                    SourcePath,
+                    document,
+                    owner,
+                    aliasItems.AsSpan(0, _count),
+                    ResultSelectionSet,
+                    ref next);
         }
+
+        return false;
     }
 
     /// <summary>

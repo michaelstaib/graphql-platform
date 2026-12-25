@@ -421,6 +421,7 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
             .WithCancellation(cancellationToken)
             .ConfigureAwait(false))
         {
+            batchResult.Result.ResolvePath();
             onSourceSchemaResult(context, requests.ItemRef(batchResult.RequestIndex).Node, batchResult.Result);
             yield return batchResult;
         }
@@ -855,6 +856,7 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
             .WithCancellation(cancellationToken)
             .ConfigureAwait(false))
         {
+            sourceSchemaResult.ResolvePath();
             onSourceSchemaResult(context, node, sourceSchemaResult);
             yield return sourceSchemaResult;
         }

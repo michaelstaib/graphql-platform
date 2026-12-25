@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
-using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Nodes;
@@ -15,7 +14,6 @@ namespace HotChocolate.Fusion.Text.Json;
 public sealed partial class CompositeResultDocument : IDisposable
 {
     private const int InitialSourceCapacity = 32;
-    private static readonly Encoding s_utf8Encoding = Encoding.UTF8;
     private SourceResultDocument[] _sources = [];
     private int _sourceCount;
     private readonly Operation _operation;

@@ -422,7 +422,11 @@ public sealed partial class HttpSourceSchemaClient
 
                 // A result whose callback throws was not handed out, so it stays in the
                 // undelivered range.
-                onSourceSchemaResult?.Invoke(context, node, result);
+                if (onSourceSchemaResult is not null)
+                {
+                    result.ResolvePath();
+                    onSourceSchemaResult(context, node, result);
+                }
 
                 // The sink frees the result it receives, so the result leaves the undelivered
                 // range before it is handed out.
@@ -525,7 +529,13 @@ public sealed partial class HttpSourceSchemaClient
             while (pending < itemCount)
             {
                 var result = results[pending];
-                onSourceSchemaResult?.Invoke(context, node, result);
+
+                if (onSourceSchemaResult is not null)
+                {
+                    result.ResolvePath();
+                    onSourceSchemaResult(context, node, result);
+                }
+
                 var requestIndex = items[pending].RequestIndex;
 
                 // The caller frees the result it receives, so the result leaves the pending range

@@ -4813,6 +4813,113 @@ public sealed class FetchResultStoreTests : FusionTestBase
             """);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void CreateVariableValueSets_Should_FindRepeatedKey_When_HashesOfNineKeysCollide(
+        int requirementCount)
+    {
+        // arrange
+        var ids = CreateCollidingIds(9);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStoreWithIds([.. ids, ids[8]], resultArena, sourceArena);
+        OperationRequirement[] requirements =
+        [
+            Requirement("__fusion_1_id", "id", new NamedTypeNode("ID")),
+            Requirement("__fusion_2_name", "name", new NamedTypeNode("String")),
+            Requirement("__fusion_3_size", "size", new NamedTypeNode("Int")),
+            Requirement("__fusion_4_color", "color", new NamedTypeNode("String"))
+        ];
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            requirements.AsSpan(0, requirementCount));
+
+        // assert
+        Assert.Equal(
+            Enumerable.Range(0, 9).Select(i => i == 8 ? "foos[8] <- foos[9]" : $"foos[{i}] <- "),
+            RenderTargets(store, result));
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CreateOneSetPerKey_When_HashesOfTwentyRepeatedKeysCollide()
+    {
+        // arrange
+        var ids = CreateCollidingIds(20);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStoreWithIds([.. ids, .. ids], resultArena, sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_id", "id", new NamedTypeNode("ID"))]);
+
+        // assert
+        Assert.Equal(
+            Enumerable.Range(0, 20).Select(i => $"foos[{i}] <- foos[{i + 20}]"),
+            RenderTargets(store, result));
+    }
+
+    [Theory]
+    [InlineData(9, "other", "other")]
+    [InlineData(8, "5,other,5", "5")]
+    public void CreateVariableValueSets_Should_ReuseProducer_When_OtherProducersCollide(
+        int collidingProducers,
+        string furtherProducers,
+        string reusedKey)
+    {
+        // arrange
+        // the first "5" finds no room behind the colliding keys, the second one makes the table grow
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+              bars: [Foo]
+            }
+
+            type Foo {
+              key: String
+              name: String
+            }
+            """);
+        var foos = new[] { "missing", reusedKey }
+            .Select(key => $$"""{"key":"{{key}}","name":"foo"}""");
+        var bars = CreateCollidingIds(collidingProducers)
+            .Concat(furtherProducers.Split(','))
+            .Select(key => $$"""{"key":"{{key}}","name":"bar"}""");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { key name } bars { key name } }",
+            $$$"""{"data":{"foos":[{{{string.Join(",", foos)}}}],"bars":[{{{string.Join(",", bars)}}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var remaining = store.CreateVariableValueSets(
+            [SelectionPath.Root.AppendField("foos")],
+            [],
+            [Requirement("__fusion_1_key", "key", new NamedTypeNode("String"))],
+            new EntityReuseCandidateList([SelectionPath.Root.AppendField("bars")], ["name"], ["key"], []),
+            out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Equal("foos[0] <- ", Assert.Single(RenderTargets(store, remaining)));
+    }
+
     [Fact]
     public void AddPartialResult_Should_CompleteTargetsFromRoot_When_LayoutChangedAfterCollection()
     {
@@ -7140,6 +7247,72 @@ public sealed class FetchResultStoreTests : FusionTestBase
                 .Select(static path => string.Join(",", path.Segments.ToArray())));
 
         return $"path=[{path}]; additional=[{additionalPaths}]; values={Normalize(entry.Values)}";
+    }
+
+    /// <summary>
+    /// Creates up to 32 IDs of the same length whose variable values have the same hash.
+    /// </summary>
+    private static string[] CreateCollidingIds(int count)
+    {
+        var ids = new string[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            // "Aa" and "BB" have the same hash
+            var parts = Enumerable.Range(0, 5).Select(bit => ((i >> bit) & 1) == 0 ? "Aa" : "BB");
+            ids[i] = string.Concat(parts);
+        }
+
+        return ids;
+    }
+
+    private static FetchResultStore CreateStoreWithIds(
+        string[] ids,
+        MemoryArena resultArena,
+        MemoryArena sourceArena)
+    {
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              name: String
+              size: Int
+              color: String
+            }
+            """);
+        var foos = ids.Select(id => $$"""{"id":"{{id}}","name":"a","size":1,"color":"b"}""");
+
+        return CreateLiveStore(
+            schema,
+            "{ foos { id name size color } }",
+            $$$"""{"data":{"foos":[{{{string.Join(",", foos)}}}]}}""",
+            resultArena,
+            sourceArena);
+    }
+
+    /// <summary>
+    /// Renders the target of every variable value set, followed by its additional targets.
+    /// </summary>
+    private static IEnumerable<string> RenderTargets(
+        FetchResultStore store,
+        IEnumerable<VariableValues> entries)
+    {
+        var operation = store.Result.Data.Operation;
+
+        foreach (var entry in entries)
+        {
+            var additionalPaths = entry.AdditionalPaths
+                .AsSpan()
+                .ToArray()
+                .Select(path => path.ToPath(operation).Print());
+
+            yield return $"{entry.Path.ToPath(operation).Print()} <- {string.Join(", ", additionalPaths)}";
+        }
     }
 
     private static string RenderVariableValueSets(

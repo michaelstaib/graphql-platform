@@ -337,7 +337,12 @@ public sealed partial class HttpSourceSchemaClient
         int requestIndex,
         SourceSchemaResult result)
     {
-        _configuration.OnSourceSchemaResult?.Invoke(context, node, result);
+        if (_configuration.OnSourceSchemaResult is { } onSourceSchemaResult)
+        {
+            result.ResolvePath();
+            onSourceSchemaResult(context, node, result);
+        }
+
         return sink.OnResult(requestIndex, result);
     }
 }
