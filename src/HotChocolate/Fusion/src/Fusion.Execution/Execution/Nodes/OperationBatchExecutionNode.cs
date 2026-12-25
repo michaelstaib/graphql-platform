@@ -345,32 +345,6 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
 
     protected override bool IsSkipped(OperationPlanContext context)
     {
-        if (_operations.Length == 1)
-        {
-            return IsSkipped(context, _operations[0]);
-        }
-
-        if (_operations.Length == 2)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1]);
-        }
-
-        if (_operations.Length == 3)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1])
-                && IsSkipped(context, _operations[2]);
-        }
-
-        if (_operations.Length == 4)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1])
-                && IsSkipped(context, _operations[2])
-                && IsSkipped(context, _operations[3]);
-        }
-
         foreach (var operation in _operations)
         {
             if (!IsSkipped(context, operation))
@@ -395,6 +369,11 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
 
     private static bool HasSkippedDependencies(OperationPlanContext context, OperationDefinition operation)
     {
+        if (!context.HasSkippedNodes)
+        {
+            return false;
+        }
+
         // A merged operation targets multiple result paths and each dependency
         // only feeds a subset of them, so it can still execute as long as at
         // least one dependency delivered data. Targets without data simply

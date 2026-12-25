@@ -164,7 +164,7 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
         var operation = _operations[0];
         var lookup = _lookups[0];
 
-        if (IsSkipped(context, operation) || HasSkippedDependencies(context, operation))
+        if (HasSkippedDependencies(context, operation))
         {
             context.TrackSkippedDefinition(this, operation);
             return ExecutionStatus.Skipped;
@@ -326,21 +326,21 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
         var schemaName = _schemaName;
 
         var requestBuilder = ImmutableArray.CreateBuilder<SourceSchemaClientRequest>(_operations.Length);
-        var operationByIndex = ArrayPool<OperationDefinition>.Shared.Rent(_operations.Length);
-        var representationByIndex = ArrayPool<RepresentationValue>.Shared.Rent(_operations.Length);
-        bool[]? receivedResults = null;
+        var entries = ArrayPool<BatchEntry>.Shared.Rent(_operations.Length);
+        var entryCount = 0;
         var operationCount = 0;
         var reusedOperationCount = 0;
 
         try
         {
-            operationCount = BuildRequests(
+            BuildRequests(
                 context,
                 schemaName,
                 requestBuilder,
-                ref operationByIndex,
-                ref representationByIndex,
+                ref entries,
+                ref entryCount,
                 out reusedOperationCount);
+            operationCount = entryCount;
 
             if (operationCount == 0)
             {
@@ -366,16 +366,12 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             // response. As each individual result arrives, we queue its merge for
             // the executor loop so downstream nodes can consume the data after completion.
             var client = context.GetClient(schemaName, requests[0].OperationType);
-            receivedResults = ArrayPool<bool>.Shared.Rent(operationCount);
-            receivedResults.AsSpan(0, operationCount).Clear();
 
             var sink = new EntityBatchResultSink(
                 this,
                 context,
                 schemaName,
-                operationByIndex,
-                representationByIndex,
-                receivedResults,
+                entries,
                 cancellationToken);
 
             using var clientScope = diagnosticEvents.ExecuteSourceSchemaRequest(context, this, schemaName);
@@ -413,10 +409,10 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
 
             for (var i = 0; i < operationCount; i++)
             {
-                if (!receivedResults[i])
+                if (!entries[i].IsReceived)
                 {
                     missingCount++;
-                    var operation = operationByIndex[i];
+                    var operation = entries[i].Operation;
 
                     // A missing result is either a transport failure that the batch
                     // fallback isolated to this request, or a source schema that did
@@ -428,14 +424,14 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
                         diagnosticEvents.SourceSchemaTransportError(context, this, schemaName, requestError);
                         context.AddErrors(
                             requestError,
-                            representationByIndex[i].ToVariableValues(),
+                            entries[i].Representation.ToVariableValues(),
                             operation.ResultSelectionSet);
                     }
                     else
                     {
                         context.AddErrors(
                             ThrowHelper.MissingBatchResult(operation.Id),
-                            representationByIndex[i].ToVariableValues(),
+                            entries[i].Representation.ToVariableValues(),
                             operation.ResultSelectionSet);
                     }
                 }
@@ -465,35 +461,31 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             {
                 context.AddErrors(
                     exception,
-                    representationByIndex[i].ToVariableValues(),
-                    operationByIndex[i].ResultSelectionSet);
+                    entries[i].Representation.ToVariableValues(),
+                    entries[i].Operation.ResultSelectionSet);
             }
 
             return reusedOperationCount > 0 ? ExecutionStatus.PartialSuccess : ExecutionStatus.Failed;
         }
         finally
         {
-            operationByIndex.AsSpan(0, operationCount).Clear();
-            representationByIndex.AsSpan(0, operationCount).Clear();
-            ArrayPool<OperationDefinition>.Shared.Return(operationByIndex);
-            ArrayPool<RepresentationValue>.Shared.Return(representationByIndex);
-
-            if (receivedResults is not null)
-            {
-                ArrayPool<bool>.Shared.Return(receivedResults);
-            }
+            entries.AsSpan(0, entryCount).Clear();
+            ArrayPool<BatchEntry>.Shared.Return(entries);
         }
     }
 
-    private int BuildRequests(
+    /// <summary>
+    /// Builds the requests of the batch. <paramref name="entryCount"/> is the number of written
+    /// <paramref name="entries"/>, also when an exception ends the build early.
+    /// </summary>
+    private void BuildRequests(
         OperationPlanContext context,
         string schemaName,
         ImmutableArray<SourceSchemaClientRequest>.Builder requestBuilder,
-        ref OperationDefinition[] operationByIndex,
-        ref RepresentationValue[] representationByIndex,
+        ref BatchEntry[] entries,
+        ref int entryCount,
         out int reusedOperationCount)
     {
-        var operationCount = 0;
         reusedOperationCount = 0;
 
         for (var i = 0; i < _operations.Length; i++)
@@ -532,11 +524,9 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
                 foreach (var group in groups)
                 {
                     requestBuilder.Add(CreateContextGroupRequest(schemaName, lookup, i, group));
-                    EnsureCapacity(ref operationByIndex, operationCount + 1, operationCount);
-                    EnsureCapacity(ref representationByIndex, operationCount + 1, operationCount);
-                    operationByIndex[operationCount] = operation;
-                    representationByIndex[operationCount] = group;
-                    operationCount++;
+                    EnsureCapacity(ref entries, entryCount + 1, entryCount);
+                    entries[entryCount] = new BatchEntry(operation, group);
+                    entryCount++;
                 }
 
                 continue;
@@ -580,14 +570,10 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             });
 
             // The groups of an operation that reads from contexts can exceed the rented length.
-            EnsureCapacity(ref operationByIndex, operationCount + 1, operationCount);
-            EnsureCapacity(ref representationByIndex, operationCount + 1, operationCount);
-            operationByIndex[operationCount] = operation;
-            representationByIndex[operationCount] = representation;
-            operationCount++;
+            EnsureCapacity(ref entries, entryCount + 1, entryCount);
+            entries[entryCount] = new BatchEntry(operation, representation);
+            entryCount++;
         }
-
-        return operationCount;
     }
 
     private SourceSchemaClientRequest CreateContextGroupRequest(
@@ -611,17 +597,17 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
             ResultShape = GetResultShape(lookupIndex)
         };
 
-    private static void EnsureCapacity<T>(ref T[] array, int capacity, int count)
+    private static void EnsureCapacity(ref BatchEntry[] entries, int capacity, int count)
     {
-        if (array.Length >= capacity)
+        if (entries.Length >= capacity)
         {
             return;
         }
 
-        var larger = ArrayPool<T>.Shared.Rent(capacity);
-        array.AsSpan(0, count).CopyTo(larger);
-        ArrayPool<T>.Shared.Return(array, clearArray: true);
-        array = larger;
+        var larger = ArrayPool<BatchEntry>.Shared.Rent(capacity);
+        entries.AsSpan(0, count).CopyTo(larger);
+        ArrayPool<BatchEntry>.Shared.Return(entries, clearArray: true);
+        entries = larger;
     }
 
     private OperationResultShape GetResultShape(int lookupIndex)
@@ -637,27 +623,6 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
 
     protected override bool IsSkipped(OperationPlanContext context)
     {
-        if (_operations.Length == 2)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1]);
-        }
-
-        if (_operations.Length == 3)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1])
-                && IsSkipped(context, _operations[2]);
-        }
-
-        if (_operations.Length == 4)
-        {
-            return IsSkipped(context, _operations[0])
-                && IsSkipped(context, _operations[1])
-                && IsSkipped(context, _operations[2])
-                && IsSkipped(context, _operations[3]);
-        }
-
         foreach (var operation in _operations)
         {
             if (!IsSkipped(context, operation))
@@ -674,6 +639,11 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
 
     private static bool HasSkippedDependencies(OperationPlanContext context, OperationDefinition operation)
     {
+        if (!context.HasSkippedNodes)
+        {
+            return false;
+        }
+
         // A lookup with several targets can still execute as long as at least
         // one dependency delivered data. Targets without data produce no representations.
         if (operation is BatchOperationDefinition)
@@ -827,6 +797,21 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
         };
 
     /// <summary>
+    /// An operation of a batch request with the entities it fetches.
+    /// </summary>
+    private struct BatchEntry(OperationDefinition operation, RepresentationValue representation)
+    {
+        public OperationDefinition Operation { get; } = operation;
+
+        public RepresentationValue Representation { get; } = representation;
+
+        /// <summary>
+        /// Gets or sets whether the source schema returned a result for the operation.
+        /// </summary>
+        public bool IsReceived { get; set; }
+    }
+
+    /// <summary>
     /// Queues the merge of each result of a batch as it arrives and records which operations
     /// received a result. A result that cannot be queued fails its operation but not the batch.
     /// </summary>
@@ -834,9 +819,7 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
         ApolloOperationBatchExecutionNode node,
         OperationPlanContext context,
         string schemaName,
-        OperationDefinition[] operationByIndex,
-        RepresentationValue[] representationByIndex,
-        bool[] receivedResults,
+        BatchEntry[] entries,
         CancellationToken cancellationToken)
         : ISourceSchemaResultSink
     {
@@ -852,10 +835,10 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
 
         public bool OnResult(int requestIndex, SourceSchemaResult result)
         {
-            var op = operationByIndex[requestIndex];
+            ref var entry = ref entries[requestIndex];
             var hasErrors = result.Errors is not null;
 
-            receivedResults[requestIndex] = true;
+            entry.IsReceived = true;
 
             var pendingMerge = default(PendingMerge);
             var hasPendingMerge = false;
@@ -866,8 +849,8 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
                     node,
                     schemaName,
                     s_entitiesSource,
-                    op.ResultSelectionSet,
-                    representationByIndex[requestIndex],
+                    entry.Operation.ResultSelectionSet,
+                    entry.Representation,
                     result,
                     hasErrors);
                 hasPendingMerge = true;
@@ -897,8 +880,8 @@ public sealed class ApolloOperationBatchExecutionNode : ExecutionNode
                 context.DiagnosticEvents.SourceSchemaStoreError(context, node, schemaName, exception);
                 context.AddErrors(
                     exception,
-                    representationByIndex[requestIndex].ToVariableValues(),
-                    op.ResultSelectionSet);
+                    entry.Representation.ToVariableValues(),
+                    entry.Operation.ResultSelectionSet);
                 Status = ExecutionStatus.Failed;
                 return true;
             }

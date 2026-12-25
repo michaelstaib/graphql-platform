@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -157,6 +158,11 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
     /// Gets the error handler of the schema this context executes against.
     /// </summary>
     internal IErrorHandler ErrorHandler => _errorHandler;
+
+    /// <summary>
+    /// Gets whether at least one node or operation definition of the plan failed or was skipped.
+    /// </summary>
+    internal bool HasSkippedNodes => _executionState.HasSkippedNodes;
 
     internal bool IsNodeSkipped(int nodeId)
         => _executionState.IsNodeSkipped(nodeId);
@@ -326,9 +332,23 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         => RequestContext.Schema.Features.GetRequired<NodeFallbackLookup>()
             .TryGetNodeLookupSchemaForType(typeName, out schemaName);
 
-    internal void TrackVariableValueSets(ExecutionNode node, ImmutableArray<VariableValues> variableValueSets)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void TrackVariableValueSets(
+        ExecutionNode node,
+        ImmutableArray<VariableValues> variableValueSets)
     {
-        if (!CollectTelemetry || variableValueSets.IsEmpty)
+        if (_collectTelemetry)
+        {
+            StoreVariableValueSets(node, variableValueSets);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void StoreVariableValueSets(
+        ExecutionNode node,
+        ImmutableArray<VariableValues> variableValueSets)
+    {
+        if (variableValueSets.IsEmpty)
         {
             return;
         }
@@ -366,13 +386,18 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         return variableValueSets.IsDefault ? [] : variableValueSets;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void TrackTransport(ExecutionNode node, Uri? uri, string? contentType)
     {
-        if (!CollectTelemetry)
+        if (_collectTelemetry)
         {
-            return;
+            StoreTransport(node, uri, contentType);
         }
+    }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void StoreTransport(ExecutionNode node, Uri? uri, string? contentType)
+    {
         _transportUris[node.Id] = uri;
         _transportContentTypes[node.Id] = contentType;
     }
@@ -386,6 +411,46 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
 
         return (_transportUris[node.Id], _transportContentTypes[node.Id]);
     }
+
+    /// <summary>
+    /// Creates the result of a node from the dependents it selected, the definitions it skipped
+    /// and, when telemetry is collected, its telemetry.
+    /// </summary>
+    /// <param name="node">The node that completed.</param>
+    /// <param name="status">The status of the node.</param>
+    /// <param name="activity">The activity that was current when the node started.</param>
+    /// <param name="start">
+    /// The timestamp at which the node started. It is ignored when telemetry is not collected.
+    /// </param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ExecutionNodeResult CreateNodeResult(
+        ExecutionNode node,
+        ExecutionStatus status,
+        Activity? activity,
+        long start)
+    {
+        var nodeId = node.Id;
+
+        return new ExecutionNodeResult(
+            nodeId,
+            status,
+            _nodesToComplete[nodeId] is null ? default : GetDependentsToExecute(node),
+            _skippedDefinitions[nodeId] is null ? default : GetSkippedDefinitions(node),
+            _collectTelemetry ? CreateNodeTelemetry(node, activity, start) : null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ExecutionNodeTelemetry CreateNodeTelemetry(
+        ExecutionNode node,
+        Activity? activity,
+        long start)
+        => new()
+        {
+            Activity = activity,
+            Duration = Stopwatch.GetElapsedTime(start),
+            VariableValueSets = GetVariableValueSets(node),
+            TransportDetails = GetTransportDetails(node)
+        };
 
     internal void CompleteNode(in ExecutionNodeResult result)
         => _executionState.EnqueueForCompletion(in result);
