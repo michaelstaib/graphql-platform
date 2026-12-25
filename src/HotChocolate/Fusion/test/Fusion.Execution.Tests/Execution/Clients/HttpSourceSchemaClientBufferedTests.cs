@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.Tracing;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.Buffers;
@@ -1145,12 +1146,137 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
         }
     }
 
-    // The other client fails every send, so only the direct transport can answer a request.
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_SendMutationOnce_When_SourceRedirects()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer((stream, received) =>
+        {
+            if (received.StartsWith("GET ", StringComparison.Ordinal))
+            {
+                return LoopbackHttpServer.WriteJsonResponse(stream, """{"data":{"field":"ok"}}""");
+            }
+
+            stream.Write(
+                "HTTP/1.1 303 See Other\r\nLocation: /result\r\nContent-Length: 0\r\n\r\n"u8);
+            return true;
+        });
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool,
+            fallbackHandler: handler);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(
+            fixture.RootNode,
+            variableCount: 0,
+            operationType: OperationType.Mutation);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        results.MatchInlineSnapshots(["""0 root {"field":"ok"}"""]);
+        Assert.Equal(
+            ["POST /graphql HTTP/1.1", "GET /result HTTP/1.1"],
+            server.CapturedRequests.Select(static received => received.Split("\r\n")[0]));
+    }
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_SendMutationDirectly_When_RedirectsAreNotFollowed()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
+                stream,
+                """{"data":{"field":"ok"}}"""));
+        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false };
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(
+            fixture.RootNode,
+            variableCount: 0,
+            operationType: OperationType.Mutation);
+
+        // act
+        var results = await ExecuteBufferedAsync(client, context, request);
+
+        // assert
+        results.MatchInlineSnapshots(["""0 root {"field":"ok"}"""]);
+        Assert.Single(server.CapturedRequests);
+    }
+
+    [Theory]
+    [InlineData(SourceSchemaClientCapabilities.Default, 0)]
+    [InlineData(SourceSchemaClientCapabilities.AliasBatching, 2)]
+    public async Task ExecuteBufferedAsync_Should_DisposeDocument_When_AnswerIsNotAnObject(
+        SourceSchemaClientCapabilities capabilities,
+        int variableCount)
+    {
+        // arrange
+        const string answer = "[]";
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, answer));
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var directClient = CreateDirectClient(capabilities, server.Uri, handler, pool);
+        await using var httpClient = CreateClient(capabilities, "application/json", answer);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount, lookupTypeName: "Query");
+        using var listener = new DisposedDocumentListener();
+
+        // act
+        var directError = await ExecuteFailingAsync(directClient, context, request);
+        var directCount = listener.Count;
+        var httpClientError = await ExecuteFailingAsync(httpClient, context, request);
+
+        // assert
+        Assert.Equal(httpClientError, directError);
+        Assert.Equal(1, directCount);
+        Assert.Equal(2, listener.Count);
+        Assert.Single(server.CapturedRequests);
+    }
+
+    /// <summary>
+    /// Executes a request whose answer has an unexpected root and returns the error message.
+    /// </summary>
+    private static async Task<string> ExecuteFailingAsync(
+        HttpSourceSchemaClient client,
+        OperationPlanContext context,
+        SourceSchemaClientRequest request)
+    {
+        var exception = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => client
+                .ExecuteBufferedAsync(
+                    context,
+                    request,
+                    new ErrorReadingSink(),
+                    TestContext.Current.CancellationToken)
+                .AsTask());
+        return exception.Message;
+    }
+
+    // Without a fallback handler every other send fails, so only the direct transport can answer.
     private static HttpSourceSchemaClient CreateDirectClient(
         SourceSchemaClientCapabilities capabilities,
         Uri baseAddress,
         SocketsHttpHandler handler,
-        DirectHttp11Pool pool)
+        DirectHttp11Pool pool,
+        HttpMessageHandler? fallbackHandler = null)
     {
         var configuration = new HttpSourceSchemaClientConfiguration(
             "A",
@@ -1158,7 +1284,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             capabilities: capabilities);
         var graphQLClient = new DefaultGraphQLHttpClient(
             new HttpClient(
-                new StaticResponseHandler(
+                fallbackHandler ?? new StaticResponseHandler(
                     () => throw new InvalidOperationException("The direct transport was not used."),
                     "application/json")),
             disposeInnerClient: true);
@@ -1242,9 +1368,12 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     private static SourceSchemaClientRequest CreateRequest(
         ExecutionNode node,
         int variableCount,
-        string? lookupTypeName = null)
+        string? lookupTypeName = null,
+        OperationType operationType = OperationType.Query)
     {
-        var sourceText = "query { field }"u8.ToArray();
+        var sourceText = operationType is OperationType.Mutation
+            ? "mutation { field }"u8.ToArray()
+            : "query { field }"u8.ToArray();
         var variables = ImmutableArray.CreateBuilder<VariableValues>(variableCount);
 
         for (var i = 0; i < variableCount; i++)
@@ -1256,10 +1385,10 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
         {
             Node = node,
             SchemaName = "A",
-            OperationType = OperationType.Query,
+            OperationType = operationType,
             OperationSourceText = new OperationSourceText(
                 "Op",
-                OperationType.Query,
+                operationType,
                 sourceText,
                 OperationSourceTextHash.Compute(sourceText)),
             OperationDocument = Utf8GraphQLOperationParser.Parse(sourceText),
@@ -1472,6 +1601,43 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             }
 
             return result.Errors is null ? "none" : "errors";
+        }
+    }
+
+    /// <summary>
+    /// Reads the errors of a result before it takes the result, like the sinks of the plan nodes.
+    /// </summary>
+    private sealed class ErrorReadingSink : ISourceSchemaResultSink
+    {
+        public bool AcceptsAliasBatches => true;
+
+        public bool OnResult(int requestIndex, SourceSchemaResult result)
+            => result.Errors is null;
+    }
+
+    /// <summary>
+    /// Counts the documents that are disposed by the async flow that created the listener.
+    /// </summary>
+    private sealed class DisposedDocumentListener : EventListener
+    {
+        private const int MetaDbDisposedEventId = 2;
+        private readonly AsyncLocal<bool> _isOwnFlow = new();
+        private int _count;
+
+        public DisposedDocumentListener()
+        {
+            _isOwnFlow.Value = true;
+            EnableEvents(MetaDbEventSource.Log, EventLevel.Informational);
+        }
+
+        public int Count => Volatile.Read(ref _count);
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (eventData.EventId == MetaDbDisposedEventId && _isOwnFlow.Value)
+            {
+                Interlocked.Increment(ref _count);
+            }
         }
     }
 

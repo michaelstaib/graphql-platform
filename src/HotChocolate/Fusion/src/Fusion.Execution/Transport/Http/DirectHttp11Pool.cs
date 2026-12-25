@@ -42,11 +42,18 @@ internal sealed class DirectHttp11Connection : IDisposable
 
     public long LastUsedAt { get; set; }
 
+    /// <summary>
+    /// Gets or sets how long the connection can be idle according to the server.
+    /// <see cref="long.MaxValue"/> means that the server has set no limit.
+    /// </summary>
+    public long KeepAliveTicks { get; set; } = long.MaxValue;
+
     public bool IsLifetimeExpired(long now, long maxLifetimeTicks)
         => maxLifetimeTicks > 0 && (now - CreatedAt) >= maxLifetimeTicks;
 
     public bool IsIdleExpired(long now, long maxIdleTicks)
-        => maxIdleTicks > 0 && (now - LastUsedAt) >= maxIdleTicks;
+        => (maxIdleTicks > 0 && (now - LastUsedAt) >= maxIdleTicks)
+            || (now - LastUsedAt) >= KeepAliveTicks;
 
     /// <summary>
     /// Starts to receive the answer of the next request into <see cref="RecvBuffer"/>.
@@ -238,6 +245,13 @@ internal sealed class DirectHttp11Pool
                     else
                     {
                         _waiters ??= new Queue<TaskCompletionSource<DirectHttp11Connection?>>();
+
+                        // Canceled calls leave the queue.
+                        while (_waiters.TryPeek(out var first) && first.Task.IsCompleted)
+                        {
+                            _waiters.Dequeue();
+                        }
+
                         waiter = new TaskCompletionSource<DirectHttp11Connection?>(
                             TaskCreationOptions.RunContinuationsAsynchronously);
                         _waiters.Enqueue(waiter);
@@ -267,7 +281,15 @@ internal sealed class DirectHttp11Pool
     {
         var now = Stopwatch.GetTimestamp();
         connection.PrepareForReuse(now);
+        HandOverOrStore(connection, now);
+    }
 
+    /// <summary>
+    /// Hands the connection to a waiting call or keeps it for a later one. The time at which it was
+    /// last used stays the same.
+    /// </summary>
+    private void HandOverOrStore(DirectHttp11Connection connection, long now)
+    {
         var disposeReturned = false;
         TaskCompletionSource<DirectHttp11Connection?>? waiterToHandConnection = null;
         TaskCompletionSource<DirectHttp11Connection?>? waiterToConnect = null;
@@ -319,10 +341,7 @@ internal sealed class DirectHttp11Pool
 
         if (waiterToHandConnection is not null)
         {
-            if (!waiterToHandConnection.TrySetResult(connection))
-            {
-                Return(connection);
-            }
+            HandOver(connection, waiterToHandConnection);
         }
         else if (waiterToConnect is not null)
         {
@@ -330,6 +349,20 @@ internal sealed class DirectHttp11Pool
             {
                 ReleaseConnectionSlot();
             }
+        }
+    }
+
+    /// <summary>
+    /// Hands the connection to <paramref name="waiter"/>, or to the next call when that one was
+    /// canceled.
+    /// </summary>
+    private void HandOver(
+        DirectHttp11Connection connection,
+        TaskCompletionSource<DirectHttp11Connection?> waiter)
+    {
+        if (!waiter.TrySetResult(connection))
+        {
+            HandOverOrStore(connection, Stopwatch.GetTimestamp());
         }
     }
 
@@ -427,12 +460,13 @@ internal sealed class DirectHttp11Pool
 
         if (conn is not null)
         {
-            if (conn.TryStartReceive(cancellationToken))
+            if (!conn.IsIdleExpired(Stopwatch.GetTimestamp(), _maxIdleTicks)
+                && conn.TryStartReceive(cancellationToken))
             {
                 return conn;
             }
 
-            // The new connection takes over the slot of the closed one.
+            // The new connection takes over the slot of the closed or expired one.
             conn.Dispose();
         }
 

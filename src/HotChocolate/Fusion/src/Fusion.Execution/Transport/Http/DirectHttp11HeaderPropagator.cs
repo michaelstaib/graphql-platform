@@ -18,8 +18,8 @@ internal sealed class DirectHttp11HeaderPropagator
         "Microsoft.AspNetCore.HeaderPropagation.HeaderPropagationMessageHandler";
 
 #if NET10_0_OR_GREATER
-    private const string ProbePrefix = "__hc_hp_";
-    private const int MaxDiscoveryPasses = 8;
+    private const string ProbeValue = "__hc_hp";
+    private const int MaxLookups = 32;
 
     private readonly object _values;
     private readonly Entry[] _entries;
@@ -36,78 +36,48 @@ internal sealed class DirectHttp11HeaderPropagator
         [NotNullWhen(true)] out DirectHttp11HeaderPropagator? propagator)
     {
 #if NET10_0_OR_GREATER
+        propagator = null;
+
         try
         {
             var values = Accessors.CreateValues();
-            var entries = new List<Entry>();
-            var suppressedCapturedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // No lookup of this probe has a value, so the handler asks for every entry.
+            var lookupCount = Probe(handler, values, index: -1).LookupCount;
 
-            for (var pass = 0; pass < MaxDiscoveryPasses; pass++)
+            if (lookupCount > MaxLookups)
             {
-                var recording = new RecordingHeaderDictionary(suppressedCapturedNames);
-                var previousHeaders = Accessors.GetValuesHeaders(values);
-
-                using var probeRequest = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:1/")
-                {
-                    Content = new ByteArrayContent([])
-                };
-
-                try
-                {
-                    Accessors.SetValuesHeaders(values, recording);
-                    var task = Accessors.InvokeSendAsync(
-                        handler,
-                        probeRequest,
-                        new CancellationToken(canceled: true));
-                    _ = task.IsCanceled;
-                }
-                catch
-                {
-                    // Inner handler cancellation or validation is expected when probing.
-                }
-                finally
-                {
-                    Accessors.SetValuesHeaders(values, previousHeaders);
-                }
-
-                var discoveredInPass = 0;
-
-                if (!CollectDiscoveredHeaders(
-                    probeRequest.Headers,
-                    recording.CapturedNames,
-                    suppressedCapturedNames,
-                    entries,
-                    ref discoveredInPass))
-                {
-                    propagator = null;
-                    return false;
-                }
-
-                if (!CollectDiscoveredHeaders(
-                    probeRequest.Content.Headers,
-                    recording.CapturedNames,
-                    suppressedCapturedNames,
-                    entries,
-                    ref discoveredInPass))
-                {
-                    propagator = null;
-                    return false;
-                }
-
-                if (discoveredInPass == 0)
-                {
-                    propagator = new DirectHttp11HeaderPropagator(values, [.. entries]);
-                    return true;
-                }
+                return false;
             }
 
-            // More than MaxDiscoveryPasses fallback chains configured; fall back to the handler pipeline.
-            propagator = null;
-            return false;
+            var entries = new List<Entry>(lookupCount);
+
+            for (var i = 0; i < lookupCount; i++)
+            {
+                var (_, capturedName, outboundName) = Probe(handler, values, i);
+
+                // The handler sends nothing for an entry whose outbound name is not valid.
+                if (capturedName is null || outboundName is null)
+                {
+                    continue;
+                }
+
+                if (IsReservedRequestHeader(outboundName) || !IsValidHeaderName(outboundName))
+                {
+                    return false;
+                }
+
+                entries.Add(
+                    new Entry(
+                        capturedName,
+                        outboundName,
+                        Encoding.ASCII.GetBytes($"{outboundName}: ")));
+            }
+
+            propagator = new DirectHttp11HeaderPropagator(values, [.. entries]);
+            return true;
         }
         catch
         {
-            propagator = null;
             return false;
         }
 #else
@@ -200,6 +170,11 @@ internal sealed class DirectHttp11HeaderPropagator
                 continue;
             }
 
+            if (values.Count > 1 && HasOwnSeparator(entry.OutboundName))
+            {
+                return false;
+            }
+
             Append(entry.OutboundPrefix, destination, ref length);
 
             for (var j = 0; j < values.Count; j++)
@@ -265,51 +240,51 @@ internal sealed class DirectHttp11HeaderPropagator
         return true;
     }
 
-    private static bool CollectDiscoveredHeaders(
-        System.Net.Http.Headers.HttpHeaders headers,
-        List<string> capturedNames,
-        HashSet<string> suppressedCapturedNames,
-        List<Entry> entries,
-        ref int discoveredInPass)
+    /// <summary>
+    /// Sends a canceled request through the handler in which only the lookup at
+    /// <paramref name="index"/> has a value. Returns the number of lookups, the captured name of
+    /// that lookup, and the name of the header that was added for it.
+    /// </summary>
+    private static (int LookupCount, string? CapturedName, string? OutboundName) Probe(
+        DelegatingHandler handler,
+        object values,
+        int index)
     {
-        foreach (var header in headers)
+        var probe = new ProbeHeaderDictionary(index);
+        var previousHeaders = Accessors.GetValuesHeaders(values);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:1/")
         {
-            string? token = null;
+            Content = new ByteArrayContent([])
+        };
+        request.Headers.TryAddWithoutValidation("Accept", ContentType.Json);
+        request.Content.Headers.TryAddWithoutValidation("Content-Type", ContentType.Json);
 
-            foreach (var v in header.Value)
-            {
-                token = v;
-                break;
-            }
-
-            if (token is null
-                || !token.StartsWith(ProbePrefix, StringComparison.Ordinal)
-                || !int.TryParse(token.AsSpan(ProbePrefix.Length), out var index)
-                || (uint)index >= (uint)capturedNames.Count)
-            {
-                continue;
-            }
-
-            var capturedName = capturedNames[index];
-            var outboundName = header.Key;
-
-            suppressedCapturedNames.Add(capturedName);
-            discoveredInPass++;
-
-            if (IsReservedRequestHeader(outboundName))
-            {
-                continue;
-            }
-
-            if (!IsValidHeaderName(outboundName))
-            {
-                return false;
-            }
-
-            entries.Add(new Entry(capturedName, outboundName, Encoding.ASCII.GetBytes($"{outboundName}: ")));
+        try
+        {
+            Accessors.SetValuesHeaders(values, probe);
+            _ = Accessors.InvokeSendAsync(handler, request, new CancellationToken(canceled: true));
+        }
+        finally
+        {
+            Accessors.SetValuesHeaders(values, previousHeaders);
         }
 
-        return true;
+        var outboundName = FindProbeValue(request.Headers)
+            ?? FindProbeValue(request.Content.Headers);
+        return (probe.LookupCount, probe.CapturedName, outboundName);
+    }
+
+    private static string? FindProbeValue(System.Net.Http.Headers.HttpHeaders headers)
+    {
+        foreach (var (name, value) in headers.NonValidated)
+        {
+            if (value.ToString() == ProbeValue)
+            {
+                return name;
+            }
+        }
+
+        return null;
     }
 
     private static bool HasEarlierMatch(
@@ -335,10 +310,18 @@ internal sealed class DirectHttp11HeaderPropagator
 
     private static bool IsReservedRequestHeader(string name)
         => name.Equals("Host", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Connection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Expect", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Accept", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Returns whether <see cref="HttpClient"/> joins the values of the header with something else
+    /// than a comma.
+    /// </summary>
+    private static bool HasOwnSeparator(string name)
+        => name.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsValidHeaderName(string name)
     {
@@ -366,21 +349,22 @@ internal sealed class DirectHttp11HeaderPropagator
     }
 
 #if NET10_0_OR_GREATER
-    private sealed class RecordingHeaderDictionary(HashSet<string> suppressed) : IDictionary<string, StringValues>
+    private sealed class ProbeHeaderDictionary(int index) : IDictionary<string, StringValues>
     {
-        public List<string> CapturedNames { get; } = [];
+        public int LookupCount { get; private set; }
+
+        public string? CapturedName { get; private set; }
 
         public bool TryGetValue(string key, out StringValues value)
         {
-            if (suppressed.Contains(key))
+            if (LookupCount++ != index)
             {
                 value = default;
                 return false;
             }
 
-            var index = CapturedNames.Count;
-            CapturedNames.Add(key);
-            value = $"{ProbePrefix}{index}";
+            CapturedName = key;
+            value = ProbeValue;
             return true;
         }
 

@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Text.Json;
@@ -40,6 +41,7 @@ public sealed partial class HttpSourceSchemaClient
             && context.HasExecutionDeadline
             && request.Variables.Length <= 1
             && !request.RequiresFileUpload
+            && (request.OperationType is OperationType.Query || !_directClient!.FollowsRedirects)
             ? ExecuteSingleDirectAsync(context, request, sink, cancellationToken)
             : ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
     }
@@ -69,13 +71,14 @@ public sealed partial class HttpSourceSchemaClient
             context.TrackTransport(node, _configuration.BaseAddress, outcome.RawContentType);
 
             if (_configuration.OnSourceSchemaResult is null
+                && document.Root.ValueKind is JsonValueKind.Object
                 && !document.Root.TryGetProperty(ErrorsProperty, out _)
                 && sink.TryOnSingleDocumentNoErrors(document))
             {
                 return;
             }
 
-            OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
+            OnSingleResult(context, node, sink, variables, document);
             return;
         }
 
@@ -110,13 +113,14 @@ public sealed partial class HttpSourceSchemaClient
                     .ConfigureAwait(false);
 
                 if (_configuration.OnSourceSchemaResult is null
+                    && document.Root.ValueKind is JsonValueKind.Object
                     && !document.Root.TryGetProperty(ErrorsProperty, out _)
                     && sink.TryOnSingleDocumentNoErrors(document))
                 {
                     return;
                 }
 
-                OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
+                OnSingleResult(context, node, sink, variables, document);
                 return;
             }
 
@@ -300,6 +304,28 @@ public sealed partial class HttpSourceSchemaClient
         catch
         {
             buffer?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Hands the only result of a request to <paramref name="sink"/> and disposes
+    /// <paramref name="document"/> when this fails.
+    /// </summary>
+    private void OnSingleResult(
+        OperationPlanContext context,
+        ExecutionNode node,
+        ISourceSchemaResultSink sink,
+        ImmutableArray<VariableValues> variables,
+        SourceResultDocument document)
+    {
+        try
+        {
+            OnResult(context, node, sink, requestIndex: 0, CreateSingleResult(variables, document));
+        }
+        catch
+        {
+            document.Dispose();
             throw;
         }
     }

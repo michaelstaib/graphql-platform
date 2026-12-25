@@ -430,16 +430,16 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
         await using var redirected = await executor.ExecuteAsync(
             document,
             TestContext.Current.CancellationToken);
-        await using var direct = await executor.ExecuteAsync(
+        await using var next = await executor.ExecuteAsync(
             document,
             TestContext.Current.CancellationToken);
 
         // assert
         var server = redirectedSource == "a" ? serverA : serverB;
-        Assert.Equal([true, false, true], server.CapturedRequests.Select(IsDirectRequest));
+        Assert.Equal([true, false, false], server.CapturedRequests.Select(IsDirectRequest));
         Assert.Single(
             server.CapturedRequests.Select(request => request.Split("\r\n\r\n")[1]).Distinct());
-        Assert.Equal(direct.ToJson(), redirected.ToJson());
+        Assert.Equal(next.ToJson(), redirected.ToJson());
         redirected.MatchInlineSnapshot(
             """
             {

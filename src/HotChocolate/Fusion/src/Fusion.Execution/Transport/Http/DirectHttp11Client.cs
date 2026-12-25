@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -37,6 +38,7 @@ internal sealed class DirectHttp11Client
         "Microsoft.Extensions.Http.LifetimeTrackingHttpMessageHandler";
     private const int DirectArenaReadThreshold = 4096;
     private const int MaxHeaderBytes = 64 * 1024;
+    private const int DefaultMaxResponseHeadersLength = 64;
 
     private const string JsonUtf8ContentType = $"{ContentType.Json}; charset=utf-8";
     private const string GraphQLUtf8ContentType = $"{ContentType.GraphQL}; charset=utf-8";
@@ -60,8 +62,7 @@ internal sealed class DirectHttp11Client
     private readonly byte[] _defaultHeaderPrefix;
     private readonly byte[] _batchingHeaderPrefix;
     private readonly bool _useCookies;
-    private readonly bool _allowAutoRedirect;
-    private bool _cookiesDirty;
+    private bool _requiresHttpClient;
 
     private DirectHttp11Client(
         DirectHttp11Pool pool,
@@ -78,8 +79,14 @@ internal sealed class DirectHttp11Client
         _defaultHeaderPrefix = defaultHeaderPrefix;
         _batchingHeaderPrefix = batchingHeaderPrefix;
         _useCookies = socketsHandler.UseCookies;
-        _allowAutoRedirect = socketsHandler.AllowAutoRedirect;
+        FollowsRedirects = socketsHandler.AllowAutoRedirect;
     }
+
+    /// <summary>
+    /// Gets whether redirects are followed. The caller then sends an operation that was redirected
+    /// a second time through <see cref="HttpClient"/>, so only queries may be executed.
+    /// </summary>
+    public bool FollowsRedirects { get; }
 
     public static DirectHttp11Client? TryCreate(
         HttpMessageHandler handler,
@@ -95,28 +102,24 @@ internal sealed class DirectHttp11Client
             return null;
         }
 
-        DirectHttp11HeaderPropagator? headerPropagator = null;
+        DelegatingHandler? propagationHandler = null;
         var current = handler;
 
         while (current is DelegatingHandler delegating)
         {
             var typeName = delegating.GetType().FullName;
 
-            if (typeName == LifetimeTrackingHandlerTypeName)
-            {
-                current = delegating.InnerHandler;
-                continue;
-            }
-
             if (typeName == DirectHttp11HeaderPropagator.HandlerTypeName
-                && headerPropagator is null
-                && DirectHttp11HeaderPropagator.TryCreate(delegating, out headerPropagator))
+                && propagationHandler is null)
             {
-                current = delegating.InnerHandler;
-                continue;
+                propagationHandler = delegating;
+            }
+            else if (typeName != LifetimeTrackingHandlerTypeName)
+            {
+                return null;
             }
 
-            return null;
+            current = delegating.InnerHandler;
         }
 
         if (current is not SocketsHttpHandler socketsHandler)
@@ -125,6 +128,14 @@ internal sealed class DirectHttp11Client
         }
 
         if (!IsSupportedSocketsHandler(socketsHandler, baseAddress))
+        {
+            return null;
+        }
+
+        DirectHttp11HeaderPropagator? headerPropagator = null;
+
+        if (propagationHandler is not null
+            && !DirectHttp11HeaderPropagator.TryCreate(propagationHandler, out headerPropagator))
         {
             return null;
         }
@@ -206,14 +217,8 @@ internal sealed class DirectHttp11Client
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _cookiesDirty) || Activity.Current is not null)
+        if (RequiresHttpClient() || Activity.Current is not null)
         {
-            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
-        }
-
-        if (_useCookies && _socketsHandler.CookieContainer.Count > 0)
-        {
-            Volatile.Write(ref _cookiesDirty, true);
             return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
@@ -278,6 +283,26 @@ internal sealed class DirectHttp11Client
                 arena,
                 shape,
                 cancellationToken);
+    }
+
+    /// <summary>
+    /// Returns whether a call was redirected or the handler has cookies. Both leave all further
+    /// calls to <see cref="HttpClient"/>.
+    /// </summary>
+    private bool RequiresHttpClient()
+    {
+        if (Volatile.Read(ref _requiresHttpClient))
+        {
+            return true;
+        }
+
+        if (!_useCookies || _socketsHandler.CookieContainer.Count == 0)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _requiresHttpClient, true);
+        return true;
     }
 
     /// <summary>
@@ -347,6 +372,18 @@ internal sealed class DirectHttp11Client
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
+        // Another call can have changed the result since this one asked for the connection.
+        if (RequiresHttpClient())
+        {
+            if (sendBuffer is not null)
+            {
+                DirectHttp11SendBuffer.Return(sendBuffer);
+            }
+
+            _pool.Discard(conn);
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
+        }
+
         try
         {
             sendBuffer ??= TryWriteHeaders(batch, ref headers);
@@ -550,12 +587,10 @@ internal sealed class DirectHttp11Client
             while (true)
             {
                 parsedHeaders = ParseResponseHeaders(
-                    recvBuf.AsSpan(headerStart, headerBlockEnd - headerStart),
-                    _useCookies ? _socketsHandler.CookieContainer : null,
-                    _baseAddress,
-                    ref _cookiesDirty);
+                    conn!,
+                    recvBuf.AsSpan(headerStart, headerBlockEnd - headerStart));
 
-                if (parsedHeaders.StatusCode is >= 100 and < 200 and not 101)
+                if (IsInterimStatusCode(parsedHeaders.StatusCode))
                 {
                     headerStart = headerBlockEnd;
 
@@ -590,13 +625,18 @@ internal sealed class DirectHttp11Client
                 break;
             }
 
-            // Redirect responses have not executed at the target GraphQL endpoint yet, so fall back
-            // to HttpClient to follow redirects when AutoRedirect is enabled.
-            if (_allowAutoRedirect
-                && parsedHeaders.StatusCode is 301 or 302 or 303 or 307 or 308)
+            // HttpClient sends the redirected query again and gets all further calls.
+            if (FollowsRedirects
+                && parsedHeaders.StatusCode is 300 or 301 or 302 or 303 or 307 or 308)
             {
+                Volatile.Write(ref _requiresHttpClient, true);
                 return DirectHttp11Outcome.Fallback;
             }
+
+            // An answer without a body has already ended, also when it is rejected below.
+            keepAlive = parsedHeaders.KeepAlive
+                && parsedHeaders.StatusCode is 204 or 304
+                && bufferedEnd == headerBlockEnd;
 
             if (parsedHeaders.MediaKind == MediaKind.None)
             {
@@ -725,13 +765,14 @@ internal sealed class DirectHttp11Client
         int buffered)
     {
         var timeout = _socketsHandler.ResponseDrainTimeout;
+        var maxLength = _socketsHandler.MaxResponseDrainSize;
         var recvBuf = conn.RecvBuffer;
         bool? canReuse = null;
         var isLimited = false;
 
         try
         {
-            while (canReuse is null && buffered < recvBuf.Length)
+            while (canReuse is null && buffered < recvBuf.Length && buffered < maxLength)
             {
                 var receive = conn.Socket.ReceiveAsync(
                     recvBuf.AsMemory(buffered),
@@ -1158,6 +1199,10 @@ internal sealed class DirectHttp11Client
         }
     }
 
+    /// <summary>
+    /// Reads a UTF-8 body that has neither a declared length nor chunks until its root JSON value or
+    /// the connection ends.
+    /// </summary>
     private static async ValueTask<SourceResultDocument> ReadUntilEofIntoArenaAsync(
         DirectHttp11Connection conn,
         int bodyStart,
@@ -1172,23 +1217,27 @@ internal sealed class DirectHttp11Client
         var chunkSize = SourceResultDocument.GetDataChunkSize(0);
         var current = chunks[0] = arena.Rent(chunkSize);
         var position = 0;
+        var scanner = default(JsonRootEndScanner);
+        var rootEnded = false;
+        var received = recvBuf.AsMemory(bodyStart, bufferedEnd - bodyStart);
 
-        var initialBuffered = bufferedEnd - bodyStart;
-
-        if (initialBuffered > 0)
+        while (true)
         {
+            ScanRootEnd(ref scanner, ref rootEnded, received.Span);
             AppendSpanToArena(
-                recvBuf.AsSpan(bodyStart, initialBuffered),
+                received.Span,
                 arena,
                 ref chunks,
                 ref chunkIndex,
                 ref chunkSize,
                 ref current,
                 ref position);
-        }
 
-        while (true)
-        {
+            if (rootEnded)
+            {
+                break;
+            }
+
             var n = await conn.Socket
                 .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
                 .ConfigureAwait(false);
@@ -1198,14 +1247,7 @@ internal sealed class DirectHttp11Client
                 break;
             }
 
-            AppendSpanToArena(
-                recvBuf.AsSpan(0, n),
-                arena,
-                ref chunks,
-                ref chunkIndex,
-                ref chunkSize,
-                ref current,
-                ref position);
+            received = recvBuf.AsMemory(0, n);
         }
 
         return SourceResultDocument.ParseFilled(arena, chunks, chunkIndex + 1, position, shape);
@@ -1616,11 +1658,9 @@ internal sealed class DirectHttp11Client
         destination.Write("\""u8);
     }
 
-    private static ResponseHeaders ParseResponseHeaders(
-        ReadOnlySpan<byte> headerBlock,
-        CookieContainer? cookieContainer,
-        Uri baseAddress,
-        ref bool cookiesDirty)
+    private ResponseHeaders ParseResponseHeaders(
+        DirectHttp11Connection conn,
+        ReadOnlySpan<byte> headerBlock)
     {
         var firstCrLf = headerBlock.IndexOf(CrLf);
 
@@ -1659,6 +1699,7 @@ internal sealed class DirectHttp11Client
 
         var statusCode = (hundreds * 100) + (tens * 10) + ones;
         var keepAlive = isHttp11;
+        var canReuse = true;
         var hasContentLength = false;
         long contentLength = 0;
         var isChunked = false;
@@ -1690,6 +1731,13 @@ internal sealed class DirectHttp11Client
                 break;
             }
 
+            if (line[0] is (byte)' ' or (byte)'\t')
+            {
+                // A folded line can belong to a field that ends the use of the connection.
+                canReuse = false;
+                continue;
+            }
+
             var colon = line.IndexOf((byte)':');
 
             if (colon <= 0)
@@ -1710,7 +1758,7 @@ internal sealed class DirectHttp11Client
                 case 10 when IsHeaderName(name, "Connection"u8):
                     if (ContainsIgnoreCaseAscii(value, "close"u8))
                     {
-                        keepAlive = false;
+                        canReuse = false;
                     }
                     else if (!isHttp11 && ContainsIgnoreCaseAscii(value, "keep-alive"u8))
                     {
@@ -1719,9 +1767,14 @@ internal sealed class DirectHttp11Client
 
                     break;
 
-                case 10 when cookieContainer is not null && IsHeaderName(name, "Set-Cookie"u8):
-                    cookieContainer.SetCookies(baseAddress, Encoding.Latin1.GetString(value));
-                    Volatile.Write(ref cookiesDirty, true);
+                case 10 when _useCookies
+                    && !IsInterimStatusCode(statusCode)
+                    && IsHeaderName(name, "Set-Cookie"u8):
+                    SetCookies(value);
+                    break;
+
+                case 10 when IsHeaderName(name, "Keep-Alive"u8):
+                    canReuse &= ApplyKeepAlive(conn, value);
                     break;
 
                 case 12 when IsHeaderName(name, "Content-Type"u8):
@@ -1752,8 +1805,14 @@ internal sealed class DirectHttp11Client
             }
         }
 
-        // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length.
-        if (isChunked)
+        // RFC 9112 §6.3: 204 and 304 have no body. Transfer-Encoding overrides Content-Length.
+        if (statusCode is 204 or 304)
+        {
+            isChunked = false;
+            hasContentLength = true;
+            contentLength = 0;
+        }
+        else if (isChunked)
         {
             hasContentLength = false;
             contentLength = 0;
@@ -1761,7 +1820,7 @@ internal sealed class DirectHttp11Client
 
         return new ResponseHeaders(
             statusCode,
-            keepAlive,
+            keepAlive && canReuse,
             hasContentLength,
             contentLength,
             isChunked,
@@ -1769,6 +1828,70 @@ internal sealed class DirectHttp11Client
             isUtf8,
             charset,
             rawContentType);
+    }
+
+    /// <summary>
+    /// Limits how long the connection can be idle to one second less than the timeout of a
+    /// Keep-Alive header, but never extends an earlier limit. Returns <see langword="false"/> when
+    /// the header does not allow another request.
+    /// </summary>
+    private static bool ApplyKeepAlive(DirectHttp11Connection conn, ReadOnlySpan<byte> value)
+    {
+        var canReuse = true;
+
+        foreach (var range in value.Split((byte)','))
+        {
+            var parameter = value[range];
+            var separator = parameter.IndexOf((byte)'=');
+
+            if (separator < 0)
+            {
+                continue;
+            }
+
+            var name = TrimAsciiWhiteSpace(parameter[..separator]);
+            var argument = TrimAsciiWhiteSpace(parameter[(separator + 1)..]);
+
+            if (EqualsIgnoreCaseAscii(name, "max"u8))
+            {
+                canReuse &= !argument.SequenceEqual("0"u8);
+            }
+            else if (EqualsIgnoreCaseAscii(name, "timeout"u8)
+                && int.TryParse(
+                    argument,
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var seconds))
+            {
+                if (seconds > 1)
+                {
+                    conn.KeepAliveTicks = Math.Min(
+                        conn.KeepAliveTicks,
+                        (seconds - 1) * Stopwatch.Frequency);
+                }
+                else
+                {
+                    canReuse = false;
+                }
+            }
+        }
+
+        return canReuse;
+    }
+
+    private void SetCookies(ReadOnlySpan<byte> value)
+    {
+        try
+        {
+            _socketsHandler.CookieContainer.SetCookies(
+                _baseAddress,
+                Encoding.Latin1.GetString(value));
+            Volatile.Write(ref _requiresHttpClient, true);
+        }
+        catch (CookieException)
+        {
+            // An invalid header is ignored.
+        }
     }
 
     private static bool TryParseContentLength(ReadOnlySpan<byte> value, out long contentLength)
@@ -1900,32 +2023,53 @@ internal sealed class DirectHttp11Client
             || handler.Credentials is not null
             || handler.PreAuthenticate
             || handler.RequestHeaderEncodingSelector is not null
-            || handler.ResponseHeaderEncodingSelector is not null)
+            || handler.ResponseHeaderEncodingSelector is not null
+            || handler.PooledConnectionLifetime == TimeSpan.Zero
+            || handler.PooledConnectionIdleTimeout == TimeSpan.Zero
+            || handler.MaxResponseHeadersLength != DefaultMaxResponseHeadersLength)
         {
             return false;
         }
+
+#if NET11_0_OR_GREATER
+#pragma warning disable SYSLIB5008 // The callback is experimental.
+        if (handler.ShouldEvictConnection is not null)
+#pragma warning restore SYSLIB5008
+        {
+            return false;
+        }
+#endif
 
         if (handler.UseCookies && handler.CookieContainer.Count > 0)
         {
             return false;
         }
 
-        if (handler.UseProxy)
+        return !handler.UseProxy
+            || IsBypassed(handler.Proxy ?? HttpClient.DefaultProxy, baseAddress);
+    }
+
+    /// <summary>
+    /// Returns whether requests to <paramref name="baseAddress"/> do not use the proxy. A proxy
+    /// that is not part of .NET's HTTP client is not asked and returns <see langword="false"/>.
+    /// </summary>
+    private static bool IsBypassed(IWebProxy proxy, Uri baseAddress)
+    {
+        if (proxy.GetType().Assembly != typeof(HttpClient).Assembly)
         {
-            var proxy = handler.Proxy ?? HttpClient.DefaultProxy;
-
-            if (proxy?.IsBypassed(baseAddress) is false)
-            {
-                var proxyUri = proxy.GetProxy(baseAddress);
-
-                if (proxyUri is not null && proxyUri != baseAddress)
-                {
-                    return false;
-                }
-            }
+            return false;
         }
 
-        return true;
+        try
+        {
+            return proxy.IsBypassed(baseAddress)
+                || proxy.GetProxy(baseAddress) is not { } proxyUri
+                || proxyUri == baseAddress;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static byte[] BuildRequestHeaderPrefix(
@@ -1964,6 +2108,9 @@ internal sealed class DirectHttp11Client
             throw Execution.ThrowHelper.ResponseStatusCodeNotSuccessful(statusCode);
         }
     }
+
+    private static bool IsInterimStatusCode(int statusCode)
+        => statusCode is >= 100 and < 200 and not 101;
 
     private static int FindHeaderTerminator(ReadOnlySpan<byte> span)
         => span.IndexOf(HeaderTerminator);

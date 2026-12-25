@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.Execution;
+using HotChocolate.Fusion.Execution.Clients;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Nodes;
@@ -124,6 +125,53 @@ public sealed class OperationBatchExecutionNodeTests : FusionTestBase
         Assert.Equal(expectedLookups, string.Join(", ", lookups.Order(StringComparer.Ordinal)));
     }
 
+    [Fact]
+    public async Task ExecuteAsync_Should_DisposeResult_When_AnswerOfMergedLookupIsNotAnObject()
+    {
+        // arrange
+        // Both lookups deliver the same product, so the merged product lookup has one variable set.
+        var lookupResults = new List<SourceSchemaResult>();
+        var services = new ServiceCollection();
+        services
+            .AddHttpClient("a")
+            .ConfigurePrimaryHttpMessageHandler(() => new RawAnswerHandler(
+                body => body.Contains("productById", StringComparison.Ordinal)
+                    ? "[]"
+                    : """{"data":{"brands":[{"id":"1"}],"stores":[{"id":"1"}]}}"""));
+        services
+            .AddHttpClient("b")
+            .ConfigurePrimaryHttpMessageHandler(() => new AnswerHandler(
+                operation => operation.Contains("storeById", StringComparison.Ordinal)
+                    ? """{"storeById":{"featured":{"id":"1"}}}"""
+                    : """{"brandById":{"featured":{"id":"1"}}}"""));
+        services
+            .AddGraphQLGateway()
+            .AddInMemoryConfiguration(
+                ComposeSchemaDocument(defaultListSize: 1, Catalog, Relations))
+            .AddHttpClientConfiguration(
+                "a",
+                new Uri("http://localhost:5000/a"),
+                onSourceSchemaResult: (_, node, lookupResult) =>
+                {
+                    if (node is OperationBatchExecutionNode batchNode
+                        && batchNode.Operations.Length == 1)
+                    {
+                        lookupResults.Add(lookupResult);
+                    }
+                })
+            .AddHttpClientConfiguration("b", new Uri("http://localhost:5000/b"));
+        var executor = await services.BuildGatewayAsync(TestContext.Current.CancellationToken);
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            "{ brands { featured { name } } stores { featured { name } } }",
+            TestContext.Current.CancellationToken);
+
+        // assert
+        var disposed = Assert.Single(lookupResults);
+        Assert.IsType<ObjectDisposedException>(Record.Exception(() => disposed.Data));
+    }
+
     private static string AnswerCatalog(string operation, List<string> lookups)
     {
         if (operation.Contains("productById", StringComparison.Ordinal))
@@ -159,6 +207,24 @@ public sealed class OperationBatchExecutionNodeTests : FusionTestBase
             {
                 context.TrackSkippedDefinition(batchNode, operation);
             }
+        }
+    }
+
+    /// <summary>
+    /// Answers a request with the JSON that <paramref name="getAnswer"/> returns for its body.
+    /// </summary>
+    private sealed class RawAnswerHandler(Func<string, string> getAnswer) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(getAnswer(body), Encoding.UTF8, "application/json")
+            };
         }
     }
 

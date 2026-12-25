@@ -16,17 +16,6 @@ internal static class AliasBatchResponseSplitter
     private static ReadOnlySpan<byte> PathProperty => "path"u8;
 
     /// <summary>
-    /// Splits <paramref name="document"/> into one result per item of the batched request. The
-    /// results share the document, which is freed once the last of them is disposed.
-    /// </summary>
-    /// <param name="document">The response document of the batched request.</param>
-    /// <param name="items">The items of the batched request.</param>
-    /// <param name="results">
-    /// The buffer that receives one result per item. It must hold at least as many entries as
-    /// there are items.
-    /// </param>
-    /// <returns>How the response relates to the items of the request.</returns>
-    /// <summary>
     /// Attempts to split an error-free response document directly into <paramref name="results"/>
     /// without allocating <see cref="SourceSchemaResult"/> wrappers or a ref-counted owner.
     /// Returns <c>false</c> when the response carries errors or does not have a valid data object,
@@ -37,8 +26,9 @@ internal static class AliasBatchResponseSplitter
         ReadOnlySpan<AliasBatchItem> items,
         AliasBatchMergeItem[] results)
     {
-        if (document.Root.TryGetProperty(ErrorsProperty, out var errors)
-            && errors.ValueKind is JsonValueKind.Array)
+        if (document.Root.ValueKind is not JsonValueKind.Object
+            || (document.Root.TryGetProperty(ErrorsProperty, out var errors)
+                && errors.ValueKind is JsonValueKind.Array))
         {
             return false;
         }
@@ -69,6 +59,17 @@ internal static class AliasBatchResponseSplitter
         return true;
     }
 
+    /// <summary>
+    /// Splits <paramref name="document"/> into one result per item of the batched request. The
+    /// results share the document, which is freed once the last of them is disposed.
+    /// </summary>
+    /// <param name="document">The response document of the batched request.</param>
+    /// <param name="items">The items of the batched request.</param>
+    /// <param name="results">
+    /// The buffer that receives one result per item. It must hold at least as many entries as
+    /// there are items.
+    /// </param>
+    /// <returns>How the response relates to the items of the request.</returns>
     public static AliasBatchSplitStatus TrySplit(
         SourceResultDocument document,
         ReadOnlySpan<AliasBatchItem> items,

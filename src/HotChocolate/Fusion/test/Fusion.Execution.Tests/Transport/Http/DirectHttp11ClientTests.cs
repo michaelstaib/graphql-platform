@@ -1,6 +1,8 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -154,6 +156,93 @@ public sealed class DirectHttp11ClientTests
 
         // assert
         Assert.Equal(CreateRequest(17, """{"query":"{ a }"}""", expectedHeaders), request);
+    }
+
+    // X-A and X-B are both sent as X-R, and X-B is also sent as X-S.
+    [Theory]
+    [InlineData(new[] { "a" }, null, "X-R: a")]
+    [InlineData(null, new[] { "b" }, "X-R: b|X-S: b")]
+    [InlineData(new[] { "a" }, new[] { "b" }, "X-R: a|X-S: b")]
+    [InlineData(new[] { "a", "c" }, new[] { "b", "d" }, "X-R: a, c|X-S: b, d")]
+    public async Task TryExecuteSingleAsync_Should_SendHeadersOfHttpClient_When_EntriesShareNames(
+        string[]? first,
+        string[]? second,
+        string expectedHeaders)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var headers = new Dictionary<string, StringValues>();
+
+        if (first is not null)
+        {
+            headers["X-A"] = first;
+        }
+
+        if (second is not null)
+        {
+            headers["X-B"] = second;
+        }
+
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var sockets = new SocketsHttpHandler();
+        var propagation = new HeaderPropagationValues { Headers = headers };
+        using var handler = CreatePropagationHandler(
+            sockets,
+            propagation,
+            ("X-A", "X-R"),
+            ("X-B", "X-R"),
+            ("X-B", "X-S"));
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, sockets));
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var arena = new MemoryArena();
+
+        // act
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        using var content = new StringContent("{}");
+        using var response = await httpClient.PostAsync(server.Uri, content, ct);
+
+        // assert
+        var sentHeaders = server.CapturedRequests.Select(
+            static request => string.Join(
+                '|',
+                request
+                    .Split("\r\n")
+                    .Where(line => line.StartsWith("X-", StringComparison.Ordinal))));
+        Assert.Equal([expectedHeaders, expectedHeaders], sentHeaders);
+    }
+
+    [Theory]
+    [InlineData("Cookie")]
+    [InlineData("User-Agent")]
+    public async Task TryExecuteSingleAsync_Should_ReturnFallbackUnsent_When_HeaderHasOwnSeparator(
+        string outboundName)
+    {
+        // arrange
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var sockets = new SocketsHttpHandler();
+        string[] values = ["a", "b"];
+        var propagation = new HeaderPropagationValues
+        {
+            Headers = new Dictionary<string, StringValues> { ["X-A"] = values }
+        };
+        using var handler = CreatePropagationHandler(sockets, propagation, ("X-A", outboundName));
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, sockets));
+        using var arena = new MemoryArena();
+
+        // act
+        var outcome = await client.TryExecuteSingleAsync(
+            "{ a }"u8.ToArray(),
+            VariableValues.Empty,
+            onError: null,
+            arena,
+            shape: null,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.False(outcome.Handled);
+        Assert.Equal(0, server.AcceptedConnections);
     }
 
     [Fact]
@@ -735,6 +824,95 @@ public sealed class DirectHttp11ClientTests
     }
 
     [Fact]
+    public async Task TryExecuteSingleAsync_Should_ReturnFallback_When_CookieIsSetWhileWaiting()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        using var allowAnswer = new ManualResetEventSlim(false);
+        await using var server = new LoopbackHttpServer((stream, request) =>
+        {
+            if (!request.Contains("{ a }", StringComparison.Ordinal))
+            {
+                return LoopbackHttpServer.WriteJsonResponse(stream, Answer);
+            }
+
+            allowAnswer.Wait(TimeSpan.FromSeconds(5));
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\n"
+                    + "Set-Cookie: a=b\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + $"Content-Length: 16\r\n\r\n{Answer}"));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena1 = new MemoryArena();
+        using var arena2 = new MemoryArena();
+
+        // act
+        var first = ExecuteAsync(client, "{ a }", arena1, ct);
+        var waiting = client
+            .TryExecuteSingleAsync(
+                "{ b }"u8.ToArray(),
+                VariableValues.Empty,
+                onError: null,
+                arena2,
+                shape: null,
+                ct)
+            .AsTask();
+        allowAnswer.Set();
+        var answer = await first;
+        var outcome = await waiting.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        // assert
+        answer.MatchInlineSnapshot(Answer);
+        Assert.False(outcome.Handled);
+        Assert.Single(server.CapturedRequests);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_ReturnFallback_When_HttpClientGetsCookieWhileWaiting()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = CreateServerWithFirstResponse(
+            "HTTP/1.1 200 OK\r\n"
+            + "Set-Cookie: a=b\r\n"
+            + "Content-Type: application/json\r\n"
+            + $"Content-Length: 16\r\n\r\n{Answer}");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var arena = new MemoryArena();
+        var held = await pool.AcquireAsync(ct);
+
+        // act
+        var waiting = client
+            .TryExecuteSingleAsync(
+                "{ a }"u8.ToArray(),
+                VariableValues.Empty,
+                onError: null,
+                arena,
+                shape: null,
+                ct)
+            .AsTask();
+        using var content = new StringContent("{}");
+        using var response = await httpClient.PostAsync(server.Uri, content, ct);
+        pool.Discard(held);
+        var outcome = await waiting.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        // assert
+        Assert.False(outcome.Handled);
+        Assert.Single(server.CapturedRequests);
+        Assert.Equal("a=b", handler.CookieContainer.GetCookieHeader(server.Uri));
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
     public async Task TryExecuteSingleAsync_Should_SendCurrentHeaders_When_HeadersChangeWhileWaiting()
     {
         // arrange
@@ -979,6 +1157,77 @@ public sealed class DirectHttp11ClientTests
         Assert.Equal("The JSON input ends unexpectedly at byte position 0.", exception.Message);
     }
 
+    [Theory]
+    [InlineData("204 No Content", "")]
+    [InlineData("204 No Content", "Content-Length: 5\r\n")]
+    [InlineData("204 No Content", "Transfer-Encoding: chunked\r\n")]
+    [InlineData("304 Not Modified", "")]
+    public async Task TryExecuteSingleAsync_Should_FailAtOnce_When_StatusHasNoBody(
+        string status,
+        string headers)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = CreateServerWithFirstResponse(
+            $"HTTP/1.1 {status}\r\n"
+            + "Content-Type: application/graphql-response+json\r\n"
+            + $"{headers}\r\n");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        // act
+        var exception = await Assert.ThrowsAnyAsync<JsonException>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal("The JSON input ends unexpectedly at byte position 0.", exception.Message);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(1, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Theory]
+    [InlineData(
+        "204 No Content",
+        "",
+        "Received a successful response with an unexpected content type.")]
+    [InlineData(
+        "204 No Content",
+        "Content-Type: application/json; charset=utf-16\r\n",
+        "The JSON input ends unexpectedly at byte position 0.")]
+    [InlineData(
+        "304 Not Modified",
+        "Content-Type: application/json\r\n",
+        "Response status code does not indicate success: 304.")]
+    public async Task TryExecuteSingleAsync_Should_ReuseConnection_When_AnswerWithoutBodyIsRejected(
+        string status,
+        string contentTypeHeader,
+        string expectedMessage)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = CreateServerWithFirstResponse(
+            $"HTTP/1.1 {status}\r\n{contentTypeHeader}\r\n");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        // act
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal(expectedMessage, exception.Message);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(1, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
     // A length that was not ignored would end the answer too early or too late.
     [Theory]
     [InlineData("")]
@@ -1014,16 +1263,66 @@ public sealed class DirectHttp11ClientTests
     }
 
     [Theory]
-    [InlineData("Connection: close")]
-    [InlineData("connection:close")]
-    [InlineData("CONNECTION: CLOSE")]
+    [InlineData(Answer + "\n", "")]
+    [InlineData("{\"data\"", ":{\"a\":1}}\n")]
+    public async Task TryExecuteSingleAsync_Should_ReturnAnswer_When_ConnectionStaysOpenBehindIt(
+        string firstPart,
+        string secondPart)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        using var allowEnd = new ManualResetEventSlim(false);
+        using var hasFirstPart = new ManualResetEventSlim(false);
+        var isEnding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\n"
+                    + $"Content-Type: application/json\r\n\r\n{firstPart}"));
+
+            if (secondPart.Length > 0)
+            {
+                hasFirstPart.Wait(TimeSpan.FromSeconds(5));
+                stream.Write(Encoding.ASCII.GetBytes(secondPart));
+            }
+
+            allowEnd.Wait(TimeSpan.FromSeconds(5));
+            isEnding.TrySetResult();
+            return false;
+        });
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, handler));
+        using var memory = new MemoryArena();
+        var arena = new SignalingArena(memory, hasFirstPart);
+
+        // act
+        var first = await ExecuteAsync(client, "{ a }", arena, ct);
+        var returnedBeforeEnd = !isEnding.Task.IsCompleted;
+        allowEnd.Set();
+        var second = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.True(returnedBeforeEnd);
+        new[] { first, second }.MatchInlineSnapshots([Answer, Answer]);
+        Assert.Equal(2, server.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData("1.1", "Connection: close")]
+    [InlineData("1.1", "connection:close")]
+    [InlineData("1.1", "CONNECTION: CLOSE")]
+    [InlineData("1.1", "Connection: keep-alive,\r\n close")]
+    [InlineData("1.1", "Keep-Alive: timeout=5,\r\n\tmax=0")]
+    [InlineData("1.0", "Connection: close\r\nConnection: keep-alive")]
     public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_ServerEndsConnection(
+        string version,
         string header)
     {
         // arrange
         var ct = TestContext.Current.CancellationToken;
         await using var server = CreateServerWithFirstResponse(
-            $"HTTP/1.1 200 OK\r\n{header}\r\n"
+            $"HTTP/{version} 200 OK\r\n{header}\r\n"
             + "Content-Type: application/json\r\n"
             + $"Content-Length: 16\r\n\r\n{Answer}");
         using var handler = new SocketsHttpHandler();
@@ -1036,6 +1335,123 @@ public sealed class DirectHttp11ClientTests
 
         // assert
         new[] { first, second }.MatchInlineSnapshots([Answer, Answer]);
+        Assert.Equal(2, server.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData("Connection: keep-alive,\r\n close")]
+    [InlineData("Keep-Alive: timeout=5,\r\n\tmax=0")]
+    public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_AnswerWithoutBodyHasFoldedHeader(
+        string header)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = CreateServerWithFirstResponse(
+            $"HTTP/1.1 204 No Content\r\n{header}\r\n\r\n");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, handler));
+        using var arena = new MemoryArena();
+
+        // act
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal(
+            "Received a successful response with an unexpected content type.",
+            exception.Message);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(2, server.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData("1.1", "timeout=0", 2)]
+    [InlineData("1.1", "timeout=1", 2)]
+    [InlineData("1.1", "max=0", 2)]
+    [InlineData("1.1", "timeout=5, max=0", 2)]
+    [InlineData("1.1", "Timeout = 1 , MAX = 9", 2)]
+    [InlineData("1.0", "timeout=1", 2)]
+    [InlineData("1.1", "timeout=5, max=9", 1)]
+    [InlineData("1.1", "timeout=x", 1)]
+    [InlineData("1.1", "timeout", 1)]
+    public async Task TryExecuteSingleAsync_Should_ReuseConnectionLikeHttpClient_When_AnswerHasKeepAlive(
+        string version,
+        string keepAlive,
+        int expectedConnections)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    $"HTTP/{version} 200 OK\r\n"
+                    + $"Keep-Alive: {keepAlive}\r\n"
+                    + "Connection: keep-alive\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + $"Content-Length: 16\r\n\r\n{Answer}"));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, handler));
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var arena = new MemoryArena();
+
+        // act
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        var directConnections = server.AcceptedConnections;
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var content = new StringContent("{}");
+            using var response = await httpClient.PostAsync(server.Uri, content, ct);
+        }
+
+        // assert
+        Assert.Equal(expectedConnections, directConnections);
+        Assert.Equal(expectedConnections, server.AcceptedConnections - directConnections);
+    }
+
+    // The first answer has a timeout of 5 seconds, which the second one does not extend.
+    [Theory]
+    [InlineData("HTTP/1.1 200 OK\r\n")]
+    [InlineData("HTTP/1.1 103 Early Hints\r\nKeep-Alive: timeout=60\r\n\r\nHTTP/1.1 200 OK\r\n")]
+    [InlineData("HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5, note=\"a,timeout=60,b\"\r\n")]
+    [InlineData("HTTP/1.1 200 OK\r\nKeep-Alive: timeout=60, =\r\n")]
+    public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_KeepAliveTimeoutIsNear(
+        string secondResponseStart)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var requestCount = 0;
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            var responseStart = Interlocked.Increment(ref requestCount) == 1
+                ? "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\n"
+                : secondResponseStart;
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    responseStart
+                    + "Content-Type: application/json\r\n"
+                    + $"Content-Length: 16\r\n\r\n{Answer}"));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler();
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        // act
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        var connectionsBeforeIdle = server.AcceptedConnections;
+        GetIdleConnections(pool)[0]!.LastUsedAt -= 4 * Stopwatch.Frequency;
+        await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal(1, connectionsBeforeIdle);
         Assert.Equal(2, server.AcceptedConnections);
     }
 
@@ -1069,6 +1485,41 @@ public sealed class DirectHttp11ClientTests
         first.MatchInlineSnapshot(Answer);
         Assert.False(next.Handled);
         Assert.Equal("a=b", handler.CookieContainer.GetCookieHeader(server.Uri));
+    }
+
+    [Theory]
+    [InlineData("HTTP/1.1 103 Early Hints\r\nSet-Cookie: a=b\r\n\r\nHTTP/1.1 200 OK\r\n")]
+    [InlineData("HTTP/1.1 200 OK\r\nSet-Cookie: a=b; domain=example.com\r\n")]
+    public async Task TryExecuteSingleAsync_Should_IgnoreCookie_When_HttpClientIgnoresIt(
+        string responseStart)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    responseStart
+                    + "Content-Type: application/json\r\n"
+                    + $"Content-Length: 16\r\n\r\n{Answer}"));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler();
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, handler));
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var arena = new MemoryArena();
+
+        // act
+        var first = await ExecuteAsync(client, "{ a }", arena, ct);
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+        var directCookieCount = handler.CookieContainer.Count;
+        using var content = new StringContent("{}");
+        using var response = await httpClient.PostAsync(server.Uri, content, ct);
+
+        // assert
+        new[] { first, next }.MatchInlineSnapshots([Answer, Answer]);
+        Assert.Equal(0, directCookieCount);
+        Assert.Equal(0, handler.CookieContainer.Count);
     }
 
     [Fact]
@@ -1915,13 +2366,89 @@ public sealed class DirectHttp11ClientTests
     }
 
     [Fact]
-    public async Task TryExecuteSingleAsync_Should_ReturnFallback_When_ServerRespondsWithRedirect()
+    public async Task AcquireAsync_Should_ReplaceConnection_When_WaiterGetsExpiredConnection()
+    {
+        // arrange
+        // The idle time is over before the waiting call continues on another thread.
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((_, _) => false);
+        using var handler = new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = 1,
+            PooledConnectionIdleTimeout = TimeSpan.FromTicks(1)
+        };
+        var pool = CreatePool(server.Uri, handler);
+        var expired = await pool.AcquireAsync(ct);
+        var waiter = pool.AcquireAsync(ct).AsTask();
+
+        // act
+        pool.Return(expired);
+        var connection = await waiter.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // assert
+        Assert.NotSame(expired, connection);
+        pool.Discard(connection);
+    }
+
+    [Fact]
+    public async Task HandOver_Should_KeepIdleTime_When_WaitingCallIsCanceled()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((_, _) => false);
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var expired = await pool.AcquireAsync(ct);
+        expired.KeepAliveTicks = Stopwatch.Frequency;
+        expired.LastUsedAt -= 2 * Stopwatch.Frequency;
+        var canceled = new TaskCompletionSource<DirectHttp11Connection?>();
+        canceled.SetCanceled(ct);
+
+        // act
+        HandOver(pool, expired, canceled);
+        var connection = await pool.AcquireAsync(ct);
+
+        // assert
+        Assert.NotSame(expired, connection);
+        pool.Discard(connection);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_Should_RemoveCanceledCalls_When_AnotherCallWaits()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((_, _) => false);
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var held = await pool.AcquireAsync(ct);
+
+        // act
+        for (var i = 0; i < 3; i++)
+        {
+            using var cts = new CancellationTokenSource();
+            var waiter = pool.AcquireAsync(cts.Token).AsTask();
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+        }
+
+        // assert
+        Assert.Single(GetWaiters(pool)!);
+        pool.Discard(held);
+    }
+
+    [Theory]
+    [InlineData("300 Multiple Choices", "Location: /graphql-v2\r\n")]
+    [InlineData("307 Temporary Redirect", "Location: /graphql-v2\r\n")]
+    [InlineData("307 Temporary Redirect", "")]
+    public async Task TryExecuteSingleAsync_Should_ReturnFallback_When_ServerRespondsWithRedirect(
+        string status,
+        string locationHeader)
     {
         // arrange
         var ct = TestContext.Current.CancellationToken;
         await using var server = CreateServerWithFirstResponse(
-            "HTTP/1.1 307 Temporary Redirect\r\n"
-            + "Location: /graphql-v2\r\n"
+            $"HTTP/1.1 {status}\r\n{locationHeader}"
             + "Content-Length: 0\r\n"
             + "\r\n");
         using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
@@ -1937,12 +2464,19 @@ public sealed class DirectHttp11ClientTests
             arena,
             null,
             ct);
-        var next = await ExecuteAsync(client, "{ x }", arena, ct);
+        var next = await client.TryExecuteSingleAsync(
+            "{ x }"u8.ToArray(),
+            VariableValues.Empty,
+            null,
+            arena,
+            null,
+            ct);
 
         // assert
         Assert.False(outcome.Handled);
         Assert.Null(outcome.Document);
-        next.MatchInlineSnapshot(Answer);
+        Assert.False(next.Handled);
+        Assert.Single(server.CapturedRequests);
         await AssertSingleConnectionAsync(pool, ct);
     }
 
@@ -2301,8 +2835,12 @@ public sealed class DirectHttp11ClientTests
         await AssertSingleConnectionAsync(pool, ct);
     }
 
-    [Fact]
-    public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_EndIsDelayedWithoutDrainTime()
+    [Theory]
+    [InlineData(0, 1024 * 1024)]
+    [InlineData(10_000, 0)]
+    public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_DelayedEndIsNotDrained(
+        int drainTimeoutInMilliseconds,
+        int maxDrainSize)
     {
         // arrange
         var ct = TestContext.Current.CancellationToken;
@@ -2322,7 +2860,8 @@ public sealed class DirectHttp11ClientTests
         using var handler = new SocketsHttpHandler
         {
             MaxConnectionsPerServer = 1,
-            ResponseDrainTimeout = TimeSpan.Zero
+            ResponseDrainTimeout = TimeSpan.FromMilliseconds(drainTimeoutInMilliseconds),
+            MaxResponseDrainSize = maxDrainSize
         };
         var pool = CreatePool(server.Uri, handler);
         var client = CreateClient(server.Uri, handler, pool);
@@ -2553,6 +3092,166 @@ public sealed class DirectHttp11ClientTests
         Assert.Null(client);
     }
 
+    [Theory]
+    [InlineData("PooledConnectionLifetime")]
+    [InlineData("PooledConnectionIdleTimeout")]
+    [InlineData("MaxResponseHeadersLength")]
+#if NET11_0_OR_GREATER
+    [InlineData("ShouldEvictConnection")]
+#endif
+    public void TryCreate_Should_ReturnNull_When_HandlerHasUnsupportedSetting(string setting)
+    {
+        // arrange
+        using var handler = new SocketsHttpHandler();
+
+        switch (setting)
+        {
+            case "PooledConnectionLifetime":
+                handler.PooledConnectionLifetime = TimeSpan.Zero;
+                break;
+
+            case "PooledConnectionIdleTimeout":
+                handler.PooledConnectionIdleTimeout = TimeSpan.Zero;
+                break;
+
+            case "MaxResponseHeadersLength":
+                handler.MaxResponseHeadersLength = 32;
+                break;
+
+#if NET11_0_OR_GREATER
+            case "ShouldEvictConnection":
+#pragma warning disable SYSLIB5008 // The callback is experimental.
+                handler.ShouldEvictConnection = static (_, _) => Task.FromResult(false);
+#pragma warning restore SYSLIB5008
+                break;
+#endif
+        }
+
+        // act
+        var client = DirectHttp11Client.TryCreate(
+            handler,
+            new Uri("http://127.0.0.1:5000/graphql"),
+            DefaultAccept,
+            BatchingAccept,
+            static (_, key) => new DirectHttp11Pool(key));
+
+        // assert
+        Assert.Null(client);
+    }
+
+    [Fact]
+    public void TryCreate_Should_NotCallProxy_When_HandlerHasCustomProxy()
+    {
+        // arrange
+        var proxy = new BypassedProxy();
+        using var handler = new SocketsHttpHandler { Proxy = proxy };
+
+        // act
+        var client = DirectHttp11Client.TryCreate(
+            handler,
+            new Uri("http://127.0.0.1:5000/graphql"),
+            DefaultAccept,
+            BatchingAccept,
+            static (_, key) => new DirectHttp11Pool(key));
+
+        // assert
+        Assert.Null(client);
+        Assert.Equal(0, proxy.CallCount);
+    }
+
+    [Theory]
+    [InlineData("Host")]
+    [InlineData("Connection")]
+    [InlineData("Expect")]
+    [InlineData("Transfer-Encoding")]
+    [InlineData("Content-Length")]
+    public void TryCreate_Should_ReturnNull_When_ReservedHeaderIsPropagated(string outboundName)
+    {
+        // arrange
+        using var sockets = new SocketsHttpHandler();
+        using var handler = CreatePropagationHandler(
+            sockets,
+            new HeaderPropagationValues(),
+            ("X-A", outboundName));
+
+        // act
+        var client = DirectHttp11Client.TryCreate(
+            handler,
+            new Uri("http://127.0.0.1:5000/graphql"),
+            DefaultAccept,
+            BatchingAccept,
+            static (_, key) => new DirectHttp11Pool(key));
+
+        // assert
+        Assert.Null(client);
+    }
+
+    [Theory]
+    [InlineData(32, true)]
+    [InlineData(33, false)]
+    public void TryCreate_Should_AcceptHeaderPropagation_When_ItHasAtMost32Entries(
+        int entryCount,
+        bool isAccepted)
+    {
+        // arrange
+        var entries = Enumerable.Range(0, entryCount)
+            .Select(static i => ($"X-{i}", $"X-Out-{i}"))
+            .ToArray();
+        using var sockets = new SocketsHttpHandler();
+        using var handler = CreatePropagationHandler(
+            sockets,
+            new HeaderPropagationValues(),
+            entries);
+
+        // act
+        var client = DirectHttp11Client.TryCreate(
+            handler,
+            new Uri("http://127.0.0.1:5000/graphql"),
+            DefaultAccept,
+            BatchingAccept,
+            static (_, key) => new DirectHttp11Pool(key));
+
+        // assert
+        Assert.Equal(isAccepted, client is not null);
+    }
+
+    [Fact]
+    public void TryCreate_Should_NotCallCustomHandler_When_ItIsBehindHeaderPropagation()
+    {
+        // arrange
+        using var sockets = new SocketsHttpHandler();
+        using var custom = new PassThroughDelegatingHandler(sockets);
+        using var handler = CreatePropagationHandler(
+            custom,
+            new HeaderPropagationValues(),
+            ("X-A", "X-Out"));
+
+        // act
+        var client = DirectHttp11Client.TryCreate(
+            handler,
+            new Uri("http://127.0.0.1:5000/graphql"),
+            DefaultAccept,
+            BatchingAccept,
+            static (_, key) => new DirectHttp11Pool(key));
+
+        // assert
+        Assert.Null(client);
+        Assert.Equal(0, custom.CallCount);
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_idle")]
+    private static extern ref DirectHttp11Connection?[] GetIdleConnections(DirectHttp11Pool pool);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandOver")]
+    private static extern void HandOver(
+        DirectHttp11Pool pool,
+        DirectHttp11Connection connection,
+        TaskCompletionSource<DirectHttp11Connection?> waiter);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_waiters")]
+    private static extern ref Queue<TaskCompletionSource<DirectHttp11Connection?>>? GetWaiters(
+        DirectHttp11Pool pool);
+
     private static DirectHttp11Client CreateClient(
         Uri uri,
         HttpMessageHandler handler,
@@ -2570,10 +3269,20 @@ public sealed class DirectHttp11ClientTests
     private static HeaderPropagationMessageHandler CreatePropagationHandler(
         SocketsHttpHandler innerHandler,
         HeaderPropagationValues values)
+        => CreatePropagationHandler(innerHandler, values, ("X-A", "X-Out"), ("X-B", "X-Out"));
+
+    private static HeaderPropagationMessageHandler CreatePropagationHandler(
+        HttpMessageHandler innerHandler,
+        HeaderPropagationValues values,
+        params (string CapturedName, string OutboundName)[] entries)
     {
         var options = new HeaderPropagationMessageHandlerOptions();
-        options.Headers.Add("X-A", "X-Out");
-        options.Headers.Add("X-B", "X-Out");
+
+        foreach (var (capturedName, outboundName) in entries)
+        {
+            options.Headers.Add(capturedName, outboundName);
+        }
+
         return new HeaderPropagationMessageHandler(options, values) { InnerHandler = innerHandler };
     }
 
@@ -2641,7 +3350,7 @@ public sealed class DirectHttp11ClientTests
     private static async Task<string> ExecuteAsync(
         DirectHttp11Client client,
         string query,
-        MemoryArena arena,
+        IMemoryArena arena,
         CancellationToken cancellationToken)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2897,5 +3606,59 @@ public sealed class DirectHttp11ClientTests
         public void WriteTo(JsonWriter writer) => write(writer);
     }
 
-    private sealed class PassThroughDelegatingHandler(HttpMessageHandler inner) : DelegatingHandler(inner);
+    /// <summary>
+    /// An arena that sets an event when memory is rented. The client rents the memory for a body
+    /// after it has received the headers.
+    /// </summary>
+    private sealed class SignalingArena(MemoryArena inner, ManualResetEventSlim isRented)
+        : IMemoryArena
+    {
+        public MemorySegment Rent(int size)
+        {
+            isRented.Set();
+            return inner.Rent(size);
+        }
+
+        public MemorySegment[] RentSegmentTable(int minLength)
+            => inner.RentSegmentTable(minLength);
+
+        public void GrowSegmentTable(ref MemorySegment[] table)
+            => inner.GrowSegmentTable(ref table);
+    }
+
+    private sealed class PassThroughDelegatingHandler(HttpMessageHandler inner)
+        : DelegatingHandler(inner)
+    {
+        public int CallCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// A proxy that counts its calls and allows the direct transport when it is asked.
+    /// </summary>
+    private sealed class BypassedProxy : IWebProxy
+    {
+        public int CallCount { get; private set; }
+
+        public ICredentials? Credentials { get; set; }
+
+        public Uri? GetProxy(Uri destination)
+        {
+            CallCount++;
+            return null;
+        }
+
+        public bool IsBypassed(Uri host)
+        {
+            CallCount++;
+            return true;
+        }
+    }
 }
