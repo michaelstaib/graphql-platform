@@ -31,7 +31,7 @@ public sealed partial class CompositeResultDocument
             // Rent the first chunk now to avoid branching on first append. The document always
             // starts at chunk 0 (Size1K) and ramps up as it grows.
             var chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(0));
-            chunks[0] = arena.Rent(chunkBytes);
+            chunks[0] = arena.RentDetached(chunkBytes);
             log.ChunkAllocated(2, 0);
 
             return new MetaDb
@@ -641,7 +641,7 @@ public sealed partial class CompositeResultDocument
                 // A new chunk is materialized here both on the byte-overflow roll above and after a
                 // fast path filled the previous chunk exactly, so refresh the cached capacity.
                 _chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(chunkIndex));
-                chunk = chunks[chunkIndex] = _arena.Rent(_chunkBytes);
+                chunk = chunks[chunkIndex] = _arena.RentDetached(_chunkBytes);
                 Log.ChunkAllocated(2, chunkIndex);
             }
 

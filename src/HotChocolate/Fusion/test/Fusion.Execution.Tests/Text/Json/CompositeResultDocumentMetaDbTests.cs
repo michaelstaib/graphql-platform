@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HotChocolate.Buffers;
 using static HotChocolate.Fusion.Text.Json.CompositeResultDocument;
 
 namespace HotChocolate.Fusion.Text.Json;
@@ -509,6 +510,30 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         // Act & Assert - Should not throw
         metaDb.Dispose();
         metaDb.Dispose();
+    }
+
+    [Fact]
+    public void Append_Should_KeepRowsInSpareRoom_When_CurrentPageIsFull()
+    {
+        // arrange
+        // the block keeps 24 KB of room, and the rows take four chunks of 15 KB in total
+        const int rowCount = 700;
+        using var arena = new MemoryArena();
+        arena.Rent(8 * 1024);
+        arena.Rent(74 * 1024);
+        arena.Rent(54 * 1024);
+
+        // act
+        using var metaDb = MetaDb.Create(arena);
+
+        for (var i = 0; i < rowCount; i++)
+        {
+            metaDb.Append(ElementTokenType.String);
+        }
+
+        // assert
+        Assert.Equal(rowCount, metaDb.NextCursor.Index);
+        Assert.Equal(2, arena.RentedPageCount);
     }
 
     [Fact]

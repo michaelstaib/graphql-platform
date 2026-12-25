@@ -114,6 +114,36 @@ internal static class JsonMemory
         return block;
     }
 
+    /// <summary>
+    /// Rents a block like <see cref="RentArenaBlock"/> but raises no event. The caller reports the
+    /// rental with <see cref="ReportArenaBlockRental"/>. The <paramref name="blockId"/> is
+    /// <c>null</c> when the events of the pool are disabled.
+    /// </summary>
+    public static byte[] RentArenaBlockWithoutEvents(
+        out int? blockId,
+        out FixedSizeArrayPool.ArraySource source)
+    {
+        var block = s_arenaBlockPool.RentWithoutEvents(out source);
+        blockId = FixedSizeArrayPoolEventSource.Log.IsEnabled() ? block.GetHashCode() : null;
+        return block;
+    }
+
+    /// <summary>
+    /// Raises the events of a rental that was made with <see cref="RentArenaBlockWithoutEvents"/>.
+    /// The pool raises no event when the <paramref name="blockId"/> is <c>null</c>.
+    /// </summary>
+    public static void ReportArenaBlockRental(
+        int? blockId,
+        FixedSizeArrayPool.ArraySource source)
+    {
+        if (blockId is { } bufferId)
+        {
+            s_arenaBlockPool.ReportRental(bufferId, source);
+        }
+
+        Log.BufferRented(JsonMemoryKind.Arena, bufferCount: 1);
+    }
+
     public static byte[][] RentRange(JsonMemoryKind kind, int requiredChunks)
     {
         var chunks = s_chunkPool.Rent(requiredChunks);
