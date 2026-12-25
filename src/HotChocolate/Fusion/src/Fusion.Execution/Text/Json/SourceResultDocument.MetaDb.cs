@@ -271,6 +271,36 @@ public sealed partial class SourceResultDocument
             }
 
             /// <summary>
+            /// The slot of the next row when <see cref="FreeRows"/> is not zero.
+            /// </summary>
+            public readonly ref byte NextRow => ref _slot;
+
+            /// <summary>
+            /// The number of rows that the current chunk still takes.
+            /// </summary>
+            public readonly int FreeRows => _freeRows;
+
+            /// <summary>
+            /// The cursor value of <see cref="NextRow"/>.
+            /// </summary>
+            public readonly uint NextRowCursor => _cursor;
+
+            /// <summary>
+            /// Takes the next <paramref name="rows"/> rows, which are already written and lie in
+            /// the current chunk.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Advance(scoped ref MetaDb metaDb, int rows)
+            {
+                Debug.Assert(rows <= _freeRows, "The rows must lie in the current chunk.");
+
+                _slot = ref Unsafe.Add(ref _slot, rows * DbRow.Size);
+                _freeRows -= rows;
+                _cursor += (uint)rows;
+                TrackEnd(ref metaDb);
+            }
+
+            /// <summary>
             /// Takes the next row without writing it and returns its cursor. The row must be
             /// written with <see cref="MetaDb.Replace"/> before it is read.
             /// </summary>
