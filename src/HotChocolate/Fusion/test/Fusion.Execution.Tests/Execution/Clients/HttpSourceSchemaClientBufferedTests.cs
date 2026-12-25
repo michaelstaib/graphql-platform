@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.Buffers;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Transport.Http;
@@ -566,6 +567,40 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
             "0 [0] \"a\"",
             "0 [1] \"b\""
         ]);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task ExecuteBufferedAsync_Should_HandOnEveryResultOnce_When_SinkTakesNoAliasBatch(
+        bool acceptsAliasBatches,
+        int expectedOfferCount)
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var client = CreateClient(
+            SourceSchemaClientCapabilities.AliasBatching,
+            "application/json",
+            """{"data":{"_1_field":"b","_0_field":"a","_2_field":"c"}}""");
+        var context = fixture.CreateContext();
+        var request = CreateRequest(fixture.RootNode, variableCount: 3, lookupTypeName: "Query");
+        var sink = new RecordingSink(acceptsAliasBatches: acceptsAliasBatches);
+
+        // act
+        await client.ExecuteBufferedAsync(
+            context,
+            request,
+            sink,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        sink.FormatAndDispose().MatchInlineSnapshots(
+        [
+            "0 [0] \"a\"",
+            "0 [1] \"b\"",
+            "0 [2] \"c\""
+        ]);
+        Assert.Equal(expectedOfferCount, sink.AliasBatchOfferCount);
     }
 
     [Fact]
@@ -1338,10 +1373,30 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
         return sink.FormatAndDispose();
     }
 
-    private sealed class RecordingSink(int stopAfter = int.MaxValue) : ISourceSchemaResultSink
+    private sealed class RecordingSink(
+        int stopAfter = int.MaxValue,
+        bool acceptsAliasBatches = false)
+        : ISourceSchemaResultSink
     {
         private readonly List<(int RequestIndex, SourceSchemaResult Result)> _results = [];
         private Exception? _exception;
+
+        public bool AcceptsAliasBatches => acceptsAliasBatches;
+
+        /// <summary>
+        /// Gets how many alias batches this sink was offered. It takes none of them.
+        /// </summary>
+        public int AliasBatchOfferCount { get; private set; }
+
+        public bool TryOnAliasBatchNoErrors(
+            SourceResultDocument document,
+            ReadOnlySpan<AliasBatchItem> items,
+            AliasBatchMergeItem[] mergeItems,
+            int count)
+        {
+            AliasBatchOfferCount++;
+            return false;
+        }
 
         public bool OnResult(int requestIndex, SourceSchemaResult result)
         {

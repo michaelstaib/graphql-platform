@@ -117,68 +117,154 @@ internal sealed class DirectHttp11HeaderPropagator
     }
 
     /// <summary>
-    /// Captures the current request's propagated headers and computes their serialized byte length.
-    /// Returns <see langword="false"/> when header propagation requires falling back to the
-    /// standard HTTP handler pipeline.
+    /// Gets the headers captured for the current request. Returns <see langword="false"/> when
+    /// header propagation requires falling back to the standard HTTP handler pipeline.
     /// </summary>
-    public bool TryPrepare(out PreparedHeaders prepared)
+    public bool TryGetHeaders(
+        [NotNullWhen(true)] out IDictionary<string, StringValues>? headers)
     {
 #if NET10_0_OR_GREATER
-        var headers = Accessors.GetValuesHeaders(_values);
+        headers = Accessors.GetValuesHeaders(_values);
+        return headers is not null;
+#else
+        headers = null;
+        return false;
+#endif
+    }
 
-        if (headers is null)
+    /// <summary>
+    /// Writes <paramref name="prefix"/> and the propagated ones of <paramref name="headers"/> to
+    /// <paramref name="destination"/>. Returns <see langword="false"/> and writes nothing when
+    /// header propagation requires falling back to the standard HTTP handler pipeline.
+    /// </summary>
+    public bool TryWriteTo(
+        DirectHttp11SendBuffer destination,
+        ReadOnlySpan<byte> prefix,
+        IDictionary<string, StringValues> headers)
+    {
+#if NET10_0_OR_GREATER
+        while (true)
         {
-            prepared = default;
-            return false;
+            var span = destination.FreeSpan;
+            var headersSpan = prefix.Length < span.Length ? span[prefix.Length..] : default;
+
+            if (!TryWrite(headers, headersSpan, out var headersLength))
+            {
+                return false;
+            }
+
+            var length = checked(prefix.Length + headersLength);
+
+            if (length <= span.Length)
+            {
+                prefix.CopyTo(span);
+                destination.Advance(length);
+                return true;
+            }
+
+            destination.ReserveHeaders(length);
         }
+#else
+        return false;
+#endif
+    }
 
-        if (_entries.Length == 0 || headers.Count == 0)
+#if NET10_0_OR_GREATER
+    /// <summary>
+    /// Writes the headers as far as they fit. <paramref name="length"/> is the length of all of
+    /// them. Returns <see langword="false"/> when they cannot be propagated.
+    /// </summary>
+    private bool TryWrite(
+        IDictionary<string, StringValues> headers,
+        Span<byte> destination,
+        out int length)
+    {
+        length = 0;
+
+        if (headers.Count == 0)
         {
-            prepared = default;
             return true;
         }
 
-        var totalBytes = 0;
-        var matchedCount = 0;
         var entries = _entries;
 
         for (var i = 0; i < entries.Length; i++)
         {
             ref readonly var entry = ref entries[i];
 
-            if (!headers.TryGetValue(entry.CapturedName, out var value)
-                || StringValues.IsNullOrEmpty(value))
+            // Duplicate entries targeting the same outbound header name are skipped.
+            if (!headers.TryGetValue(entry.CapturedName, out var values)
+                || StringValues.IsNullOrEmpty(values)
+                || HasEarlierMatch(entries, headers, i, entry.OutboundName))
             {
                 continue;
             }
 
-            // Skip duplicate entries targeting the same outbound header name.
-            if (HasEarlierMatch(entries, headers, i, entry.OutboundName))
+            Append(entry.OutboundPrefix, destination, ref length);
+
+            for (var j = 0; j < values.Count; j++)
             {
-                continue;
+                if (j > 0)
+                {
+                    Append(", "u8, destination, ref length);
+                }
+
+                if (!TryAppendValue(values[j], destination, ref length))
+                {
+                    return false;
+                }
             }
 
-            if (!TryMeasureValues(value, out var valueBytes))
+            Append("\r\n"u8, destination, ref length);
+        }
+
+        return true;
+    }
+
+    private static void Append(ReadOnlySpan<byte> value, Span<byte> destination, ref int length)
+    {
+        if (value.Length <= destination.Length - length)
+        {
+            value.CopyTo(destination[length..]);
+        }
+
+        length = checked(length + value.Length);
+    }
+
+    /// <summary>
+    /// Appends a header value. Returns <see langword="false"/> when it is <see langword="null"/>
+    /// or has a character that is not allowed.
+    /// </summary>
+    private static bool TryAppendValue(string? value, Span<byte> destination, ref int length)
+    {
+        if (value is null)
+        {
+            return false;
+        }
+
+        var target = value.Length <= destination.Length - length
+            ? destination.Slice(length, value.Length)
+            : default;
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+
+            if ((c < 0x20 && c != '\t') || c >= 0x7F)
             {
-                prepared = default;
                 return false;
             }
 
-            totalBytes += entry.OutboundPrefix.Length + valueBytes + 2;
-            matchedCount++;
+            if (i < target.Length)
+            {
+                target[i] = (byte)c;
+            }
         }
 
-        prepared = matchedCount == 0
-            ? default
-            : new PreparedHeaders(entries, headers, totalBytes);
+        length = checked(length + value.Length);
         return true;
-#else
-        prepared = default;
-        return false;
-#endif
     }
 
-#if NET10_0_OR_GREATER
     private static bool CollectDiscoveredHeaders(
         System.Net.Http.Headers.HttpHeaders headers,
         List<string> capturedNames,
@@ -225,7 +311,6 @@ internal sealed class DirectHttp11HeaderPropagator
 
         return true;
     }
-#endif
 
     private static bool HasEarlierMatch(
         Entry[] entries,
@@ -246,47 +331,6 @@ internal sealed class DirectHttp11HeaderPropagator
         }
 
         return false;
-    }
-
-#if NET10_0_OR_GREATER
-    private static bool TryMeasureValues(StringValues values, out int byteCount)
-    {
-        if (values.Count == 1)
-        {
-            var single = values[0];
-
-            if (single is null || !IsValidAsciiHeaderValue(single))
-            {
-                byteCount = 0;
-                return false;
-            }
-
-            byteCount = single.Length;
-            return true;
-        }
-
-        var total = 0;
-
-        for (var i = 0; i < values.Count; i++)
-        {
-            var part = values[i];
-
-            if (part is null || !IsValidAsciiHeaderValue(part))
-            {
-                byteCount = 0;
-                return false;
-            }
-
-            if (i > 0)
-            {
-                total += 2;
-            }
-
-            total += part.Length;
-        }
-
-        byteCount = total;
-        return true;
     }
 
     private static bool IsReservedRequestHeader(string name)
@@ -310,93 +354,9 @@ internal sealed class DirectHttp11HeaderPropagator
 
         return true;
     }
-
-    private static bool IsValidAsciiHeaderValue(string value)
-    {
-        for (var i = 0; i < value.Length; i++)
-        {
-            var c = value[i];
-
-            if ((c < 0x20 && c != '\t') || c >= 0x7F)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 #endif
 
-    internal readonly struct PreparedHeaders
-    {
-        private readonly Entry[]? _entries;
-        private readonly IDictionary<string, StringValues>? _headers;
-
-        public PreparedHeaders(
-            Entry[] entries,
-            IDictionary<string, StringValues> headers,
-            int byteCount)
-        {
-            _entries = entries;
-            _headers = headers;
-            ByteCount = byteCount;
-        }
-
-        public int ByteCount { get; }
-
-        public int WriteTo(Span<byte> destination)
-        {
-            if (ByteCount == 0 || _entries is null || _headers is null)
-            {
-                return 0;
-            }
-
-            var written = 0;
-            var entries = _entries;
-            var headers = _headers;
-
-            for (var i = 0; i < entries.Length; i++)
-            {
-                ref readonly var entry = ref entries[i];
-
-                if (!headers.TryGetValue(entry.CapturedName, out var value)
-                    || StringValues.IsNullOrEmpty(value)
-                    || HasEarlierMatch(entries, headers, i, entry.OutboundName))
-                {
-                    continue;
-                }
-
-                entry.OutboundPrefix.CopyTo(destination[written..]);
-                written += entry.OutboundPrefix.Length;
-
-                if (value.Count == 1)
-                {
-                    var single = value[0];
-                    written += Encoding.ASCII.GetBytes(single, destination[written..]);
-                }
-                else
-                {
-                    for (var j = 0; j < value.Count; j++)
-                    {
-                        if (j > 0)
-                        {
-                            destination[written++] = (byte)',';
-                            destination[written++] = (byte)' ';
-                        }
-
-                        written += Encoding.ASCII.GetBytes(value[j], destination[written..]);
-                    }
-                }
-
-                destination[written++] = (byte)'\r';
-                destination[written++] = (byte)'\n';
-            }
-
-            return written;
-        }
-    }
-
-    internal readonly struct Entry(string capturedName, string outboundName, byte[] outboundPrefix)
+    private readonly struct Entry(string capturedName, string outboundName, byte[] outboundPrefix)
     {
         public string CapturedName { get; } = capturedName;
 
