@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Execution.Errors;
@@ -19,6 +20,7 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
         # name: test
         type Query {
           item: Item
+          items: [Item]
           pet: Pet
         }
         type Item {
@@ -27,10 +29,16 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
           c: Child
           d: [Child]
           e: String
+          r: [Child!]
         }
         type Child {
           x: String
           y: Int
+          color: Color
+        }
+        enum Color {
+          RED
+          GREEN
         }
         interface Pet {
           name: String
@@ -180,6 +188,303 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
             completed.ToArray());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_CompleteEveryField_When_RowsLieAtEveryOffsetToTheChunkEnds(bool withShape)
+    {
+        // arrange
+        var plan = PlanOperation(s_schema, "{ items { a b c { x y } d { x y } e } }");
+        var shape = withShape ? GetShape(plan) : null;
+        var expected = new List<string>();
+        var completed = new List<string>();
+
+        // act
+        // every leading null moves the items by one row, in the source and in the result
+        for (var leadingNulls = 0; leadingNulls <= 64; leadingNulls++)
+        {
+            var data = CreateItemsData(leadingNulls);
+            using var resultArena = new MemoryArena();
+            using var sourceArena = new MemoryArena();
+            using var store = CreateStore(
+                plan,
+                shape,
+                "{\"data\":" + data + "}",
+                resultArena,
+                sourceArena);
+
+            expected.Add(data);
+            completed.Add(RenderData(store));
+        }
+
+        // assert
+        Assert.Equal(expected, completed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_SetTheListToNull_When_AnElementOfANonNullObjectListIsNull(bool withShape)
+    {
+        // arrange
+        var plan = PlanOperation(s_schema, "{ item { a r { x y } e } }");
+        var shape = withShape ? GetShape(plan) : null;
+        const string payload =
+            """
+            {"data":{"item":{"a":"first","r":[{"x":"r1","y":1},null,{"x":"r3","y":3}],"e":"last"}}}
+            """;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+
+        // act
+        using var store = CreateStore(plan, shape, payload, resultArena, sourceArena);
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"item":{"a":"first","r":null,"e":"last"}}
+            """);
+        Assert.Equal(
+            new[] { "Cannot return null for non-nullable field. item.r[1]" },
+            store.Errors?.Select(t => $"{t.Message} {t.Path}").ToArray());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_LeaveOutExcludedFields_When_SelectionsAreConditional(bool withShape)
+    {
+        // arrange
+        // the store has no include flags, which excludes both conditional selections
+        var plan = PlanOperation(
+            s_schema,
+            """
+            query($flag: Boolean!) {
+              item { a b @include(if: $flag) c { x y @include(if: $flag) } e }
+            }
+            """);
+        var shape = withShape ? GetShape(plan) : null;
+        const string payload =
+            """
+            {"data":{"item":{"a":"first","b":5,"c":{"x":"c","y":1},"e":"last"}}}
+            """;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+
+        // act
+        using var store = CreateStore(plan, shape, payload, resultArena, sourceArena);
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"item":{"a":"first","c":{"x":"c"},"e":"last"}}
+            """);
+        Assert.Null(store.Errors);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_CompleteEveryElement_When_TheListSpansSeveralResultChunks(bool withShape)
+    {
+        // arrange
+        // 400 elements need more rows than the first three chunks of the result have
+        var plan = PlanOperation(s_schema, "{ items { a } }");
+        var shape = withShape ? GetShape(plan) : null;
+        var data = new StringBuilder("{\"items\":[");
+
+        for (var i = 0; i < 400; i++)
+        {
+            if (i > 0)
+            {
+                data.Append(',');
+            }
+
+            data.Append(i % 3 == 0 ? "null" : $"{{\"a\":\"a{i}\"}}");
+        }
+
+        var expected = data.Append("]}").ToString();
+        var payload = "{\"data\":" + expected + "}";
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+
+        // act
+        using var store = CreateStore(plan, shape, payload, resultArena, sourceArena);
+
+        // assert
+        Assert.Equal(expected, RenderData(store));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_CreateTheElementAndThrow_When_AnObjectListElementIsAString(bool withShape)
+    {
+        // arrange
+        var plan = PlanOperation(s_schema, "{ item { d { x y } } }");
+        var shape = withShape ? GetShape(plan) : null;
+        const string payload =
+            """
+            {"data":{"item":{"d":["text"]}}}
+            """;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+
+        // act
+        void Act() => AddResult(store, plan, shape, payload, sourceArena);
+
+        // assert
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Equal(
+            JsonValueKind.Object,
+            store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Fact]
+    public void AddPartialResults_Should_ThrowBeforeTheElementIsCreated_When_AShapedListElementIsALongEscapedString()
+    {
+        // arrange
+        // the row of an escaped string is read as the end row of an identified object, with the
+        // length of the string as a node that the shape does not have
+        var plan = PlanOperation(s_schema, "{ item { d { x y } } }");
+        const string payload =
+            """
+            {"data":{"item":{"d":["a \n string with more bytes than the shape has nodes"]}}}
+            """;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+
+        // act
+        void Act() => AddResult(store, plan, GetShape(plan), payload, sourceArena);
+
+        // assert
+        Assert.Throws<IndexOutOfRangeException>(Act);
+        Assert.Equal(
+            JsonValueKind.Undefined,
+            store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Fact]
+    public void AddPartialResults_Should_CreateTheElementAndThrow_When_AnEscapedStringIsReadAsAValidShapeNode()
+    {
+        // arrange
+        // d is node 4 of the shape and has four fields, and the escaped string has four bytes with
+        // its quotes, so only its token type tells it from an object with the expected fields
+        const string operation =
+            """
+            {
+              item {
+                a1: c { x }
+                a2: c { x }
+                a3: c { x }
+                a4: c { x }
+                d { x y z: x t: y }
+              }
+            }
+            """;
+        const string payload =
+            """
+            {"data":{"item":{"d":["\n",null,null,null,null,null,null,null,null]}}}
+            """;
+        var plan = PlanOperation(s_schema, operation);
+        var shape = OperationResultShape.Create(ParseOperation(operation)).Single;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStore(plan, resultArena);
+
+        // act
+        void Act() => AddResult(store, plan, shape, payload, sourceArena);
+
+        // assert
+        Assert.Equal(4, shape.Nodes[4].FieldCount);
+        Assert.Throws<InvalidOperationException>(Act);
+        Assert.Equal(
+            JsonValueKind.Object,
+            store.Result.Data.GetProperty("item").GetProperty("d")[0].ValueKind);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResults_Should_MaskUnknownAndEscapedEnumValues_When_TheyLieInNestedObjects(
+        bool withShape)
+    {
+        // arrange
+        const string operation =
+            """
+            {
+              item {
+                valid: c { color x }
+                unknown: c { color x }
+                escaped: c { color x }
+              }
+            }
+            """;
+        const string payload =
+            """
+            {
+              "data": {
+                "item": {
+                  "valid": { "color": "RED", "x": "a" },
+                  "unknown": { "color": "YELLOW", "x": "b" },
+                  "escaped": { "color": "R\u0045D", "x": "c" }
+                }
+              }
+            }
+            """;
+        var plan = PlanOperation(s_schema, operation);
+        var shape = withShape
+            ? OperationResultShape.Create(ParseOperation(operation)).Single
+            : null;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+
+        // act
+        using var store = CreateStore(plan, shape, payload, resultArena, sourceArena);
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"item":{"valid":{"color":"RED","x":"a"},"unknown":{"color":null,"x":"b"},"escaped":{"color":null,"x":"c"}}}
+            """);
+        Assert.Null(store.Errors);
+    }
+
+    /// <summary>
+    /// Creates the data of a result with six items that follow <paramref name="leadingNulls"/>
+    /// null elements. The third item has enough children to span three chunks of source rows.
+    /// </summary>
+    private static string CreateItemsData(int leadingNulls)
+    {
+        var data = new StringBuilder("{\"items\":[");
+
+        for (var i = 0; i < leadingNulls; i++)
+        {
+            data.Append("null,");
+        }
+
+        for (var item = 0; item < 6; item++)
+        {
+            var childCount = item == 2 ? 40 : 3;
+
+            data.Append(item == 0 ? "{" : ",{");
+            data.Append($"\"a\":\"a{item}\",\"b\":{item},");
+            data.Append($"\"c\":{{\"x\":\"c{item}\",\"y\":{item}}},\"d\":[");
+
+            for (var child = 0; child < childCount; child++)
+            {
+                data.Append(child == 0 ? "{" : ",{");
+                data.Append($"\"x\":\"d{item}-{child}\",\"y\":{child}}}");
+            }
+
+            data.Append($"],\"e\":\"e{item}\"}}");
+        }
+
+        return data.Append("]}").ToString();
+    }
+
     /// <summary>
     /// Gets the expected shape of the results of the single source schema operation of
     /// <paramref name="plan"/>.
@@ -206,7 +511,26 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
         MemoryArena resultArena,
         MemoryArena sourceArena)
     {
-        var node = Assert.IsType<OperationExecutionNode>(Assert.Single(plan.RootNodes));
+        var store = CreateStore(plan, resultArena);
+
+        try
+        {
+            AddResult(store, plan, shape, payloadJson, sourceArena);
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
+
+        return store;
+    }
+
+    /// <summary>
+    /// Creates a store for <paramref name="plan"/> that has no result yet.
+    /// </summary>
+    private static FetchResultStore CreateStore(OperationPlan plan, MemoryArena resultArena)
+    {
         var store = new FetchResultStore();
         store.Initialize(
             resultArena,
@@ -218,6 +542,21 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
             deferFlags: default,
             pathSegmentLocalPoolCapacity: 16);
 
+        return store;
+    }
+
+    /// <summary>
+    /// Adds the result <paramref name="payloadJson"/> to <paramref name="store"/>, parsed with
+    /// <paramref name="shape"/> when one is given.
+    /// </summary>
+    private static void AddResult(
+        FetchResultStore store,
+        OperationPlan plan,
+        SourceResultShape? shape,
+        string payloadJson,
+        MemoryArena sourceArena)
+    {
+        var node = Assert.IsType<OperationExecutionNode>(Assert.Single(plan.RootNodes));
         using var writer = new ArenaBufferWriter(sourceArena);
         var payload = Encoding.UTF8.GetBytes(payloadJson.Trim());
 
@@ -237,8 +576,6 @@ public sealed class FetchResultStoreShapeTests : FusionTestBase
             [result],
             node.ResultSelectionSet,
             containsErrors: result.HasErrors);
-
-        return store;
     }
 
     private static string RenderData(FetchResultStore store)

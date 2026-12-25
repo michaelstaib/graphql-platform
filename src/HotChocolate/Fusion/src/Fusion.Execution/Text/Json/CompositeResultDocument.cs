@@ -604,12 +604,20 @@ public sealed partial class CompositeResultDocument : IDisposable
     }
 
     /// <summary>
+    /// Gets a reference to the first byte of the row at <paramref name="cursor"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte GetRowReference(Cursor cursor) => ref _metaDb.RowRef(cursor);
+
+    /// <summary>
     /// Creates an object for <paramref name="selectionSet"/>, assigns it to the undefined slot
-    /// at <paramref name="target"/>, and returns a reference to its contiguous row block when
-    /// all rows fit in one chunk.
+    /// at <paramref name="target"/>, whose row is <paramref name="targetRow"/>, and returns a
+    /// reference to its contiguous row block, or a null reference when the rows span several
+    /// chunks.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ref byte InitializeNewObjectBlock(
+        ref byte targetRow,
         Cursor target,
         SelectionSet selectionSet,
         out Cursor startCursor,
@@ -618,34 +626,82 @@ public sealed partial class CompositeResultDocument : IDisposable
         Debug.Assert(
             _metaDb.GetElementTokenType(target) is ElementTokenType.None,
             "Only an undefined slot can be initialized.");
+        Debug.Assert(
+            Unsafe.AreSame(ref targetRow, ref _metaDb.RowRef(target)),
+            "The row is not the row of the target.");
 
         var template = selectionSet.ObjectTemplate;
         Debug.Assert(template.Rows.Length > 0, "The selection set is in an invalid state.");
 
-        numberOfRows = selectionSet.Selections.Length + 1;
+        var selectionCount = selectionSet.Selections.Length;
+        numberOfRows = selectionCount + 1;
+        startCursor = default;
 
         ref var blockStart = ref template.ConditionalSelections.IsEmpty
-            ? ref _metaDb.AppendObjectBlock(template.Rows, target.Value, excludedRowOffsets: [], out startCursor)
-            : ref AppendConditionalObjectBlock(target, template, selectionSet.Selections, out startCursor);
+            ? ref _metaDb.TryAppendObjectBlock(
+                template.Rows,
+                target.Value,
+                selectionCount,
+                out startCursor)
+            : ref Unsafe.NullRef<byte>();
+
+        if (Unsafe.IsNullRef(ref blockStart))
+        {
+            startCursor = AppendObjectBlockSlow(target, selectionSet);
+            blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows);
+        }
 
         _shapeVersion++;
-        _metaDb.ReplaceValue(
-            cursor: target,
-            tokenType: ElementTokenType.Reference,
-            location: startCursor.Value);
+        MetaDb.WriteReference(ref targetRow, startCursor);
 
         return ref blockStart;
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private ref byte AppendConditionalObjectBlock(
-        Cursor parent,
-        ObjectTemplate template,
-        ReadOnlySpan<Selection> selections,
+    /// <summary>
+    /// Creates an array of <paramref name="length"/> undefined elements, assigns it to the
+    /// undefined slot at <paramref name="target"/>, whose row is <paramref name="targetRow"/>, and
+    /// returns a reference to its contiguous row block, or a null reference when the current chunk
+    /// has no room for the block and one more row.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte InitializeNewArrayBlock(
+        ref byte targetRow,
+        Cursor target,
+        int length,
         out Cursor startCursor)
     {
-        startCursor = AppendConditionalObjectBlock(parent, template, selections);
-        return ref _metaDb.TryGetContiguousObjectBlock(startCursor, selections.Length + 1);
+        Debug.Assert(
+            _metaDb.GetElementTokenType(target) is ElementTokenType.None,
+            "Only an undefined slot can be initialized.");
+        Debug.Assert(
+            Unsafe.AreSame(ref targetRow, ref _metaDb.RowRef(target)),
+            "The row is not the row of the target.");
+
+        ref var blockStart = ref _metaDb.TryAppendArrayBlock(target.Value, length, out startCursor);
+
+        if (Unsafe.IsNullRef(ref blockStart))
+        {
+            startCursor = _metaDb.AppendArrayBlockSpanning(target.Value, length);
+        }
+
+        _shapeVersion++;
+        MetaDb.WriteReference(ref targetRow, startCursor);
+
+        return ref blockStart;
+    }
+
+    /// <summary>
+    /// Appends the rows of an object that has conditional selections or does not fit into the
+    /// current chunk together with one more row, and returns the cursor of its first row.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Cursor AppendObjectBlockSlow(Cursor parent, SelectionSet selectionSet)
+    {
+        var template = selectionSet.ObjectTemplate;
+
+        return template.ConditionalSelections.IsEmpty
+            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [])
+            : AppendConditionalObjectBlock(parent, template, selectionSet.Selections);
     }
 
     /// <summary>
