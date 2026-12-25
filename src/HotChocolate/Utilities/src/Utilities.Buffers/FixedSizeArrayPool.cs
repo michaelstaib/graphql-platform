@@ -38,25 +38,41 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
     public byte[] Rent()
     {
+        var array = RentWithoutEvents(out var source);
+
+        if (Log.IsEnabled())
+        {
+            ReportRental(array.GetHashCode(), source);
+        }
+
+        return array;
+    }
+
+    /// <summary>
+    /// Rents an array like <see cref="Rent"/> but raises no event. The caller reports the rental
+    /// with <see cref="ReportRental"/>.
+    /// </summary>
+    public byte[] RentWithoutEvents(out ArraySource source)
+        => _bucket.Rent(out source) ?? _bucket.Allocate();
+
+    /// <summary>
+    /// Raises the events of a rental that was made with <see cref="RentWithoutEvents"/>. The
+    /// <paramref name="bufferId"/> is the hash code of the rented array.
+    /// </summary>
+    public void ReportRental(int bufferId, ArraySource source)
+    {
         var log = Log;
-        var buffer = _bucket.Rent();
 
-        if (buffer == null)
+        if (source == ArraySource.Allocated)
         {
-            buffer = _bucket.Allocate();
-
-            if (log.IsEnabled())
-            {
-                log.PoolExhausted(_poolId, _numberOfArrays);
-            }
+            log.BufferAllocated(bufferId, _arraySize, _poolId);
+        }
+        else if (source == ArraySource.PoolExhausted)
+        {
+            log.PoolExhausted(_poolId, _numberOfArrays);
         }
 
-        if (log.IsEnabled())
-        {
-            log.BufferRented(buffer.GetHashCode(), buffer.Length, _poolId, _bucket.InUse);
-        }
-
-        return buffer;
+        log.BufferRented(bufferId, _arraySize, _poolId, _bucket.InUse);
     }
 
     public void Return(byte[] array)
@@ -104,6 +120,27 @@ internal sealed class FixedSizeArrayPool : IDisposable
     internal void Trim() => _bucket.Trim();
 
     public void Dispose() => _bucket.Dispose();
+
+    /// <summary>
+    /// Specifies where a rented array comes from.
+    /// </summary>
+    public enum ArraySource
+    {
+        /// <summary>
+        /// The array was in the pool.
+        /// </summary>
+        Pooled,
+
+        /// <summary>
+        /// The array was allocated for an empty slot of the pool.
+        /// </summary>
+        Allocated,
+
+        /// <summary>
+        /// The array was allocated because the pool has no slot left.
+        /// </summary>
+        PoolExhausted
+    }
 
     private sealed class Bucket : IDisposable
     {
@@ -184,18 +221,19 @@ internal sealed class FixedSizeArrayPool : IDisposable
             return new byte[_bufferLength];
         }
 
-        internal byte[]? Rent()
+        // returns null when the pool has no slot left.
+        internal byte[]? Rent(out ArraySource source)
         {
             Interlocked.Increment(ref _inUse);
 
             byte[]? buffer = null;
+            source = ArraySource.PoolExhausted;
 
             // While holding the lock, grab whatever is at the next available index and
             // update the index.  We do as little work as possible while holding the spin
             // lock to minimize contention with other threads. The try/finally is
             // necessary to properly handle thread aborts on platforms which have them.
             var lockTaken = false;
-            var allocateBuffer = false;
 
             try
             {
@@ -227,7 +265,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
                     buffer = page[offset];
                     page[offset] = null;
                     _index++;
-                    allocateBuffer = buffer == null;
+                    source = buffer is null ? ArraySource.Allocated : ArraySource.Pooled;
                 }
             }
             finally
@@ -241,15 +279,9 @@ internal sealed class FixedSizeArrayPool : IDisposable
             // While we were holding the lock, we grabbed whatever was at the next available index, if
             // there was one. If we tried and if we got back null, that means we hadn't yet allocated
             // for that slot, in which case we should do so now.
-            if (allocateBuffer)
+            if (source == ArraySource.Allocated)
             {
                 buffer = Allocate();
-
-                var log = Log;
-                if (log.IsEnabled())
-                {
-                    log.BufferAllocated(buffer.GetHashCode(), _bufferLength, _poolId);
-                }
             }
 
             return buffer;

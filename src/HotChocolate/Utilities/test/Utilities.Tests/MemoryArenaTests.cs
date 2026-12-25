@@ -114,6 +114,479 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
+    public void Rent_Should_KeepSlabsTogether_When_ArenaHasSpareRoom()
+    {
+        // arrange
+        // the first slab fits into the room left in the block, both slabs together do not
+        using var arena = new MemoryArena();
+        var block = LeaveRoomInBlock(arena);
+
+        // act
+        var first = arena.Rent(16 * 1024);
+        var second = arena.Rent(16 * 1024);
+
+        // assert
+        Assert.NotSame(block, first.Buffer);
+        Assert.Equal(0, first.Offset);
+        Assert.Same(first.Buffer, second.Buffer);
+        Assert.Equal(16 * 1024, second.Offset);
+        Assert.Equal(3, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void Rent_Should_KeepSlabsTogether_When_DetachedSlabReplacedBlock()
+    {
+        // arrange
+        // the current page has room for the first slab but not for both, and the new block starts
+        // with the 16 KB that the detached slab would have taken there
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+
+        // act
+        var first = arena.Rent(4 * 1024);
+        var second = arena.Rent(8 * 1024);
+
+        // assert
+        Assert.Equal(JsonMemory.ArenaBlockSize, first.Buffer.Length);
+        Assert.Equal(16 * 1024, first.Offset);
+        Assert.Same(first.Buffer, second.Buffer);
+        Assert.Equal(20 * 1024, second.Offset);
+        Assert.Equal(3, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void Rent_Should_TakeLargePage_When_SkippedBlockIsTheFourthBlock()
+    {
+        // arrange
+        // the detached slab takes the place of the second block
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+
+        // act
+        var large = arena.Rent(20 * 1024);
+
+        // assert
+        Assert.Equal(JsonMemory.BufferSize, large.Buffer.Length);
+        Assert.Equal(0, large.Offset);
+        Assert.Equal(5, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void Rent_Should_TakeLargePage_When_CompetingRentalTakesTheFourthBlock()
+    {
+        // arrange
+        // the first rental takes the skipped fourth block, and the next one runs while the pool
+        // reports that block
+        const int size = 12 * 1024;
+        using var arena = new MemoryArena();
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var isCompeting = false;
+        var competing = default(MemorySegment);
+        using var listener = new PageRentedListener(
+            () =>
+            {
+                if (!isCompeting)
+                {
+                    isCompeting = true;
+                    competing = arena.Rent(size);
+                }
+            });
+        listener.ThreadId = Environment.CurrentManagedThreadId;
+
+        // act
+        var segment = arena.Rent(size);
+        var next = arena.Rent(JsonMemory.ArenaBlockSize);
+
+        // assert
+        Assert.Equal(16 * 1024, segment.Offset);
+        Assert.Equal(JsonMemory.BufferSize, competing.Buffer.Length);
+        Assert.Same(competing.Buffer, next.Buffer);
+        Assert.Equal(size, next.Offset);
+        Assert.Equal(6, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void Rent_Should_RentSkippedBlockOnce_When_CompetingSlabsFitTogether()
+    {
+        // arrange
+        // both rentals find the block skipped and then wait for the arena lock
+        const int size = 1024;
+        var timeout = TimeSpan.FromSeconds(30);
+        var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var segments = new MemorySegment[2];
+        var startedCount = 0;
+
+        void RentSlab(int index)
+        {
+            Interlocked.Increment(ref startedCount);
+            segments[index] = arena.Rent(size);
+        }
+
+        var first = new Thread(() => RentSlab(0)) { IsBackground = true };
+        var second = new Thread(() => RentSlab(1)) { IsBackground = true };
+        using var listener = new PageRentedListener(() => { });
+        bool areBlocked;
+
+        // act
+        lock (GetLock(arena))
+        {
+            first.Start();
+            second.Start();
+            areBlocked = SpinWait.SpinUntil(
+                () => Volatile.Read(ref startedCount) == 2
+                    && first.ThreadState.HasFlag(ThreadState.WaitSleepJoin)
+                    && second.ThreadState.HasFlag(ThreadState.WaitSleepJoin),
+                timeout);
+        }
+
+        var areCompleted = first.Join(timeout) && second.Join(timeout);
+
+        // assert
+        Assert.True(areBlocked);
+        Assert.True(areCompleted);
+        Assert.Equal(1, listener.RentCount);
+        Assert.Equal([16 * 1024, 17 * 1024], segments.Select(s => s.Offset).Order().ToArray());
+        Assert.Equal(3, arena.RentedPageCount);
+
+        // not reached while a rental is still running
+        arena.Dispose();
+    }
+
+    [Fact]
+    public void RentDetached_Should_NotRentPage_When_CompetingRentalRentsSkippedBlock()
+    {
+        // arrange
+        // the detached rental finds no page and waits for the arena lock, and the competing rental
+        // then rents the skipped fourth block, which has room for both
+        const int size = 1024;
+        var timeout = TimeSpan.FromSeconds(30);
+        var arena = new MemoryArena();
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var segment = default(MemorySegment);
+        var isStarted = false;
+
+        void RentSlab()
+        {
+            Volatile.Write(ref isStarted, true);
+            segment = arena.RentDetached(size);
+        }
+
+        var rental = new Thread(RentSlab) { IsBackground = true };
+        using var listener = new PageRentedListener(() => { });
+        MemorySegment competing;
+        bool isBlocked;
+
+        // act
+        lock (GetLock(arena))
+        {
+            rental.Start();
+            isBlocked = SpinWait.SpinUntil(
+                () => Volatile.Read(ref isStarted)
+                    && rental.ThreadState.HasFlag(ThreadState.WaitSleepJoin),
+                timeout);
+            competing = arena.Rent(size);
+        }
+
+        var isCompleted = rental.Join(timeout);
+
+        // assert
+        Assert.True(isBlocked);
+        Assert.True(isCompleted);
+        Assert.Equal(1, listener.RentCount);
+        Assert.Same(competing.Buffer, segment.Buffer);
+        Assert.Equal(17 * 1024, segment.Offset);
+
+        // not reached while the rental is still running
+        arena.Dispose();
+    }
+
+    [Fact]
+    public void Rent_Should_ReturnSkippedBlockToPool_When_PoolListenerWaitsForDispose()
+    {
+        // arrange
+        // the listener waits for a thread that needs the arena lock
+        using var bufferListener = new BufferEventListener();
+        var inUseBefore = bufferListener.MeasureInUse();
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var dispose = new Thread(arena.Dispose) { IsBackground = true };
+        var isDisposed = false;
+        using var listener = new PageRentedListener(
+            () =>
+            {
+                arena.Seal();
+                dispose.Start();
+                isDisposed = dispose.Join(TimeSpan.FromSeconds(30));
+            });
+        listener.ThreadId = Environment.CurrentManagedThreadId;
+
+        // act
+        var exception = Record.Exception(() => arena.Rent(1024));
+        listener.ThreadId = 0;
+        var inUseAfter = bufferListener.MeasureInUse();
+
+        // assert
+        Assert.True(isDisposed);
+        Assert.IsType<ObjectDisposedException>(exception);
+        Assert.Equal(inUseBefore, inUseAfter);
+    }
+
+    [Fact]
+    public void Rent_Should_ReportSkippedBlockBeforeItsReturn_When_ArenaListenerWaitsForDispose()
+    {
+        // arrange
+        // the listener waits for a thread that needs the arena lock and returns the block
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var dispose = new Thread(arena.Dispose) { IsBackground = true };
+        var isDisposed = false;
+        using var listener = new BufferEventListener();
+        listener.MemoryRented = () =>
+        {
+            arena.Seal();
+            dispose.Start();
+            isDisposed = dispose.Join(TimeSpan.FromSeconds(30));
+        };
+
+        // act
+        var exception = Record.Exception(() => arena.Rent(1024));
+
+        // assert
+        Assert.True(isDisposed);
+        Assert.IsType<ObjectDisposedException>(exception);
+        Assert.Equal(["BufferRented", "BufferReturned"], listener.GetEventsOfLastRentedBlock());
+    }
+
+    [Fact]
+    public void Rent_Should_RentSkippedBlock_When_ArenaListenerWaitsForRental()
+    {
+        // arrange
+        // the large page has no room left, so the arena stays on the skipped block
+        var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        var segment = default(MemorySegment);
+        var rental = new Thread(() => segment = arena.Rent(1)) { IsBackground = true };
+        var isCompleted = false;
+        using var listener = new BufferEventListener();
+        listener.MemoryRented = () =>
+        {
+            listener.MemoryRented = null;
+            rental.Start();
+            isCompleted = rental.Join(TimeSpan.FromSeconds(30));
+        };
+
+        // act
+        arena.Rent(JsonMemory.BufferSize);
+
+        // assert
+        Assert.True(isCompleted);
+        Assert.Equal(JsonMemory.ArenaBlockSize, segment.Buffer.Length);
+        Assert.Equal(16 * 1024, segment.Offset);
+        Assert.Equal(4, arena.RentedPageCount);
+
+        // not reached while the rental is still running
+        arena.Dispose();
+    }
+
+    [Fact]
+    public void Rent_Should_NotWaitForLock_When_CurrentPageHasRoom()
+    {
+        // arrange
+        var arena = new MemoryArena();
+        var first = arena.Rent(1);
+        var segment = default(MemorySegment);
+        var rental = new Thread(() => segment = arena.Rent(1)) { IsBackground = true };
+        bool isCompletedUnderLock;
+
+        // act
+        lock (GetLock(arena))
+        {
+            rental.Start();
+            isCompletedUnderLock = rental.Join(TimeSpan.FromSeconds(30));
+        }
+
+        // assert
+        Assert.True(isCompletedUnderLock);
+        Assert.Same(first.Buffer, segment.Buffer);
+        Assert.Equal(1, segment.Offset);
+
+        // not reached while the rental is still running
+        arena.Dispose();
+    }
+
+    [Fact]
+    public void RentDetached_Should_TakeLargePage_When_ArenaHoldsFourBlocks()
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+        arena.Rent(JsonMemory.ArenaBlockSize);
+
+        // act
+        var segment = arena.RentDetached(16 * 1024);
+
+        // assert
+        Assert.Equal(JsonMemory.BufferSize, segment.Buffer.Length);
+        Assert.Equal(0, segment.Offset);
+        Assert.Equal(6, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_FillBlockLeftBehind_When_CurrentPageHasNoRoom()
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        var block = LeaveRoomInBlock(arena);
+
+        // act
+        var first = arena.RentDetached(16 * 1024);
+        var second = arena.RentDetached(8 * 1024);
+
+        // assert
+        Assert.Same(block, first.Buffer);
+        Assert.Equal(8 * 1024, first.Offset);
+        Assert.Same(block, second.Buffer);
+        Assert.Equal(24 * 1024, second.Offset);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_FillLargePage_When_ArenaStayedOnBlock()
+    {
+        // arrange
+        // the large page has less room left than the block, so the block stays the current page
+        const int size = 16 * 1024;
+        using var arena = new MemoryArena();
+        arena.Rent(100);
+        var large = arena.Rent(JsonMemory.BufferSize - size);
+        arena.Rent(JsonMemory.ArenaBlockSize - 1024);
+
+        // act
+        var segment = arena.RentDetached(size);
+
+        // assert
+        Assert.Same(large.Buffer, segment.Buffer);
+        Assert.Equal(JsonMemory.BufferSize - size, segment.Offset);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_FillLargestRest_When_SmallerRestFollows()
+    {
+        // arrange
+        // the second block has 2 KB of room left, which is less than the first block has
+        using var arena = new MemoryArena();
+        var block = LeaveRoomInBlock(arena);
+        arena.Rent(30 * 1024);
+
+        // act
+        var segment = arena.RentDetached(24 * 1024);
+
+        // assert
+        Assert.Same(block, segment.Buffer);
+        Assert.Equal(8 * 1024, segment.Offset);
+        Assert.Equal(3, arena.RentedPageCount);
+    }
+
+    [Theory]
+    [InlineData(255, true)]
+    [InlineData(256, false)]
+    public void RentDetached_Should_UseRestOfPage_When_PageIndexFitsIntoByte(
+        int pageIndex,
+        bool expected)
+    {
+        // arrange
+        // all pages before the given index are full, and that page has 28 KB of room left
+        using var arena = new MemoryArena();
+        var firstPage = arena.Rent(JsonMemory.BufferSize);
+        firstPage.Span.Fill(1);
+
+        for (var i = 1; i < pageIndex; i++)
+        {
+            arena.Rent(JsonMemory.BufferSize);
+        }
+
+        var page = arena.Rent(100 * 1024);
+        arena.Rent(74 * 1024);
+        arena.Rent(54 * 1024);
+
+        // act
+        var segment = arena.RentDetached(16 * 1024);
+        segment.Span.Fill(2);
+
+        // assert
+        Assert.Equal(expected, ReferenceEquals(page.Buffer, segment.Buffer));
+        Assert.Equal(expected ? 100 * 1024 : 0, segment.Offset);
+        Assert.False(firstPage.Span.ContainsAnyExcept((byte)1));
+        Assert.Equal(pageIndex + (expected ? 2 : 3), arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_KeepCurrentPage_When_NewBlockWouldHaveLessRoom()
+    {
+        // arrange
+        // the large page has 12 KB of room left, a new block would have 8 KB
+        using var arena = new MemoryArena();
+        var block = arena.Rent(8 * 1024);
+        var large = arena.Rent(74 * 1024);
+        arena.Rent(42 * 1024);
+
+        // act
+        var detached = arena.RentDetached(24 * 1024);
+        var next = arena.Rent(1024);
+
+        // assert
+        Assert.Same(block.Buffer, detached.Buffer);
+        Assert.Same(large.Buffer, next.Buffer);
+        Assert.Equal(116 * 1024, next.Offset);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_FillSpareRoom_When_CompetingRentalsLeaveRoomInBlock()
+    {
+        // arrange
+        // the competing rentals run after the first one has found no room and before it gets a page
+        using var arena = new MemoryArena();
+        byte[]? block = null;
+        using var listener = new PageRentedListener(
+            () =>
+            {
+                if (block is null)
+                {
+                    block = [];
+                    block = LeaveRoomInBlock(arena);
+                }
+            });
+        listener.ThreadId = Environment.CurrentManagedThreadId;
+
+        // act
+        var segment = arena.RentDetached(16 * 1024);
+
+        // assert
+        Assert.Same(block, segment.Buffer);
+        Assert.Equal(8 * 1024, segment.Offset);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
     public void Rent_Should_UseNewBlock_When_ListenerRentsDuringMemoryRented()
     {
         // arrange
@@ -194,6 +667,43 @@ public sealed class MemoryArenaTests
         Assert.Equal(expected, isRented);
         Assert.Equal(expected ? size : 0, segment.Length);
         Assert.Equal(1, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void TryRentWithoutLeavingLargePage_Should_Decline_When_OnlySpareRoomIsLeft()
+    {
+        // arrange
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+
+        // act
+        var isRented = arena.TryRentWithoutLeavingLargePage(20 * 1024, out var segment);
+
+        // assert
+        Assert.False(isRented);
+        Assert.Null(segment.Buffer);
+        Assert.Equal(2, arena.RentedPageCount);
+    }
+
+    [Fact]
+    public void TryRentWithoutLeavingLargePage_Should_StartOnePage_When_DetachedSlabReplacedBlock()
+    {
+        // arrange
+        const int size = 74 * 1024;
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+
+        // act
+        var isFirstRented = arena.TryRentWithoutLeavingLargePage(size, out var first);
+        var isSecondRented = arena.TryRentWithoutLeavingLargePage(size, out _);
+
+        // assert
+        Assert.True(isFirstRented);
+        Assert.Equal(0, first.Offset);
+        Assert.Equal(size, first.Length);
+        Assert.False(isSecondRented);
+        Assert.Equal(3, arena.RentedPageCount);
     }
 
     [Theory]
@@ -471,6 +981,64 @@ public sealed class MemoryArenaTests
         Assert.Equal(1, arena.RentedPageCount);
     }
 
+    [Theory]
+    [InlineData(true, false, typeof(InvalidOperationException))]
+    [InlineData(true, true, typeof(ObjectDisposedException))]
+    [InlineData(false, true, typeof(ObjectDisposedException))]
+    public void RentDetached_Should_Throw_When_ArenaIsClosedWhileLockIsHeld(
+        bool isSealed,
+        bool isDisposed,
+        Type expectedException)
+    {
+        // arrange
+        // the rental finds the spare room and then waits for the arena lock
+        using var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        var segment = default(MemorySegment);
+        Exception? exception = null;
+        var isStarted = false;
+        bool isBlocked;
+
+        void RentSpareRoom()
+        {
+            Volatile.Write(ref isStarted, true);
+            segment = arena.RentDetached(16 * 1024);
+        }
+
+        var rental = new Thread(() => exception = Record.Exception(RentSpareRoom))
+        {
+            IsBackground = true
+        };
+
+        // act
+        lock (GetLock(arena))
+        {
+            rental.Start();
+            isBlocked = SpinWait.SpinUntil(
+                () => Volatile.Read(ref isStarted)
+                    && rental.ThreadState.HasFlag(ThreadState.WaitSleepJoin),
+                TimeSpan.FromSeconds(30));
+
+            if (isSealed)
+            {
+                arena.Seal();
+            }
+
+            if (isDisposed)
+            {
+                arena.Dispose();
+            }
+        }
+
+        var isCompleted = rental.Join(TimeSpan.FromSeconds(30));
+
+        // assert
+        Assert.True(isBlocked);
+        Assert.True(isCompleted);
+        Assert.IsType(expectedException, exception);
+        Assert.Null(segment.Buffer);
+    }
+
     [Fact]
     public void Dispose_Should_ReturnBlocksAndPagesToTheirPools_When_Sealed()
     {
@@ -529,6 +1097,32 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
+    public void Dispose_Should_ReturnBlockAndPage_When_DetachedSlabFillsSpareRoom()
+    {
+        // arrange
+        using var listener = new BufferEventListener();
+        var inUseBefore = listener.MeasureInUse();
+        var arena = new MemoryArena();
+        var arenaId = listener.LastArenaId;
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        arena.Seal();
+
+        // act
+        arena.Dispose();
+        var inUseAfter = listener.MeasureInUse();
+
+        // assert
+        Assert.Equal(inUseBefore, inUseAfter);
+        listener.GetMemoryEvents(arenaId).MatchInlineSnapshots(
+        [
+            "MemoryRented 32768",
+            "MemoryRented 131072",
+            "ArenaSealed 2 163840 0 4 151552"
+        ]);
+    }
+
+    [Fact]
     public void Dispose_Should_AbandonBlocksAndPages_When_NotSealed()
     {
         // arrange
@@ -555,6 +1149,53 @@ public sealed class MemoryArenaTests
             "MemoryRented 32768",
             "MemoryRented 32768",
             "ArenaAbandoned 4 229376 0 0"
+        ]);
+    }
+
+    [Fact]
+    public void Dispose_Should_AbandonOnlyRentedPages_When_BlockIsSkipped()
+    {
+        // arrange
+        using var listener = new BufferEventListener();
+        var inUseBefore = listener.MeasureInUse();
+        var arena = new MemoryArena();
+        var arenaId = listener.LastArenaId;
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+
+        // act
+        arena.Dispose();
+        var inUseAfter = listener.MeasureInUse();
+
+        // assert
+        Assert.Equal(inUseBefore, inUseAfter);
+        listener.GetMemoryEvents(arenaId).MatchInlineSnapshots(
+        [
+            "MemoryRented 32768",
+            "MemoryRented 131072",
+            "ArenaAbandoned 2 163840 0 0"
+        ]);
+    }
+
+    [Fact]
+    public void Finalizer_Should_AbandonOnlyRentedPages_When_BlockIsSkipped()
+    {
+        // arrange
+        using var listener = new BufferEventListener();
+        var inUseBefore = listener.MeasureInUse();
+        var arenaId = SkipBlockWithoutDispose(listener);
+
+        // act
+        // measuring runs the finalizers of all unreachable arenas first.
+        var inUseAfter = listener.MeasureInUse();
+
+        // assert
+        Assert.Equal(inUseBefore, inUseAfter);
+        listener.GetMemoryEvents(arenaId).MatchInlineSnapshots(
+        [
+            "MemoryRented 32768",
+            "MemoryRented 131072",
+            "ArenaAbandoned 2 163840 0 1"
         ]);
     }
 
@@ -842,6 +1483,81 @@ public sealed class MemoryArenaTests
     }
 
     [Fact]
+    public void RentDetached_Should_KeepBytesOfEverySlab_When_RentalsAreConcurrent()
+    {
+        // arrange
+        const int arenaCount = 100;
+        int[] sizes = [1000, 8 * 1024, 74 * 1024, 500, 16 * 1024, 50 * 1024, 24 * 1024, 3000, 700];
+        var overwrittenCount = 0;
+
+        // act
+        for (var i = 0; i < arenaCount; i++)
+        {
+            using var arena = new MemoryArena();
+            var segments = new MemorySegment[64];
+            Parallel.For(
+                0,
+                segments.Length,
+                j =>
+                {
+                    var size = sizes[j % sizes.Length];
+                    segments[j] = j % 2 == 0 ? arena.Rent(size) : arena.RentDetached(size);
+                    segments[j].Span.Fill((byte)(j + 1));
+                });
+            overwrittenCount += Enumerable
+                .Range(0, segments.Length)
+                .Count(j => segments[j].Span.ContainsAnyExcept((byte)(j + 1)));
+            arena.Seal();
+        }
+
+        // assert
+        Assert.Equal(0, overwrittenCount);
+    }
+
+    [Fact]
+    public void RentDetached_Should_FillSpareRoomExactly_When_RentalsCompeteForIt()
+    {
+        // arrange
+        // the current page is full, and the spare room of 24 KB holds half of the slabs
+        const int arenaCount = 100;
+        const int size = 1024;
+        var results = new List<(int SlabsInSpareRoom, int OverwrittenSlabs)>();
+
+        // act
+        for (var i = 0; i < arenaCount; i++)
+        {
+            using var arena = new MemoryArena();
+            var block = LeaveRoomInBlock(arena);
+            block.AsSpan(0, 8 * 1024).Fill(byte.MaxValue);
+            arena.Rent(4 * 1024);
+            var segments = new MemorySegment[48];
+            Parallel.For(
+                0,
+                segments.Length,
+                j =>
+                {
+                    segments[j] = arena.RentDetached(size);
+                    segments[j].Span.Fill((byte)(j + 1));
+                });
+            var overwrittenSlabs = Enumerable
+                .Range(0, segments.Length)
+                .Count(j => segments[j].Span.ContainsAnyExcept((byte)(j + 1)));
+
+            if (block.AsSpan(0, 8 * 1024).ContainsAnyExcept(byte.MaxValue))
+            {
+                overwrittenSlabs++;
+            }
+
+            results.Add((segments.Count(s => s.Buffer == block), overwrittenSlabs));
+            arena.Seal();
+        }
+
+        // assert
+        Assert.Equal(arenaCount, results.Count);
+        Assert.All(results, result => Assert.Equal((24, 0), result));
+    }
+
+    [Fact]
     public async Task Rent_Should_Throw_When_ArenaIsDisposedAfterBlockIsAdded()
     {
         // arrange
@@ -923,6 +1639,28 @@ public sealed class MemoryArenaTests
         ];
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_lock")]
+    private static extern ref Lock GetLock(MemoryArena arena);
+
+    // Leaves 24 KB of room in the returned block and 4 KB in the large page the arena stands on.
+    private static byte[] LeaveRoomInBlock(MemoryArena arena)
+    {
+        var block = arena.Rent(8 * 1024).Buffer;
+        arena.Rent(74 * 1024);
+        arena.Rent(50 * 1024);
+        return block;
+    }
+
+    // Not inlined, so the arena is unreachable once the method returns.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long SkipBlockWithoutDispose(BufferEventListener listener)
+    {
+        var arena = new MemoryArena();
+        LeaveRoomInBlock(arena);
+        arena.RentDetached(16 * 1024);
+        return listener.LastArenaId;
+    }
+
     // Not inlined, so the arena is unreachable once the method returns.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (long ArenaId, byte[][] Arrays) RentWithoutDispose(
@@ -998,6 +1736,7 @@ public sealed class MemoryArenaTests
         private const string PoolSourceName = "HotChocolate-Buffers-FixedSizeArrayPool";
 
         private readonly ConcurrentQueue<(string? Name, object?[] Payload)> _arenaEvents = [];
+        private readonly ConcurrentQueue<(string? Name, object?[] Payload)> _poolEvents = [];
         private readonly List<EventSource> _sources = [];
 
         // The number of arrays in use by pool ID.
@@ -1040,6 +1779,23 @@ public sealed class MemoryArenaTests
                 .Select(e => $"{e.Name} {string.Join(' ', e.Payload.Skip(1))}")
                 .ToArray();
 
+        /// <summary>
+        /// Gets the names of the rent and return events of the block that was rented last.
+        /// </summary>
+        public string?[] GetEventsOfLastRentedBlock()
+        {
+            var blockId = _poolEvents
+                .Last(e => e.Name == "BufferRented"
+                    && (int)e.Payload[2]! == FixedSizeArrayPoolKinds.ArenaBlock)
+                .Payload[0];
+
+            return _poolEvents
+                .Where(e => e.Name is "BufferRented" or "BufferReturned"
+                    && Equals(e.Payload[0], blockId))
+                .Select(e => e.Name)
+                .ToArray();
+        }
+
         protected override void OnEventSourceCreated(EventSource eventSource)
         {
             if (eventSource.Name is ArenaSourceName or PoolSourceName)
@@ -1062,9 +1818,14 @@ public sealed class MemoryArenaTests
                     MemoryRented?.Invoke();
                 }
             }
-            else if (eventData.EventName == "BufferReturned")
+            else
             {
-                _inUse[(int)payload[2]!] = (int)payload[3]!;
+                _poolEvents.Enqueue((eventData.EventName, payload));
+
+                if (eventData.EventName == "BufferReturned")
+                {
+                    _inUse[(int)payload[2]!] = (int)payload[3]!;
+                }
             }
         }
 
@@ -1080,12 +1841,13 @@ public sealed class MemoryArenaTests
     }
 
     /// <summary>
-    /// Runs an action whenever the thread <see cref="ThreadId"/> rents a page from the pool, before
-    /// the renter gets the page.
+    /// Runs an action whenever the pool reports a page that the thread <see cref="ThreadId"/> has
+    /// rented.
     /// </summary>
     private sealed class PageRentedListener : EventListener
     {
         private readonly Action _onPageRented;
+        private int _rentCount;
 
         public PageRentedListener(Action onPageRented)
         {
@@ -1095,10 +1857,21 @@ public sealed class MemoryArenaTests
 
         public int ThreadId { get; set; }
 
+        /// <summary>
+        /// Gets how many pages all threads have rented from the pool.
+        /// </summary>
+        public int RentCount => Volatile.Read(ref _rentCount);
+
         protected override void OnEventWritten(EventWrittenEventArgs eventData)
         {
-            if (eventData.EventName == nameof(JsonMemoryEventSource.BufferRented)
-                && Environment.CurrentManagedThreadId == ThreadId)
+            if (eventData.EventName != nameof(JsonMemoryEventSource.BufferRented))
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _rentCount);
+
+            if (Environment.CurrentManagedThreadId == ThreadId)
             {
                 _onPageRented();
             }

@@ -427,6 +427,72 @@ public sealed class GraphQLHttpResponseArenaReadTests
     }
 
     [Fact]
+    public async Task ReadAsResult_Should_ReadBodyIntoOneChunk_When_DetachedSlabReplacedBlock()
+    {
+        // arrange
+        // the detached slab fills the rest of the block, and the large page is full
+        const int payloadLength = 100_000;
+        var payload = CreatePayload(payloadLength);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+        using var response = CreateResponse(stream, payloadLength, "utf-8");
+        using var arena = new MemoryArena();
+        arena.Rent(16 * 1024);
+        arena.Rent(64 * 1024);
+        arena.Rent(64 * 1024);
+        arena.RentDetached(16 * 1024);
+
+        // act
+        using var document = await response.ReadAsResultAsync(
+            arena,
+            TestContext.Current.CancellationToken);
+        var bytesOnNewPage = arena.Rent(1).Offset;
+        arena.Seal();
+
+        // assert
+        // the arena holds one block and two large pages, and the token rows take 1024 bytes
+        Assert.Equal(payload, document.Root.GetRawText());
+        Assert.Equal(2, stream.ReadCount);
+        Assert.Equal(payloadLength + 1 + 1024, bytesOnNewPage);
+        Assert.Equal(3, arena.RentedPageCount);
+    }
+
+    [Theory]
+    [InlineData(new[] { 7167, 106_495, 24_575, 102_399 }, 4)]
+    [InlineData(new[] { 29_695, 129_023, 1023, 32_767, 107_519, 67_583 }, 5)]
+    public async Task ReadAsResult_Should_ReadLastBodyIntoOneChunk_When_BodiesShareAnArena(
+        int[] payloadLengths,
+        int expectedPageCount)
+    {
+        // arrange
+        // the last body gets a chunk of its own only when the arena stands on a block or has room
+        var payloads = payloadLengths.Select(CreatePayload).ToArray();
+        using var arena = new MemoryArena();
+        var results = new List<string>();
+        var lastReadCount = 0;
+
+        // act
+        foreach (var payload in payloads)
+        {
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            var stream = new FragmentedStream(bytes, int.MaxValue, asynchronous: false);
+            using var response = CreateResponse(stream, bytes.Length, "utf-8");
+            using var document = await response.ReadAsResultAsync(
+                arena,
+                TestContext.Current.CancellationToken);
+            results.Add(document.Root.GetRawText());
+            lastReadCount = stream.ReadCount;
+        }
+
+        arena.Seal();
+
+        // assert
+        Assert.Equal(payloads, results);
+        Assert.Equal(2, lastReadCount);
+        Assert.Equal(expectedPageCount, arena.RentedPageCount);
+    }
+
+    [Fact]
     public async Task ReadAsResult_Should_RentOnlyDataChunks_When_ArenaHasNoCurrentPage()
     {
         // arrange
