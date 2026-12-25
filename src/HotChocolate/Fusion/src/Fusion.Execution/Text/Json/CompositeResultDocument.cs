@@ -5,7 +5,9 @@ using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Nodes;
+using HotChocolate.Fusion.Types;
 using HotChocolate.Text.Json;
+using HotChocolate.Types;
 
 namespace HotChocolate.Fusion.Text.Json;
 
@@ -567,33 +569,132 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Upgrades an interface-typed element produced by an <c>@interfaceObject</c> stand-in to its
-    /// recovered concrete type. A new object is created with the concrete selection set, the
-    /// interface-declared fields already completed on the old object are carried over by response
-    /// name, and <paramref name="element"/> is re-pointed at the concrete object so the covering
-    /// lookup can complete the identity-dependent fields.
+    /// recovered concrete type, which <paramref name="concreteSelectionSet"/> describes. Completed
+    /// values that the concrete type accepts are kept by response name.
     /// </summary>
     internal void UpgradeObject(CompositeResultElement element, SelectionSet concreteSelectionSet)
     {
-        var newObject = CreateObject(element.Cursor, concreteSelectionSet);
+        var newObject = CarryObject(
+            _metaDb.GetLocationCursor(element.Cursor),
+            element.AssertSelectionSet(),
+            element.Cursor,
+            concreteSelectionSet);
 
-        foreach (var property in element.EnumerateObject())
+        AssignCompositeValue(element, newObject);
+    }
+
+    /// <summary>
+    /// Creates an object for <paramref name="selectionSet"/> below <paramref name="parent"/> that
+    /// holds the values of the object at <paramref name="source"/> by response name.
+    /// </summary>
+    private CompositeResultElement CarryObject(
+        Cursor source,
+        SelectionSet sourceSelectionSet,
+        Cursor parent,
+        SelectionSet selectionSet)
+    {
+        var target = CreateObject(parent, selectionSet);
+
+        foreach (var sourceSelection in sourceSelectionSet.Selections)
         {
-            var selection = property.Selection;
-
-            // __typename is synthesized from the concrete selection set; the interface-named
-            // placeholder on the opaque object must never overwrite it.
-            if (selection is null || selection.Field.IsIntrospectionField)
+            // __typename is synthesized from the new selection set; the interface-named
+            // placeholder on an opaque object must never overwrite it.
+            if (sourceSelection.Field.IsIntrospectionField
+                || !selectionSet.TryGetSelection(
+                    sourceSelection.Utf8ResponseName,
+                    out var selection))
             {
                 continue;
             }
 
-            if (newObject.TryGetProperty(selection.Utf8ResponseName, out var slot))
+            CarryValue(
+                source + GetValueRowOffset(sourceSelectionSet, sourceSelection),
+                target.Cursor + GetValueRowOffset(selectionSet, selection),
+                selection);
+        }
+
+        return target;
+    }
+
+    /// <summary>
+    /// Assigns the value of the slot at <paramref name="source"/> to the slot at
+    /// <paramref name="target"/>, which belongs to <paramref name="selection"/>. The slot stays
+    /// undefined when the value is undefined or an object that the field type does not accept.
+    /// </summary>
+    private void CarryValue(Cursor source, Cursor target, Selection selection)
+    {
+        var row = _metaDb.Get(source);
+        var location = row.Location;
+
+        if (row.TokenType is ElementTokenType.Reference)
+        {
+            var value = new Cursor(location);
+
+            if (selection.IsLeaf)
             {
-                AssignCompositeValue(slot, property.Value);
+                // A list of leaf values has no selection sets, so its rows are used as they are.
+                _metaDb.SetParent(value, target);
+            }
+            else if (TryCarryObjectOrList(value, target, selection, out var carried))
+            {
+                location = carried.Value;
+            }
+            else
+            {
+                return;
             }
         }
 
-        AssignCompositeValue(element, newObject);
+        _metaDb.ReplacePreserveParent(
+            cursor: target,
+            tokenType: row.TokenType,
+            location: location,
+            sizeOrLength: row.SizeOrLength,
+            sourceDocumentId: row.SourceDocumentId,
+            flags: row.Flags);
+    }
+
+    private bool TryCarryObjectOrList(
+        Cursor source,
+        Cursor parent,
+        Selection selection,
+        out Cursor carried)
+    {
+        var row = _metaDb.Get(source);
+
+        if (row.TokenType is ElementTokenType.StartArray)
+        {
+            var length = row.SizeOrLength;
+            var array = CreateArray(parent, length);
+
+            // The first element is at +1 after StartArray.
+            for (var i = 1; i <= length; i++)
+            {
+                CarryValue(source + i, array.Cursor + i, selection);
+            }
+
+            carried = array.Cursor;
+            return true;
+        }
+
+        var sourceSelectionSet = _operation.GetSelectionSetById(row.OperationReferenceId);
+        var type = sourceSelectionSet.Type;
+
+        // The concrete type can narrow the field to an object type or to another interface.
+        if (type is not FusionObjectTypeDefinition objectType)
+        {
+            // An object that is still interface-typed takes the type of the field.
+            type = (IComplexTypeDefinition)selection.NamedType;
+        }
+        else if (!selection.NamedType.IsPossibleType(objectType))
+        {
+            carried = default;
+            return false;
+        }
+
+        var selectionSet = selection.GetSelectionSet(type)!;
+        carried = CarryObject(source, sourceSelectionSet, parent, selectionSet).Cursor;
+        return true;
     }
 
     internal CompositeResultElement CreateArray(Cursor parent, int length)

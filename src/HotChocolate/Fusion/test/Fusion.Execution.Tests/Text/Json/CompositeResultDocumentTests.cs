@@ -187,6 +187,179 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
     }
 
     [Fact]
+    public void GetProperty_Should_ReturnCarriedObjectAndList_When_TargetWasUpgraded()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+        var first = document.Data.GetProperty("first");
+
+        // act
+        var dimension = first.GetProperty("dimension");
+        var reviews = first.GetProperty("reviews");
+
+        // assert
+        Assert.Equal(JsonValueKind.Object, dimension.ValueKind);
+        Assert.Equal(JsonValueKind.Array, reviews.ValueKind);
+        Assert.Equal("first.dimension.width", dimension.GetProperty("width").Path.ToString());
+        Assert.Equal("first.reviews[0].body", reviews[0].GetProperty("body").Path.ToString());
+        Assert.Equal(reviews.Cursor, reviews[0].Parent.Cursor);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WriteDataTo_Should_WriteCarriedValues_When_TargetWasUpgraded(bool hasNullMarkers)
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+
+        if (hasNullMarkers)
+        {
+            document.Data.GetProperty("second").SetNullMarker();
+        }
+
+        // act
+        var json = WriteData(document, indented: false);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {"first":{"dimension":{"width":3},"reviews":[{"body":"Great"}]},"second":null}
+            """);
+    }
+
+    [Fact]
+    public void UpgradeObject_Should_KeepNullMarker_When_CarriedObjectIsMarked()
+    {
+        // arrange
+        using var document = CreateCompletedDocument(dimensionFields: "width");
+        var first = document.Data.GetProperty("first");
+        first.GetProperty("dimension").SetNullMarker();
+
+        // act
+        UpgradeFirst(document);
+
+        // assert
+        Assert.True(first.GetProperty("dimension").IsNullMarker);
+        WriteData(document, indented: false).MatchInlineSnapshot(
+            """
+            {"first":{"dimension":null,"reviews":[{"body":"Great"}]},"second":null}
+            """);
+    }
+
+    [Fact]
+    public void UpgradeObject_Should_ReuseListRows_When_CarriedListHoldsLeafValues()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            type Query {
+              product: Product
+            }
+
+            type Product {
+              tags: [String!]
+            }
+            """);
+        var plan = PlanOperation(
+            schema,
+            "{ first: product { tags } second: product { tags } }");
+        var operation = plan.Operation;
+        using var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            operation,
+            includeFlags: 0);
+        var payload = """{"tag":"new"}"""u8.ToArray();
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+        var first = document.Data.GetProperty("first");
+        first.SetObjectValue(operation.GetSelectionSet(first.AssertSelection()));
+        var tags = first.GetProperty("tags");
+        tags.SetArrayValue(1);
+        tags[0].SetLeafValue(source.Root.GetProperty("tag"));
+        var item = tags[0].Cursor;
+
+        // act
+        UpgradeFirst(document);
+
+        // assert
+        var carriedTags = first.GetProperty("tags");
+        Assert.NotEqual(tags.Cursor, carriedTags.Cursor);
+        Assert.Equal(item, carriedTags[0].Cursor);
+        Assert.Equal(carriedTags.Cursor, carriedTags[0].Parent.Cursor);
+        WriteData(document, indented: true).MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "tags": [
+                  "new"
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Fact]
+    public void WriteDataTo_Should_WriteCarriedValues_When_OutputIsIndented()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+
+        // act
+        var json = WriteData(document, indented: true);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "dimension": {
+                  "width": 3
+                },
+                "reviews": [
+                  {
+                    "body": "Great"
+                  }
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Fact]
+    public void WriteDataTo_Should_WritePendingField_When_UpgradeSelectsMoreOfCarriedObject()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width height");
+
+        // act
+        var json = WriteData(document, indented: true);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "dimension": {
+                  "width": 3,
+                  "height": null
+                },
+                "reviews": [
+                  {
+                    "body": "Great"
+                  }
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Fact]
     public void Add_SourceResult_Leaf_Value()
     {
         // arrange
@@ -1742,5 +1915,91 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         Assert.Equal(2, allocatedPath.UnsafeGetBackingArray()!.Length);
         Assert.NotSame(pooledPath.UnsafeGetBackingArray(), allocatedPath.UnsafeGetBackingArray());
         Assert.Equal(pooledPath, allocatedPath);
+    }
+
+    /// <summary>
+    /// Creates a document whose completed <c>first</c> object was upgraded to the selection set of
+    /// <c>second</c>, which selects <paramref name="dimensionFields"/> of the dimension.
+    /// </summary>
+    private static CompositeResultDocument CreateUpgradedDocument(string dimensionFields)
+    {
+        var document = CreateCompletedDocument(dimensionFields);
+        UpgradeFirst(document);
+        return document;
+    }
+
+    private static void UpgradeFirst(CompositeResultDocument document)
+    {
+        var second = document.Data.GetProperty("second").AssertSelection();
+        document.UpgradeObject(
+            document.Data.GetProperty("first"),
+            document.Data.Operation.GetSelectionSet(second));
+    }
+
+    /// <summary>
+    /// Creates a document whose <c>first</c> object is completed and whose <c>second</c> object,
+    /// which selects <paramref name="dimensionFields"/> of the dimension, is undefined.
+    /// </summary>
+    private static CompositeResultDocument CreateCompletedDocument(string dimensionFields)
+    {
+        var schema = ComposeSchema(
+            """
+            type Query {
+              product: Product
+            }
+
+            type Product {
+              dimension: Dimension
+              reviews: [Review!]
+            }
+
+            type Dimension {
+              width: Int
+              height: Int
+            }
+
+            type Review {
+              body: String
+            }
+            """);
+        var plan = PlanOperation(
+            schema,
+            $$"""
+            {
+              first: product { dimension { width } reviews { body } }
+              second: product { dimension { {{dimensionFields}} } reviews { body } }
+            }
+            """);
+        var operation = plan.Operation;
+        var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            operation,
+            includeFlags: 0);
+        var payload = """{"width":3,"body":"Great"}"""u8.ToArray();
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+
+        var first = document.Data.GetProperty("first");
+        first.SetObjectValue(operation.GetSelectionSet(first.AssertSelection()));
+
+        var dimension = first.GetProperty("dimension");
+        dimension.SetObjectValue(operation.GetSelectionSet(dimension.AssertSelection()));
+        dimension.GetProperty("width").SetLeafValue(source.Root.GetProperty("width"));
+
+        var reviews = first.GetProperty("reviews");
+        reviews.SetArrayValue(1);
+        reviews[0].SetObjectValue(operation.GetSelectionSet(reviews.AssertSelection()));
+        reviews[0].GetProperty("body").SetLeafValue(source.Root.GetProperty("body"));
+
+        return document;
+    }
+
+    private static string WriteData(CompositeResultDocument document, bool indented)
+    {
+        using var buffer = new PooledArrayWriter();
+        document.WriteDataTo(new JsonWriter(buffer, new JsonWriterOptions { Indented = indented }));
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }

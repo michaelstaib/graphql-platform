@@ -253,6 +253,9 @@
   <data name="ThrowHelper_ReadInvalidUTF16" xml:space="preserve">
     <value>Cannot read invalid UTF-16 JSON text as string. Invalid surrogate value: '{0}'.</value>
   </data>
+  <data name="ThrowHelper_ResponseNameNotSelected" xml:space="preserve">
+    <value>The result object has no field with the response name '{0}'.</value>
+  </data>
   <data name="VariableValueCollection_VariableAlreadyExists" xml:space="preserve">
     <value>The variable '{0}' already exists in the variable value collection.</value>
   </data>

@@ -14,6 +14,7 @@ using HotChocolate.Fusion.Language;
 using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Types;
 using HotChocolate.Language;
+using HotChocolate.Text.Json;
 using FusionNameNode = HotChocolate.Fusion.Language.NameNode;
 using IntValueNode = HotChocolate.Language.IntValueNode;
 using StringValueNode = HotChocolate.Language.StringValueNode;
@@ -4919,6 +4920,723 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void GetResultPaths_Should_ReturnCarriedObjects_When_InterfaceObjectsWereUpgraded()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        var stats = SelectionPath.Root.AppendField("trendingMedia").AppendField("stats");
+        var document = fixture.Store.Result;
+        var layoutVersion = document.LayoutVersion;
+        var shapeVersion = document.ShapeVersion;
+        var before = fixture.Store.GetResultPaths(stats);
+        fixture.UpgradeMedia();
+
+        // act
+        var after = fixture.Store.GetResultPaths(stats);
+
+        // assert
+        // paths to the replaced slots have the same names but other selection IDs
+        var media = document.Data.GetProperty("trendingMedia");
+        CompactPath[] current =
+        [
+            media[0].GetProperty("stats").CompactPath,
+            media[1].GetProperty("stats").CompactPath
+        ];
+        Assert.NotEqual(layoutVersion, document.LayoutVersion);
+        Assert.NotEqual(shapeVersion, document.ShapeVersion);
+        Assert.Equal(current, after.ToArray());
+        RenderResultPaths(fixture.Store, [before, after]).MatchInlineSnapshot(
+            """
+            [trendingMedia[0].stats, trendingMedia[1].stats]
+            [trendingMedia[0].stats, trendingMedia[1].stats]
+            """);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResult_Should_CompleteCarriedObjects_When_InterfaceObjectsWereUpgraded(
+        bool lookupStartsBeforeUpgrade)
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        ImmutableArray<VariableValues> lookups;
+
+        if (lookupStartsBeforeUpgrade)
+        {
+            lookups = fixture.CreateLookups("c");
+            fixture.UpgradeMedia();
+        }
+        else
+        {
+            fixture.UpgradeMedia();
+            lookups = fixture.CreateLookups("c");
+        }
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":10}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // assert
+        Assert.Null(fixture.Store.Errors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": {
+                    "views": 1,
+                    "rating": 10
+                  }
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResult_Should_NullCarriedObject_When_NonNullFieldBelowItIsNull(
+        bool lookupStartsBeforeUpgrade)
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        ImmutableArray<VariableValues> lookups;
+
+        if (lookupStartsBeforeUpgrade)
+        {
+            lookups = fixture.CreateLookups("c");
+            fixture.UpgradeMedia();
+        }
+        else
+        {
+            fixture.UpgradeMedia();
+            lookups = fixture.CreateLookups("c");
+        }
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":null}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // assert
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_KeepNulledObject_When_InterfaceObjectIsUpgradedAfterwards()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        fixture.AddLookupResults(
+            "c",
+            fixture.CreateLookups("c"),
+            """{"data":{"statsById":{"rating":null}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // act
+        fixture.UpgradeMedia();
+
+        // assert
+        var media = fixture.Store.Result.Data.GetProperty("trendingMedia");
+        var stats = media[0].GetProperty("stats");
+        Assert.Equal(JsonValueKind.Null, stats.ValueKind);
+        Assert.True(stats.IsNullOrInvalidated);
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_CompleteRepeatedTargets_When_InterfaceObjectsWereUpgraded()
+    {
+        // arrange
+        // both media have the same stats, so one lookup has two targets
+        using var fixture = new InterfaceObjectStoreFixture(secondStatsId: "s1");
+        var lookups = fixture.CreateLookups("c");
+        fixture.UpgradeMedia();
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":10}}}""");
+
+        // assert
+        Assert.Equal(1, Assert.Single(lookups).AdditionalPaths.Length);
+        Assert.Null(fixture.Store.Errors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": {
+                    "views": 1,
+                    "rating": 10
+                  }
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 10
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_ApplyPocketedError_When_UpgradeMakesFieldReachable()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture(
+            "{ trendingMedia { __typename stats { views } ... on Book { stats { rating } } } }");
+        var media = fixture.Store.Result.Data.GetProperty("trendingMedia");
+        var ratingPath = media[0].GetProperty("stats").Path.Append("rating");
+        Assert.False(fixture.Store.TryGetResult(ratingPath, out _));
+        fixture.Store.PocketError(ratingPath, ErrorBuilder.New().SetMessage("boom").Build());
+
+        // act
+        fixture.UpgradeMedia();
+
+        // assert
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("boom", error.Message);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        Assert.False(fixture.Store.HasPocketedErrors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_UpgradeCarriedObjects_When_LookupBringsTheirConcreteTypes()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              title: String
+              related: Media @implement
+              recommendations: [Media] @implement
+            }
+
+            type Movie implements Media @key(fields: "id") {
+              id: ID!
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Media
+              recommendations: [Media]
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              trendingMedia {
+                related { id }
+                recommendations { id }
+                ... on Book {
+                  related { ... on Book { title } }
+                  recommendations { ... on Book { title } }
+                }
+              }
+            }
+            """,
+            """
+            {"data":{"trendingMedia":[{
+              "id":"m1",
+              "related":{"id":"m2"},
+              "recommendations":[{"id":"m3"},{"id":"m4"}]}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia")[0];
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            media.CompactPath,
+            """
+            {"data":{"mediaById":{
+              "__typename":"Book",
+              "related":{"__typename":"Book","title":"Two"},
+              "recommendations":[{"__typename":"Book","title":"Three"},{"__typename":"Movie"}]}}}
+            """);
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                """
+                {
+                  __typename
+                  related { __typename title }
+                  recommendations { __typename title }
+                }
+                """),
+            schema);
+
+        // act
+        var canContinue = store.AddPartialResult(
+            SelectionPath.Root.AppendField("mediaById"),
+            lookup,
+            lookupSelections,
+            lookup.HasErrors);
+
+        // assert
+        Assert.True(canContinue);
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "m2",
+                    "title": "Two"
+                  },
+                  "recommendations": [
+                    {
+                      "id": "m3",
+                      "title": "Three"
+                    },
+                    {
+                      "id": "m4"
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_UpgradeCarriedObjects_When_ConcreteTypeNarrowsTheInterface()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+              itemById(id: ID!): Item @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            interface Titled implements Item {
+              id: ID!
+              title: String
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              related: Titled @implement
+              recommendations: [Titled] @implement
+            }
+
+            type Novel implements Titled & Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Item
+              recommendations: [Item]
+            }
+
+            type Item @interfaceObject @key(fields: "id") {
+              id: ID!
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              trendingMedia {
+                related { id }
+                recommendations { id }
+                ... on Book {
+                  related { title }
+                  recommendations { title }
+                }
+              }
+            }
+            """,
+            """
+            {"data":{"trendingMedia":[{
+              "id":"m1",
+              "related":{"id":"i1"},
+              "recommendations":[{"id":"i2"}]}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia")[0];
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            media.CompactPath,
+            """
+            {"data":{"mediaById":{
+              "__typename":"Book",
+              "related":{"__typename":"Novel","title":"One"},
+              "recommendations":[{"__typename":"Novel","title":"Two"}]}}}
+            """);
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                """
+                {
+                  __typename
+                  related { __typename title }
+                  recommendations { __typename title }
+                }
+                """),
+            schema);
+
+        // act
+        var canContinue = store.AddPartialResult(
+            SelectionPath.Root.AppendField("mediaById"),
+            lookup,
+            lookupSelections,
+            lookup.HasErrors);
+
+        // assert
+        Assert.True(canContinue);
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "i1",
+                    "title": "One"
+                  },
+                  "recommendations": [
+                    {
+                      "id": "i2",
+                      "title": "Two"
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_NotCarryObject_When_ConcreteTypeDoesNotAcceptItsType()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+              itemById(id: ID!): Item @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              related: Novel @implement
+            }
+
+            type Novel implements Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+
+            type Photo implements Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Item
+            }
+
+            type Item @interfaceObject @key(fields: "id") {
+              id: ID!
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ trendingMedia { related { id } ... on Book { related { title } } } }",
+            """
+            {"data":{"trendingMedia":[
+              {"id":"m1","related":{"id":"p1"}},
+              {"id":"m2","related":{"id":"n2"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia");
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                "{ __typename related { __typename id title } }"),
+            schema);
+
+        // the related items get their concrete types before the media do
+        (CompactPath Path, string Payload)[] lookups =
+        [
+            (
+                media[0].GetProperty("related").CompactPath,
+                """{"data":{"entity":{"__typename":"Photo"}}}"""
+            ),
+            (
+                media[1].GetProperty("related").CompactPath,
+                """{"data":{"entity":{"__typename":"Novel"}}}"""
+            ),
+            (
+                media[0].CompactPath,
+                """
+                {"data":{"entity":{
+                  "__typename":"Book",
+                  "related":{"__typename":"Novel","id":"n1","title":"One"}}}}
+                """
+            ),
+            (
+                media[1].CompactPath,
+                """
+                {"data":{"entity":{
+                  "__typename":"Book",
+                  "related":{"__typename":"Novel","title":"Two"}}}}
+                """
+            )
+        ];
+
+        // act
+        foreach (var (path, payload) in lookups)
+        {
+            var result = CreateSourceSchemaResult(sourceArena, path, payload);
+            Assert.True(
+                store.AddPartialResult(
+                    SelectionPath.Root.AppendField("entity"),
+                    result,
+                    lookupSelections,
+                    result.HasErrors));
+        }
+
+        // assert
+        Assert.Null(store.Errors);
+        Assert.Equal("Novel", media[0].GetProperty("related").AssertSelectionSet().Type.Name);
+        Assert.Equal("Novel", media[1].GetProperty("related").AssertSelectionSet().Type.Name);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "n1",
+                    "title": "One"
+                  }
+                },
+                {
+                  "related": {
+                    "id": "n2",
+                    "title": "Two"
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void FinalizeInaccessibleRuntimeTypes_Should_PropagateNull_When_CarriedMemberIsInaccessible()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              result: SearchResult!
+            }
+
+            union SearchResult = Public | Hidden
+
+            type Public {
+              name: String
+            }
+
+            type Hidden @inaccessible {
+              name: String
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ trendingMedia { __typename result { __typename } } }",
+            """{"data":{"trendingMedia":[{"id":"m1","result":{"__typename":"Hidden"}}]}}""",
+            resultArena,
+            sourceArena);
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            store.Result.Data.GetProperty("trendingMedia")[0].CompactPath,
+            """{"data":{"mediaById":{"__typename":"Book"}}}""");
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet("{ __typename }"),
+            schema);
+        Assert.True(
+            store.AddPartialResult(
+                SelectionPath.Root.AppendField("mediaById"),
+                lookup,
+                lookupSelections,
+                lookup.HasErrors));
+
+        // act
+        store.FinalizePocketedErrors();
+
+        // assert
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                null
+              ]
+            }
+            """);
+    }
+
+    [Fact]
     public void AdditionalPaths_Should_Throw_When_StoreWasCleaned()
     {
         // arrange
@@ -5282,6 +6000,157 @@ public sealed class FetchResultStoreTests : FusionTestBase
         }
 
         public FetchResultStore Store { get; }
+
+        public void Dispose()
+        {
+            Store.Dispose();
+            _resultArena.Dispose();
+            _sourceArena.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A store that holds two media of an <c>@interfaceObject</c> stand-in with their stats. The
+    /// lookup on schema <c>a</c> brings the concrete types and the one on <c>c</c> the ratings.
+    /// </summary>
+    private sealed class InterfaceObjectStoreFixture : IDisposable
+    {
+        private readonly MemoryArena _resultArena = new();
+        private readonly MemoryArena _sourceArena = new();
+        private readonly Dictionary<string, OperationExecutionNode> _nodes;
+
+        public InterfaceObjectStoreFixture(
+            string operationText = "{ trendingMedia { __typename stats { views rating } } }",
+            string secondStatsId = "s2")
+        {
+            var schema = ComposeSchema(
+                """
+                # name: a
+                type Query {
+                  mediaById(id: ID!): Media @lookup
+                }
+
+                interface Media {
+                  id: ID!
+                }
+
+                type Book implements Media @key(fields: "id") {
+                  id: ID!
+                }
+
+                type Movie implements Media @key(fields: "id") {
+                  id: ID!
+                }
+                """,
+                """
+                # name: b
+                type Query {
+                  trendingMedia: [Media]
+                  mediaByKey(id: ID!): Media @lookup @internal
+                }
+
+                type Media @interfaceObject @key(fields: "id") {
+                  id: ID!
+                  stats: Stats
+                }
+
+                type Stats @key(fields: "id") {
+                  id: ID!
+                  views: Int!
+                }
+                """,
+                """
+                # name: c
+                type Query {
+                  statsById(id: ID!): Stats @lookup @internal
+                }
+
+                type Stats @key(fields: "id") {
+                  id: ID!
+                  rating: Int!
+                }
+                """);
+            var plan = PlanOperation(schema, operationText);
+
+            // an operation can fetch from a schema again, the first fetch has the lowest ID
+            _nodes = plan.AllNodes
+                .OfType<OperationExecutionNode>()
+                .OrderBy(node => node.Id)
+                .DistinctBy(node => node.SchemaName)
+                .ToDictionary(node => node.SchemaName!);
+
+            Store = new FetchResultStore();
+            Store.Initialize(
+                _resultArena,
+                schema,
+                DefaultErrorHandler.Default,
+                plan.Operation,
+                ErrorHandlingMode.Propagate,
+                includeFlags: default,
+                deferFlags: default,
+                pathSegmentLocalPoolCapacity: 16);
+
+            var media = CreateSourceSchemaResult(
+                _sourceArena,
+                CompactPath.Root,
+                $$$"""
+                {"data":{"trendingMedia":[
+                  {"id":"m1","stats":{"id":"s1","views":1}},
+                  {"id":"m2","stats":{"id":"{{{secondStatsId}}}","views":2}}]}}
+                """);
+            Assert.True(
+                Store.AddPartialResult(
+                    SelectionPath.Root,
+                    media,
+                    _nodes["b"].ResultSelectionSet,
+                    media.HasErrors));
+        }
+
+        public FetchResultStore Store { get; }
+
+        /// <summary>
+        /// Merges the concrete types, which upgrades the first media to a book and the second to
+        /// a movie.
+        /// </summary>
+        public void UpgradeMedia()
+            => AddLookupResults(
+                "a",
+                CreateLookups("a"),
+                """{"data":{"mediaById":{"__typename":"Book"}}}""",
+                """{"data":{"mediaById":{"__typename":"Movie"}}}""");
+
+        public ImmutableArray<VariableValues> CreateLookups(string schemaName)
+        {
+            var node = _nodes[schemaName];
+            return Store.CreateVariableValueSets(node.Target, [], node.Requirements);
+        }
+
+        /// <summary>
+        /// Merges one payload per lookup and asserts that the execution can continue after each.
+        /// </summary>
+        public void AddLookupResults(
+            string schemaName,
+            ImmutableArray<VariableValues> lookups,
+            params string[] payloads)
+        {
+            Assert.Equal(payloads.Length, lookups.Length);
+            var node = _nodes[schemaName];
+
+            for (var i = 0; i < lookups.Length; i++)
+            {
+                var payload = Encoding.UTF8.GetBytes(payloads[i]);
+                var result = new SourceSchemaResult(
+                    lookups[i].Path,
+                    SourceResultDocument.Parse(_sourceArena, payload, payload.Length),
+                    additionalPaths: lookups[i].AdditionalPaths);
+                Assert.True(
+                    Store.AddPartialResult(
+                        node.Source,
+                        result,
+                        node.ResultSelectionSet,
+                        result.HasErrors));
+            }
+        }
 
         public void Dispose()
         {
@@ -5768,6 +6637,19 @@ public sealed class FetchResultStoreTests : FusionTestBase
         using var buffer = new PooledArrayWriter();
         store.Result.Data.WriteTo(buffer);
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Writes the data as a minimized response and indents that JSON for the snapshot.
+    /// </summary>
+    private static string RenderResponseData(FetchResultStore store)
+    {
+        using var buffer = new PooledArrayWriter();
+        store.Result.WriteDataTo(new JsonWriter(buffer, new JsonWriterOptions()));
+        using var data = JsonDocument.Parse(buffer.WrittenMemory);
+        return JsonSerializer.Serialize(
+            data.RootElement,
+            new JsonSerializerOptions { WriteIndented = true });
     }
 
     private static void PadSourceWriterTo(FetchResultStore store, int position)
