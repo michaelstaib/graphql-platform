@@ -367,7 +367,7 @@ public sealed partial class HttpSourceSchemaClient
     {
         var onSourceSchemaResult = _configuration.OnSourceSchemaResult;
 
-        if (onSourceSchemaResult is null)
+        if (onSourceSchemaResult is null && sink.AcceptsAliasBatches)
         {
             var mergeItems = ArrayPool<AliasBatchMergeItem>.Shared.Rent(itemCount);
             var handedOff = false;

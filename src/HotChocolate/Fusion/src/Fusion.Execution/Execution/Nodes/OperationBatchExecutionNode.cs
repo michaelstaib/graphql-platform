@@ -505,6 +505,8 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
         /// </summary>
         public bool IsFailed { get; private set; }
 
+        public bool AcceptsAliasBatches => true;
+
         public bool TryOnSingleDocumentNoErrors(SourceResultDocument document)
         {
             var pendingMerge = default(PendingMerge);
@@ -695,6 +697,8 @@ public sealed class OperationBatchExecutionNode : ExecutionNode
         /// Gets whether queueing a result was canceled, which stops reading the batch.
         /// </summary>
         public bool IsCanceled { get; private set; }
+
+        public bool AcceptsAliasBatches => true;
 
         public bool TryOnAliasBatchNoErrors(
             SourceResultDocument document,

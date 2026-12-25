@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using HotChocolate.Execution;
 #if !NITRO
@@ -216,18 +217,14 @@ internal static class ThrowHelper
     public static HttpRequestException SocketFailed(Exception exception)
         => new(exception.Message, exception);
 
-    public static InvalidOperationException RequestBodyTooLarge()
-        => new(FusionExecutionResources.DirectHttp11SendBuffer_RequestBodyTooLarge);
+    public static HttpRequestException SocketFailed(SocketError error)
+        => SocketFailed(new SocketException((int)error));
 
     public static NotSupportedException HeaderCaptureNotSupported()
         => new();
 
     public static ArgumentOutOfRangeException ErrorHandlingModeOutOfRange(string paramName)
         => new(paramName);
-
-    public static InvalidOperationException PropagatedHeadersChanged()
-        => new(FusionExecutionResources
-            .DirectHttp11SendBuffer_FinalizeRequest_PropagatedHeadersChanged);
 
     public static HttpRequestException ResponseHeadersEndedPrematurely()
         => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);

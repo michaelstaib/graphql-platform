@@ -9,6 +9,7 @@ using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Transport.Serialization;
 using HotChocolate.Language;
 using HotChocolate.Text.Json;
+using Microsoft.Extensions.Primitives;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -169,166 +170,259 @@ internal sealed class DirectHttp11Client
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
-    {
-        if (!TryPrepareDirectCall(out var propagatedHeaders))
-        {
-            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
-        }
-
-        var acquire = _pool.AcquireAsync(cancellationToken);
-
-        if (!acquire.IsCompletedSuccessfully)
-        {
-            return ExecuteSingleSlowAsync(
-                acquire,
-                query,
-                variables,
-                onError,
-                propagatedHeaders,
-                arena,
-                shape,
-                cancellationToken);
-        }
-
-        var conn = acquire.Result;
-        var sendBuffer = WriteSingleRequest(conn, query, variables, onError, propagatedHeaders);
-        return SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken);
-    }
+        => ExecuteAsync(
+            batch: null,
+            query,
+            variables.Values,
+            onError,
+            arena,
+            shape,
+            cancellationToken);
 
     public ValueTask<DirectHttp11Outcome> TryExecuteBatchBodyAsync(
         IRequestBody body,
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
+        => ExecuteAsync(
+            body,
+            query: default,
+            variables: default,
+            onError: null,
+            arena,
+            shape,
+            cancellationToken);
+
+    /// <summary>
+    /// Executes <paramref name="batch"/>, or a single operation when it is
+    /// <see langword="null"/>.
+    /// </summary>
+    private ValueTask<DirectHttp11Outcome> ExecuteAsync(
+        IRequestBody? batch,
+        ReadOnlyMemory<byte> query,
+        in JsonSegment variables,
+        ErrorHandlingMode? onError,
+        IMemoryArena arena,
+        SourceResultShape? shape,
+        CancellationToken cancellationToken)
     {
-        if (!TryPrepareDirectCall(out var propagatedHeaders))
-        {
-            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
-        }
-
-        var acquire = _pool.AcquireAsync(cancellationToken);
-
-        if (!acquire.IsCompletedSuccessfully)
-        {
-            return ExecuteBatchBodySlowAsync(
-                acquire,
-                body,
-                propagatedHeaders,
-                arena,
-                shape,
-                cancellationToken);
-        }
-
-        var conn = acquire.Result;
-        var sendBuffer = WriteBatchRequest(conn, body, propagatedHeaders);
-        return SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken);
-    }
-
-    private bool TryPrepareDirectCall(out DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
-    {
-        propagatedHeaders = default;
-
         if (Volatile.Read(ref _cookiesDirty) || Activity.Current is not null)
         {
-            return false;
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
         if (_useCookies && _socketsHandler.CookieContainer.Count > 0)
         {
             Volatile.Write(ref _cookiesDirty, true);
-            return false;
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
-        if (_headerPropagator is not null && !_headerPropagator.TryPrepare(out propagatedHeaders))
+        IDictionary<string, StringValues>? headers = null;
+
+        if (_headerPropagator?.TryGetHeaders(out headers) is false)
         {
-            return false;
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
-        return true;
-    }
+        var sendBuffer = TryWriteHeaders(batch, ref headers);
 
-    private async ValueTask<DirectHttp11Outcome> ExecuteSingleSlowAsync(
-        ValueTask<DirectHttp11Connection> acquire,
-        ReadOnlyMemory<byte> query,
-        VariableValues variables,
-        ErrorHandlingMode? onError,
-        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders,
-        IMemoryArena arena,
-        SourceResultShape? shape,
-        CancellationToken cancellationToken)
-    {
-        var conn = await acquire.ConfigureAwait(false);
-        var sendBuffer = WriteSingleRequest(conn, query, variables, onError, propagatedHeaders);
-        return await SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken)
-            .ConfigureAwait(false);
-    }
+        if (sendBuffer is null)
+        {
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
+        }
 
-    private async ValueTask<DirectHttp11Outcome> ExecuteBatchBodySlowAsync(
-        ValueTask<DirectHttp11Connection> acquire,
-        IRequestBody body,
-        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders,
-        IMemoryArena arena,
-        SourceResultShape? shape,
-        CancellationToken cancellationToken)
-    {
-        var conn = await acquire.ConfigureAwait(false);
-        var sendBuffer = WriteBatchRequest(conn, body, propagatedHeaders);
-        return await SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken)
-            .ConfigureAwait(false);
+        ValueTask<DirectHttp11Connection> acquire;
+
+        try
+        {
+            acquire = _pool.AcquireAsync(cancellationToken);
+        }
+        catch
+        {
+            DirectHttp11SendBuffer.Return(sendBuffer);
+            throw;
+        }
+
+        if (acquire.IsCompletedSuccessfully)
+        {
+            return WriteAndSendAsync(
+                acquire.Result,
+                sendBuffer,
+                headers,
+                batch,
+                query,
+                in variables,
+                onError,
+                arena,
+                shape,
+                cancellationToken);
+        }
+
+        // A waiting call holds no send buffer.
+        DirectHttp11SendBuffer.Return(sendBuffer);
+
+        return batch is null
+            ? WaitAndExecuteSingleAsync(
+                acquire,
+                headers,
+                query,
+                variables,
+                onError,
+                arena,
+                shape,
+                cancellationToken)
+            : WaitAndExecuteBatchAsync(
+                acquire,
+                headers,
+                batch,
+                arena,
+                shape,
+                cancellationToken);
     }
 
     /// <summary>
-    /// Writes the request into a rented send buffer, which then belongs to the caller.
-    /// The connection is discarded when this throws.
+    /// Waits for the connection and writes the request once it has it.
     /// </summary>
-    private DirectHttp11SendBuffer WriteSingleRequest(
-        DirectHttp11Connection conn,
+    private async ValueTask<DirectHttp11Outcome> WaitAndExecuteSingleAsync(
+        ValueTask<DirectHttp11Connection> acquire,
+        IDictionary<string, StringValues>? headers,
         ReadOnlyMemory<byte> query,
-        VariableValues variables,
+        JsonSegment variables,
         ErrorHandlingMode? onError,
-        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
+        IMemoryArena arena,
+        SourceResultShape? shape,
+        CancellationToken cancellationToken)
+    {
+        var conn = await acquire.ConfigureAwait(false);
+        return await WriteAndSendAsync(
+            conn,
+            sendBuffer: null,
+            headers,
+            batch: null,
+            query,
+            in variables,
+            onError,
+            arena,
+            shape,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WaitAndExecuteSingleAsync"/>
+    private async ValueTask<DirectHttp11Outcome> WaitAndExecuteBatchAsync(
+        ValueTask<DirectHttp11Connection> acquire,
+        IDictionary<string, StringValues>? headers,
+        IRequestBody batch,
+        IMemoryArena arena,
+        SourceResultShape? shape,
+        CancellationToken cancellationToken)
+    {
+        var conn = await acquire.ConfigureAwait(false);
+        return await WriteAndSendAsync(
+            conn,
+            sendBuffer: null,
+            headers,
+            batch,
+            query: default,
+            variables: default,
+            onError: null,
+            arena,
+            shape,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes the body, and the headers when <paramref name="sendBuffer"/> is
+    /// <see langword="null"/>, sends the request over the connection and reads the answer.
+    /// The connection is returned or discarded once, also when this fails.
+    /// </summary>
+    private ValueTask<DirectHttp11Outcome> WriteAndSendAsync(
+        DirectHttp11Connection conn,
+        DirectHttp11SendBuffer? sendBuffer,
+        IDictionary<string, StringValues>? headers,
+        IRequestBody? batch,
+        ReadOnlyMemory<byte> query,
+        in JsonSegment variables,
+        ErrorHandlingMode? onError,
+        IMemoryArena arena,
+        SourceResultShape? shape,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var sendBuffer = DirectHttp11SendBuffer.Rent();
-            var bodyStart = sendBuffer.BeginBody(
-                _defaultHeaderPrefix.Length,
-                propagatedHeaders.ByteCount);
-            WriteSingleOperationJson(sendBuffer.ResetWriter(), query.Span, in variables, onError);
-            sendBuffer.FinalizeRequest(_defaultHeaderPrefix, in propagatedHeaders, bodyStart);
-            return sendBuffer;
+            sendBuffer ??= TryWriteHeaders(batch, ref headers);
+
+            if (sendBuffer is not null)
+            {
+                WriteBody(sendBuffer, batch, query, in variables, onError);
+            }
         }
         catch
         {
             _pool.Discard(conn);
             throw;
         }
+
+        if (sendBuffer is null)
+        {
+            _pool.Discard(conn);
+            return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
+        }
+
+        return SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken);
     }
 
     /// <summary>
-    /// Writes the request into a rented send buffer, which then belongs to the caller.
-    /// The connection is discarded when this throws.
+    /// Writes the headers into a rented send buffer, which then belongs to the caller, and sets
+    /// <paramref name="headers"/> to <see langword="null"/> when none of them is propagated.
+    /// Returns <see langword="null"/> when they require falling back to <see cref="HttpClient"/>.
     /// </summary>
-    private DirectHttp11SendBuffer WriteBatchRequest(
-        DirectHttp11Connection conn,
-        IRequestBody body,
-        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
+    internal DirectHttp11SendBuffer? TryWriteHeaders(
+        IRequestBody? batch,
+        ref IDictionary<string, StringValues>? headers)
     {
-        try
+        var headerPrefix = batch is null ? _defaultHeaderPrefix : _batchingHeaderPrefix;
+        var sendBuffer = DirectHttp11SendBuffer.Rent();
+
+        if (headers is null)
         {
-            var sendBuffer = DirectHttp11SendBuffer.Rent();
-            var bodyStart = sendBuffer.BeginBody(
-                _batchingHeaderPrefix.Length,
-                propagatedHeaders.ByteCount);
-            body.WriteTo(sendBuffer.ResetWriter());
-            sendBuffer.FinalizeRequest(_batchingHeaderPrefix, in propagatedHeaders, bodyStart);
-            return sendBuffer;
+            sendBuffer.ReserveHeaders(headerPrefix.Length);
+            sendBuffer.Write(headerPrefix);
         }
-        catch
+        else if (!_headerPropagator!.TryWriteTo(sendBuffer, headerPrefix, headers))
         {
-            _pool.Discard(conn);
-            throw;
+            DirectHttp11SendBuffer.Return(sendBuffer);
+            return null;
         }
+        else if (sendBuffer.Length == headerPrefix.Length)
+        {
+            headers = null;
+        }
+
+        return sendBuffer;
+    }
+
+    /// <summary>
+    /// Writes the body behind the headers and completes the request.
+    /// </summary>
+    internal static void WriteBody(
+        DirectHttp11SendBuffer sendBuffer,
+        IRequestBody? batch,
+        ReadOnlyMemory<byte> query,
+        in JsonSegment variables,
+        ErrorHandlingMode? onError)
+    {
+        sendBuffer.BeginBody();
+
+        if (batch is null)
+        {
+            WriteSingleOperationJson(sendBuffer, query.Span, in variables, onError);
+        }
+        else
+        {
+            batch.WriteTo(sendBuffer.ResetWriter());
+        }
+
+        sendBuffer.FinalizeRequest();
     }
 
     /// <summary>
@@ -347,8 +441,19 @@ internal sealed class DirectHttp11Client
 
         try
         {
-            var sent = 0;
+            cancellationToken.ThrowIfCancellationRequested();
 
+            var sent = conn.Socket.Send(
+                sendBuffer.Payload.Span,
+                SocketFlags.None,
+                out var sendError);
+
+            if (sendError is not SocketError.Success and not SocketError.WouldBlock)
+            {
+                throw Execution.ThrowHelper.SocketFailed(sendError);
+            }
+
+            // Sends what the socket did not take at once.
             while (sent < sendBuffer.Payload.Length)
             {
                 sent += await conn.Socket
@@ -487,7 +592,8 @@ internal sealed class DirectHttp11Client
 
             // Redirect responses have not executed at the target GraphQL endpoint yet, so fall back
             // to HttpClient to follow redirects when AutoRedirect is enabled.
-            if (_allowAutoRedirect && IsRedirectStatusCode(parsedHeaders.StatusCode))
+            if (_allowAutoRedirect
+                && parsedHeaders.StatusCode is 301 or 302 or 303 or 307 or 308)
             {
                 return DirectHttp11Outcome.Fallback;
             }
@@ -1439,38 +1545,75 @@ internal sealed class DirectHttp11Client
     }
 
     private static void WriteSingleOperationJson(
-        JsonWriter writer,
+        DirectHttp11SendBuffer destination,
         ReadOnlySpan<byte> query,
-        in VariableValues variables,
+        in JsonSegment variables,
         ErrorHandlingMode? onError)
     {
-        writer.WriteStartObject();
+        var isEmpty = query.IsEmpty;
 
-        if (!query.IsEmpty)
+        if (!isEmpty)
         {
-            writer.WritePropertyName(Utf8GraphQLRequestProperties.QueryProp);
-            writer.WriteStringValue(query);
+            destination.Write("""{"query":"""u8);
+            WriteJsonString(destination, query);
         }
 
         if (onError is { } errorHandlingMode)
         {
-            writer.WritePropertyName(Utf8GraphQLRequestProperties.OnErrorProp);
-            writer.WriteStringValue(
+            destination.Write(isEmpty ? """{"onError":"""u8 : ""","onError":"""u8);
+            destination.Write(
                 errorHandlingMode switch
                 {
-                    ErrorHandlingMode.Propagate => "PROPAGATE",
-                    ErrorHandlingMode.Null => "NULL",
+                    ErrorHandlingMode.Propagate => "\"PROPAGATE\""u8,
+                    ErrorHandlingMode.Null => "\"NULL\""u8,
                     _ => throw Execution.ThrowHelper.ErrorHandlingModeOutOfRange(nameof(onError))
                 });
+            isEmpty = false;
         }
 
         if (!variables.IsEmpty)
         {
-            writer.WritePropertyName(Utf8GraphQLRequestProperties.VariablesProp);
-            variables.Values.WriteTo(writer);
+            destination.Write(isEmpty ? """{"variables":"""u8 : ""","variables":"""u8);
+            // The final brace has to fit as well.
+            destination.Reserve(variables.Length + 1);
+            var values = variables.AsSequence();
+
+            if (values.IsSingleSegment)
+            {
+                destination.Write(values.FirstSpan);
+            }
+            else
+            {
+                foreach (var segment in values)
+                {
+                    destination.Write(segment.Span);
+                }
+            }
+
+            isEmpty = false;
         }
 
-        writer.WriteEndObject();
+        destination.Write(isEmpty ? "{}"u8 : "}"u8);
+    }
+
+    private static void WriteJsonString(
+        DirectHttp11SendBuffer destination,
+        ReadOnlySpan<byte> value)
+    {
+        JsonWriter.ValidateValue(value);
+        var encoder = JsonOptionDefaults.WriterOptions.Encoder!;
+
+        if (encoder.FindFirstCharacterToEncodeUtf8(value) >= 0)
+        {
+            destination.ResetWriter().WriteStringValue(value);
+            return;
+        }
+
+        // The two quotes and the comma or brace behind them have to fit as well.
+        destination.Reserve(value.Length + 3);
+        destination.Write("\""u8);
+        destination.Write(value);
+        destination.Write("\""u8);
     }
 
     private static ResponseHeaders ParseResponseHeaders(
@@ -1501,17 +1644,20 @@ internal sealed class DirectHttp11Client
             throw Execution.ThrowHelper.UnsupportedResponseVersion();
         }
 
-        var statusSlice = statusLine[9..];
-        var spaceAfterCode = statusSlice.IndexOf((byte)' ');
-        var codeSpan = spaceAfterCode >= 0 ? statusSlice[..spaceAfterCode] : statusSlice;
+        // The status line has at least the twelve bytes up to the end of the status code.
+        var hundreds = statusLine[9] - '0';
+        var tens = statusLine[10] - '0';
+        var ones = statusLine[11] - '0';
 
-        if (codeSpan.Length != 3
-            || !Utf8Parser.TryParse(codeSpan, out int statusCode, out var consumed)
-            || consumed != 3)
+        if (hundreds is < 0 or > 9
+            || tens is < 0 or > 9
+            || ones is < 0 or > 9
+            || (statusLine.Length > 12 && statusLine[12] != (byte)' '))
         {
             throw Execution.ThrowHelper.MalformedStatusCode();
         }
 
+        var statusCode = (hundreds * 100) + (tens * 10) + ones;
         var keepAlive = isHttp11;
         var hasContentLength = false;
         long contentLength = 0;
@@ -1552,44 +1698,57 @@ internal sealed class DirectHttp11Client
             }
 
             var name = line[..colon];
-            var value = TrimAsciiWhiteSpace(line[(colon + 1)..]);
+            var value = line[(colon + 1)..];
 
-            if (EqualsIgnoreCaseAscii(name, "Content-Type"u8))
+            // Most values have one space in front and none behind.
+            value = value.Length > 1 && value[0] == (byte)' ' && value[1] > ' ' && value[^1] > ' '
+                ? value[1..]
+                : TrimAsciiWhiteSpace(value);
+
+            switch (name.Length)
             {
-                ParseContentType(value, out mediaKind, out isUtf8, out charset, out rawContentType);
-            }
-            else if (EqualsIgnoreCaseAscii(name, "Content-Length"u8))
-            {
-                if (Utf8Parser.TryParse(value, out long parsedLength, out var lenConsumed)
-                    && lenConsumed == value.Length
-                    && parsedLength >= 0)
-                {
-                    hasContentLength = true;
-                    contentLength = parsedLength;
-                }
-            }
-            else if (EqualsIgnoreCaseAscii(name, "Transfer-Encoding"u8))
-            {
-                if (ContainsIgnoreCaseAscii(value, "chunked"u8))
-                {
-                    isChunked = true;
-                }
-            }
-            else if (EqualsIgnoreCaseAscii(name, "Connection"u8))
-            {
-                if (ContainsIgnoreCaseAscii(value, "close"u8))
-                {
-                    keepAlive = false;
-                }
-                else if (!isHttp11 && ContainsIgnoreCaseAscii(value, "keep-alive"u8))
-                {
-                    keepAlive = true;
-                }
-            }
-            else if (cookieContainer is not null && EqualsIgnoreCaseAscii(name, "Set-Cookie"u8))
-            {
-                cookieContainer.SetCookies(baseAddress, Encoding.Latin1.GetString(value));
-                Volatile.Write(ref cookiesDirty, true);
+                case 10 when IsHeaderName(name, "Connection"u8):
+                    if (ContainsIgnoreCaseAscii(value, "close"u8))
+                    {
+                        keepAlive = false;
+                    }
+                    else if (!isHttp11 && ContainsIgnoreCaseAscii(value, "keep-alive"u8))
+                    {
+                        keepAlive = true;
+                    }
+
+                    break;
+
+                case 10 when cookieContainer is not null && IsHeaderName(name, "Set-Cookie"u8):
+                    cookieContainer.SetCookies(baseAddress, Encoding.Latin1.GetString(value));
+                    Volatile.Write(ref cookiesDirty, true);
+                    break;
+
+                case 12 when IsHeaderName(name, "Content-Type"u8):
+                    ParseContentType(
+                        value,
+                        out mediaKind,
+                        out isUtf8,
+                        out charset,
+                        out rawContentType);
+                    break;
+
+                case 14 when IsHeaderName(name, "Content-Length"u8):
+                    if (TryParseContentLength(value, out var parsedLength))
+                    {
+                        hasContentLength = true;
+                        contentLength = parsedLength;
+                    }
+
+                    break;
+
+                case 17 when IsHeaderName(name, "Transfer-Encoding"u8):
+                    if (ContainsIgnoreCaseAscii(value, "chunked"u8))
+                    {
+                        isChunked = true;
+                    }
+
+                    break;
             }
         }
 
@@ -1610,6 +1769,25 @@ internal sealed class DirectHttp11Client
             isUtf8,
             charset,
             rawContentType);
+    }
+
+    private static bool TryParseContentLength(ReadOnlySpan<byte> value, out long contentLength)
+    {
+        contentLength = 0;
+
+        foreach (var b in value)
+        {
+            var digit = b - '0';
+
+            if (digit is < 0 or > 9 || contentLength > (long.MaxValue - digit) / 10)
+            {
+                return false;
+            }
+
+            contentLength = (contentLength * 10) + digit;
+        }
+
+        return !value.IsEmpty;
     }
 
     private static void ParseContentType(
@@ -1779,9 +1957,6 @@ internal sealed class DirectHttp11Client
         return true;
     }
 
-    private static bool IsRedirectStatusCode(int statusCode)
-        => statusCode is 301 or 302 or 303 or 307 or 308;
-
     private static void EnsureSuccessStatusCode(int statusCode)
     {
         if (statusCode is < 200 or >= 300)
@@ -1810,6 +1985,9 @@ internal sealed class DirectHttp11Client
 
         return span[start..(end + 1)];
     }
+
+    private static bool IsHeaderName(ReadOnlySpan<byte> name, ReadOnlySpan<byte> expected)
+        => name.SequenceEqual(expected) || EqualsIgnoreCaseAscii(name, expected);
 
     private static bool EqualsIgnoreCaseAscii(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
     {

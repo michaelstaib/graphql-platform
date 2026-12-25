@@ -62,6 +62,9 @@ internal sealed class SourceSchemaResultCollector(int initialCapacity) : ISource
     }
 
     /// <inheritdoc />
+    public bool AcceptsAliasBatches => true;
+
+    /// <inheritdoc />
     public bool TryOnAliasBatchNoErrors(
         SourceResultDocument document,
         ReadOnlySpan<AliasBatchItem> items,

@@ -115,12 +115,6 @@
   <data name="DirectHttp11Pool_UnexpectedReceiveOnNewConnection" xml:space="preserve">
     <value>The server '{0}:{1}' sent data or closed the connection before a request was sent.</value>
   </data>
-  <data name="DirectHttp11SendBuffer_FinalizeRequest_PropagatedHeadersChanged" xml:space="preserve">
-    <value>The propagated headers changed while the request was being prepared.</value>
-  </data>
-  <data name="DirectHttp11SendBuffer_RequestBodyTooLarge" xml:space="preserve">
-    <value>The GraphQL HTTP request body is too large.</value>
-  </data>
   <data name="DocumentRewriter_FieldDoesNotExistOnType" xml:space="preserve">
     <value>The field '{0}' does not exist on the type '{1}'.</value>
   </data>

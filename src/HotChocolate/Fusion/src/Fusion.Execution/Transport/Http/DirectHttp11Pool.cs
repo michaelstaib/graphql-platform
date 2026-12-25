@@ -474,7 +474,8 @@ internal sealed class DirectHttp11Pool
                 var address = addresses[i];
                 var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
                 {
-                    NoDelay = true
+                    NoDelay = true,
+                    Blocking = false
                 };
 
                 try
