@@ -510,8 +510,11 @@ public sealed class DirectHttp11ClientTests
         var query = new byte[1024 * 1024];
         query.AsSpan().Fill((byte)'a');
         var held = await pool.AcquireAsync(ct);
+        var buffer = DirectHttp11SendBuffer.Rent();
+        DirectHttp11SendBuffer.Return(buffer);
 
         // act
+        // The call waits at once, so this thread also rents the next buffer.
         var before = GC.GetAllocatedBytesForCurrentThread();
         var waiting = client
             .TryExecuteSingleAsync(
@@ -523,11 +526,14 @@ public sealed class DirectHttp11ClientTests
                 cts.Token)
             .AsTask();
         var allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        var nextBuffer = DirectHttp11SendBuffer.Rent();
+        DirectHttp11SendBuffer.Return(nextBuffer);
         await cts.CancelAsync();
 
         // assert
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
         Assert.InRange(allocatedBytes, 0, 256 * 1024);
+        Assert.Same(buffer, nextBuffer);
         pool.Discard(held);
     }
 
@@ -686,6 +692,75 @@ public sealed class DirectHttp11ClientTests
         // assert
         Assert.True(isCompleted);
         Assert.False((await call).Handled);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_ReturnFallback_When_HeaderTurnsInvalidWhileWaiting()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var sockets = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var headers = new Dictionary<string, StringValues> { ["X-A"] = "a" };
+        var propagation = new HeaderPropagationValues { Headers = headers };
+        using var handler = CreatePropagationHandler(sockets, propagation);
+        var pool = CreatePool(server.Uri, sockets);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        var held = await pool.AcquireAsync(ct);
+
+        // act
+        var waiting = client
+            .TryExecuteSingleAsync(
+                "{ a }"u8.ToArray(),
+                VariableValues.Empty,
+                onError: null,
+                arena,
+                shape: null,
+                ct)
+            .AsTask();
+        headers["X-A"] = "\n";
+        pool.Discard(held);
+        var outcome = await waiting.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        headers["X-A"] = "b";
+        var next = await ExecuteAsync(client, "{ b }", arena, ct);
+
+        // assert
+        Assert.False(outcome.Handled);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(
+            CreateRequest(17, """{"query":"{ b }"}""", "X-Out: b\r\n"),
+            GetRequest(server));
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_SendCurrentHeaders_When_HeadersChangeWhileWaiting()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var sockets = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var headers = new Dictionary<string, StringValues> { ["X-A"] = "a" };
+        var propagation = new HeaderPropagationValues { Headers = headers };
+        using var handler = CreatePropagationHandler(sockets, propagation);
+        var pool = CreatePool(server.Uri, sockets);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        var held = await pool.AcquireAsync(ct);
+
+        // act
+        var waiting = ExecuteAsync(client, "{ a }", arena, ct);
+        headers["X-A"] = "bc";
+        pool.Discard(held);
+        var answer = await waiting.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        // assert
+        answer.MatchInlineSnapshot(Answer);
+        Assert.Equal(
+            CreateRequest(17, """{"query":"{ a }"}""", "X-Out: bc\r\n"),
+            GetRequest(server));
     }
 
     [Fact]

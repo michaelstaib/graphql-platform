@@ -171,8 +171,8 @@ internal sealed class DirectHttp11HeaderPropagator
 
 #if NET10_0_OR_GREATER
     /// <summary>
-    /// Writes the headers as far as they fit. <paramref name="length"/> is the length of all of
-    /// them. Returns <see langword="false"/> when they cannot be propagated.
+    /// Writes the headers as far as they fit and sets <paramref name="length"/> to the length of
+    /// all of them. Returns <see langword="false"/> when they cannot be propagated.
     /// </summary>
     private bool TryWrite(
         IDictionary<string, StringValues> headers,

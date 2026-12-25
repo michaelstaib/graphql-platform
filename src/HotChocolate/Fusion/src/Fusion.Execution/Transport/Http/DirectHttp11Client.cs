@@ -331,8 +331,8 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Writes the body, sends the request over the connection and reads the answer. The headers
-    /// are written as well when <paramref name="sendBuffer"/> is <see langword="null"/>.
+    /// Writes the body, and the headers when <paramref name="sendBuffer"/> is
+    /// <see langword="null"/>, sends the request over the connection and reads the answer.
     /// The connection is returned or discarded once, also when this fails.
     /// </summary>
     private ValueTask<DirectHttp11Outcome> WriteAndSendAsync(
