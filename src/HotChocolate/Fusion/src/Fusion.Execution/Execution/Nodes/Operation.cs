@@ -21,6 +21,7 @@ public sealed class Operation : IOperation
     private readonly OperationFeatureCollection _features;
     private readonly bool _hasIncrementalParts;
     private object[] _elementsById;
+    private byte[]?[] _propertyNamesById;
     private int _lastId;
 
     internal Operation(
@@ -66,11 +67,13 @@ public sealed class Operation : IOperation
         _hasIncrementalParts = hasIncrementalParts;
         _lastId = lastId;
         _elementsById = elementsById;
+        _propertyNamesById = new byte[elementsById.Length][];
         HasWideIncludeFlags = includeConditions.Count > 64;
         HasWideDeferFlags = deferConditions.Count > 64;
 
         _features = new OperationFeatureCollection();
         rootSelectionSet.Seal(this);
+        AddPropertyNames(rootSelectionSet);
     }
 
     /// <summary>
@@ -210,6 +213,7 @@ public sealed class Operation : IOperation
                             ref _elementsById,
                             ref _lastId);
                     selectionSet.Seal(this);
+                    AddPropertyNames(selectionSet);
                     _selectionSets.TryAdd(key, selectionSet);
                 }
             }
@@ -382,6 +386,13 @@ public sealed class Operation : IOperation
         return new ConditionFlags(word0, overflow);
     }
 
+    /// <summary>
+    /// Gets the <see cref="PropertyNameTable"/> of each selection set by the ID of the selection
+    /// set. The array contains the table of every selection set that was obtained before this
+    /// property is read, and <c>null</c> for any other ID.
+    /// </summary>
+    internal byte[]?[] PropertyNamesById => _propertyNamesById;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Selection GetSelectionById(int id)
         => Unsafe.As<Selection>(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_elementsById), id));
@@ -389,4 +400,16 @@ public sealed class Operation : IOperation
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal SelectionSet GetSelectionSetById(int id)
         => Unsafe.As<SelectionSet>(Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_elementsById), id));
+
+    private void AddPropertyNames(SelectionSet selectionSet)
+    {
+        if (_propertyNamesById.Length < _elementsById.Length)
+        {
+            // Existing readers may continue using the previous array.
+            Array.Resize(ref _propertyNamesById, _elementsById.Length);
+        }
+
+        _propertyNamesById[selectionSet.Id] =
+            PropertyNameTable.Create(selectionSet.Selections, selectionSet.ObjectTemplate.Rows);
+    }
 }
