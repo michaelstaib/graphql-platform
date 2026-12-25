@@ -13,6 +13,11 @@ internal static class JsonMemory
 {
     public const int BufferSize = 1 << 17;
 
+    /// <summary>
+    /// The size of the blocks that <see cref="RentArenaBlock"/> hands out.
+    /// </summary>
+    public const int ArenaBlockSize = 1 << 15;
+
     private static FixedSizeArrayPool s_pool =
         new FixedSizeArrayPool(
             FixedSizeArrayPoolKinds.JsonMemory,
@@ -39,6 +44,35 @@ internal static class JsonMemory
                 189170,
                 283755,
                 425633
+            ],
+            trimInterval: TimeSpan.FromMinutes(1),
+            preAllocate: false);
+    private static readonly FixedSizeArrayPool s_arenaBlockPool =
+        new FixedSizeArrayPool(
+            FixedSizeArrayPoolKinds.ArenaBlock,
+            arraySize: ArenaBlockSize,
+            [
+                512,
+                768,
+                1152,
+                1728,
+                2592,
+                3888,
+                5832,
+                8748,
+                13124,
+                19684,
+                29524,
+                44288,
+                66432,
+                99644,
+                149468,
+                224200,
+                336304,
+                504452,
+                756680,
+                1135020,
+                1702532
             ],
             trimInterval: TimeSpan.FromMinutes(1),
             preAllocate: false);
@@ -69,6 +103,17 @@ internal static class JsonMemory
         return buffer;
     }
 
+    /// <summary>
+    /// Rents a block of <see cref="ArenaBlockSize"/> bytes. It is returned like any other buffer
+    /// and abandoned with <see cref="AbandonArenaBlocks"/>.
+    /// </summary>
+    public static byte[] RentArenaBlock()
+    {
+        var block = s_arenaBlockPool.Rent();
+        Log.BufferRented(JsonMemoryKind.Arena, bufferCount: 1);
+        return block;
+    }
+
     public static byte[][] RentRange(JsonMemoryKind kind, int requiredChunks)
     {
         var chunks = s_chunkPool.Rent(requiredChunks);
@@ -84,7 +129,7 @@ internal static class JsonMemory
 
     public static void Return(JsonMemoryKind kind, byte[] chunk)
     {
-        s_pool.Return(chunk);
+        ReturnToPool(chunk);
         Log.BufferReturned(kind, 1);
     }
 
@@ -101,7 +146,7 @@ internal static class JsonMemory
 
         foreach (var chunk in chunks.AsSpan(0, usedChunks))
         {
-            s_pool.Return(chunk);
+            ReturnToPool(chunk);
         }
 
         Log.BufferReturned(kind, usedChunks);
@@ -114,7 +159,7 @@ internal static class JsonMemory
 
         foreach (var chunk in CollectionsMarshal.AsSpan(chunks))
         {
-            s_pool.Return(chunk);
+            ReturnToPool(chunk);
         }
 #else
         if (chunks is null)
@@ -124,7 +169,7 @@ internal static class JsonMemory
 
         foreach (var chunk in chunks)
         {
-            s_pool.Return(chunk);
+            ReturnToPool(chunk);
         }
 #endif
 
@@ -139,5 +184,22 @@ internal static class JsonMemory
         // them.
         s_pool.Abandon(count);
         Log.BufferAbandoned(kind, count);
+    }
+
+    /// <summary>
+    /// Abandons arena blocks like <see cref="Abandon"/> abandons buffers of
+    /// <see cref="BufferSize"/> bytes.
+    /// </summary>
+    public static void AbandonArenaBlocks(int count)
+    {
+        s_arenaBlockPool.Abandon(count);
+        Log.BufferAbandoned(JsonMemoryKind.Arena, count);
+    }
+
+    // The length of a buffer tells which pool it was rented from.
+    private static void ReturnToPool(byte[] chunk)
+    {
+        var pool = chunk.Length == ArenaBlockSize ? s_arenaBlockPool : s_pool;
+        pool.Return(chunk);
     }
 }

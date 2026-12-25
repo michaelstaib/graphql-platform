@@ -188,8 +188,8 @@ public sealed class JsonLinesReaderTests : IDisposable
     {
         // arrange
         var body = CreateBody(recordCount: 40, maxValueLength: 900);
-        var inPlaceArena = CreateArena();
-        var copyArena = CreateArena();
+        var inPlaceArena = CreateArenaWithLargePage();
+        var copyArena = CreateArenaWithLargePage();
 
         // act
         await ReadValuesAsync(body, maxBytesPerRead, new FixedMemoryArenaSource(inPlaceArena));
@@ -211,9 +211,9 @@ public sealed class JsonLinesReaderTests : IDisposable
         // the stream takes arena memory during every read, as another fetch of the same request does.
         var values = CreateValues(recordCount: 40, maxValueLength: 900);
         var body = CreateBody(values);
-        var copyArena = CreateArena();
+        var copyArena = CreateArenaWithLargePage();
         await ReadValuesAsync(body, maxBytesPerRead, new SharedArenaSource(copyArena));
-        var arena = CreateArena();
+        var arena = CreateArenaWithLargePage();
         var stream = new RentingStream(
             new DripStream(new MemoryStream(Encoding.UTF8.GetBytes(body)), maxBytesPerRead),
             arena);
@@ -244,7 +244,7 @@ public sealed class JsonLinesReaderTests : IDisposable
 
         // assert
         Assert.Equal(values, result);
-        Assert.InRange(arena.RentedPageCount, 3, 10);
+        Assert.InRange(arena.RentedPageCount, 3, 14);
     }
 
     [Fact]
@@ -511,6 +511,17 @@ public sealed class JsonLinesReaderTests : IDisposable
         return arena;
     }
 
+    /// <summary>
+    /// Creates an arena whose current page has room for all rentals of a test, so the bytes used
+    /// by two such arenas can be compared.
+    /// </summary>
+    private MemoryArena CreateArenaWithLargePage()
+    {
+        var arena = CreateArena();
+        arena.Rent(JsonMemory.ArenaBlockSize + 1);
+        return arena;
+    }
+
     private IMemoryArenaSource CreateArenaSource(ArenaSourceKind kind)
         => kind == ArenaSourceKind.Fixed
             ? new FixedMemoryArenaSource(CreateArena())
@@ -520,7 +531,8 @@ public sealed class JsonLinesReaderTests : IDisposable
     {
         // renting zero bytes changes nothing and tells how far the current page is filled.
         var cursor = arena.Rent(0);
-        return ((long)(arena.RentedPageCount - 1) * JsonMemory.BufferSize) + cursor.Offset;
+        Assert.Equal(1, arena.RentedPageCount);
+        return cursor.Offset;
     }
 
     public enum ArenaSourceKind

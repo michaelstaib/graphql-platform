@@ -518,8 +518,8 @@ public sealed class GraphQLHttpResponse : IDisposable
     /// <summary>
     /// Rents the chunk for a result that is read as a whole. Returns <c>false</c> when the result
     /// is empty, does not fit on an arena page, or has more than
-    /// <see cref="MaxSmallResponseLength"/> bytes and the arena has no current page with room for
-    /// it.
+    /// <see cref="MaxSmallResponseLength"/> bytes and the arena is not a <see cref="MemoryArena"/>
+    /// or stands on a page of <see cref="JsonMemory.BufferSize"/> bytes without room for it.
     /// </summary>
     private static bool TryRentWholeChunk(
         IMemoryArena arena,
@@ -544,7 +544,7 @@ public sealed class GraphQLHttpResponse : IDisposable
 
         chunk = default;
         return arena is MemoryArena memoryArena
-            && memoryArena.TryRentFromCurrentPage(length, out chunk);
+            && memoryArena.TryRentWithoutLeavingLargePage(length, out chunk);
     }
 
     private static async ValueTask<SourceResultDocument> ReadIntoArenaAsync(
