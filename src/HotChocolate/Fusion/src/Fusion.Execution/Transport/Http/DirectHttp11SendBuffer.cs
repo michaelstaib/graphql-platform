@@ -1,6 +1,4 @@
 using System.Buffers;
-using System.Buffers.Text;
-using HotChocolate.Fusion.Execution;
 using HotChocolate.Fusion.Transport.Serialization;
 using HotChocolate.Text.Json;
 
@@ -26,6 +24,7 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     private byte[] _retained = new byte[InitialCapacity];
     private byte[] _buffer;
     private int _position;
+    private int _bodyStart;
 
     private DirectHttp11SendBuffer()
     {
@@ -36,6 +35,11 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     public int Length => _position;
 
     public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _position);
+
+    /// <summary>
+    /// Gets the room behind the written bytes, which may be empty.
+    /// </summary>
+    public Span<byte> FreeSpan => _buffer.AsSpan(_position);
 
     /// <summary>
     /// Gets the request that <see cref="FinalizeRequest"/> has framed.
@@ -73,20 +77,33 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     }
 
     /// <summary>
-    /// Reserves space at the start of the buffer for the HTTP/1.1 request header so the JSON body
-    /// can be written directly after it without copying.
+    /// Makes room for the given number of bytes behind the written ones.
     /// </summary>
-    public int BeginBody(int prefixLength, int propagatedHeadersLength)
-    {
-        var reserved = prefixLength
-            + propagatedHeadersLength
-            + ContentLengthPrefix.Length
-            + MaxContentLengthDigits
-            + HeaderEnd.Length;
+    public void Reserve(int length)
+        => EnsureCapacity(checked(_position + length));
 
-        EnsureCapacity(reserved);
-        _position = reserved;
-        return reserved;
+    /// <summary>
+    /// Makes room for headers of the given length and for what <see cref="BeginBody"/> writes.
+    /// </summary>
+    public void ReserveHeaders(int length)
+        => Reserve(
+            checked(
+                length
+                + ContentLengthPrefix.Length
+                + MaxContentLengthDigits
+                + HeaderEnd.Length));
+
+    /// <summary>
+    /// Ends the headers written so far with the <c>Content-Length</c> header, whose value
+    /// <see cref="FinalizeRequest"/> fills in. The body is written next.
+    /// </summary>
+    public void BeginBody()
+    {
+        Write(ContentLengthPrefix);
+        EnsureCapacity(_position + MaxContentLengthDigits);
+        _position += MaxContentLengthDigits;
+        Write(HeaderEnd);
+        _bodyStart = _position;
     }
 
     /// <summary>
@@ -101,57 +118,28 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     }
 
     /// <summary>
-    /// Writes the HTTP/1.1 request header immediately before <paramref name="bodyStart"/> and
-    /// sets <see cref="Payload"/> to the contiguous request ready to send on a socket.
-    /// Throws when the propagated headers no longer have the length they were measured with.
+    /// Fills in the length of the body written since <see cref="BeginBody"/> and sets
+    /// <see cref="Payload"/> to the contiguous request ready to send on a socket.
     /// </summary>
-    public void FinalizeRequest(
-        ReadOnlySpan<byte> prefix,
-        in DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders,
-        int bodyStart)
+    public void FinalizeRequest()
     {
-        var bodyLength = _position - bodyStart;
-        Span<byte> lengthDigits = stackalloc byte[MaxContentLengthDigits];
+        var lengthEnd = _bodyStart - HeaderEnd.Length;
+        var lengthStart = lengthEnd;
+        var remaining = _position - _bodyStart;
 
-        if (!Utf8Formatter.TryFormat(bodyLength, lengthDigits, out var digitCount))
+        do
         {
-            throw ThrowHelper.RequestBodyTooLarge();
+            _buffer[--lengthStart] = (byte)('0' + (remaining % 10));
+            remaining /= 10;
         }
+        while (remaining > 0);
 
-        var exactHeaderLength = prefix.Length
-            + propagatedHeaders.ByteCount
-            + ContentLengthPrefix.Length
-            + digitCount
-            + HeaderEnd.Length;
+        // The headers move up to the first digit.
+        var headers = _buffer.AsSpan(0, lengthEnd - MaxContentLengthDigits);
+        var start = lengthStart - headers.Length;
+        headers.CopyTo(_buffer.AsSpan(start));
 
-        var startOffset = bodyStart - exactHeaderLength;
-        var span = _buffer.AsSpan(startOffset, exactHeaderLength);
-        var offset = 0;
-
-        prefix.CopyTo(span);
-        offset += prefix.Length;
-
-        if (propagatedHeaders.ByteCount > 0)
-        {
-            var written = propagatedHeaders.WriteTo(span[offset..]);
-
-            if (written != propagatedHeaders.ByteCount)
-            {
-                throw ThrowHelper.PropagatedHeadersChanged();
-            }
-
-            offset += written;
-        }
-
-        ContentLengthPrefix.CopyTo(span[offset..]);
-        offset += ContentLengthPrefix.Length;
-
-        lengthDigits[..digitCount].CopyTo(span[offset..]);
-        offset += digitCount;
-
-        HeaderEnd.CopyTo(span[offset..]);
-
-        Payload = _buffer.AsMemory(startOffset, _position - startOffset);
+        Payload = _buffer.AsMemory(start, _position - start);
     }
 
     /// <summary>
@@ -162,6 +150,13 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
         _position = 0;
         Payload = default;
         _buffer = _retained;
+    }
+
+    public void Write(ReadOnlySpan<byte> value)
+    {
+        EnsureCapacity(_position + value.Length);
+        value.CopyTo(_buffer.AsSpan(_position));
+        _position += value.Length;
     }
 
     public void Advance(int count)

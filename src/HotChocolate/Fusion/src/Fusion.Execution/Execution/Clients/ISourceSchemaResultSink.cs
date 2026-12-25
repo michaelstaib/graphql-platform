@@ -24,6 +24,12 @@ internal interface ISourceSchemaResultSink
     bool TryOnSingleDocumentNoErrors(SourceResultDocument document) => false;
 
     /// <summary>
+    /// Gets whether <see cref="TryOnAliasBatchNoErrors"/> can return <c>true</c>. It is not called
+    /// otherwise.
+    /// </summary>
+    bool AcceptsAliasBatches => false;
+
+    /// <summary>
     /// Attempts to receive an error-free alias-batched response directly without allocating
     /// per-item <see cref="SourceSchemaResult"/> wrappers. When this returns <c>true</c>, the sink
     /// takes ownership of <paramref name="document"/> and <paramref name="mergeItems"/>.
