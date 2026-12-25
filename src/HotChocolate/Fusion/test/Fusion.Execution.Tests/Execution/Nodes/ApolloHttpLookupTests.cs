@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Transport.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Nodes;
@@ -392,6 +394,104 @@ public sealed class ApolloHttpLookupTests : FusionTestBase
                 }
                 """
             ]);
+    }
+
+    // The root field is resolved by an OperationExecutionNode, the entities by an
+    // ApolloOperationExecutionNode.
+    [Theory]
+    [InlineData("a")]
+    [InlineData("b")]
+    public async Task ExecuteAsync_Should_AskSourceAgain_When_DirectTransportIsRedirected(
+        string redirectedSource)
+    {
+        // arrange
+        Assert.SkipWhen(
+            Debugger.IsAttached,
+            "Requests have no deadline while debugging, and the direct transport needs one.");
+        const string document = "{ products { name } }";
+        await using var serverA = CreateServer(
+            """{"data":{"products":[{"id":"1"}]}}""",
+            isFirstRedirected: redirectedSource == "a");
+        await using var serverB = CreateServer(
+            """{"data":{"_entities":[{"name":"Table"}]}}""",
+            isFirstRedirected: redirectedSource == "b");
+        var executor = await CreateDirectExecutorAsync(serverA.Uri, serverB.Uri);
+
+        // act
+        await using var redirected = await executor.ExecuteAsync(
+            document,
+            TestContext.Current.CancellationToken);
+        await using var direct = await executor.ExecuteAsync(
+            document,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        var server = redirectedSource == "a" ? serverA : serverB;
+        Assert.Equal([true, false, true], server.CapturedRequests.Select(IsDirectRequest));
+        Assert.Single(
+            server.CapturedRequests.Select(request => request.Split("\r\n\r\n")[1]).Distinct());
+        Assert.Equal(direct.ToJson(), redirected.ToJson());
+        redirected.MatchInlineSnapshot(
+            """
+            {
+              "data": {
+                "products": [
+                  {
+                    "name": "Table"
+                  }
+                ]
+              }
+            }
+            """);
+    }
+
+    private static LoopbackHttpServer CreateServer(string answer, bool isFirstRedirected)
+    {
+        var requestCount = 0;
+        return new LoopbackHttpServer((stream, _) =>
+        {
+            if (Interlocked.Increment(ref requestCount) == 1 && isFirstRedirected)
+            {
+                stream.Write(
+                    Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 307 Temporary Redirect\r\n"
+                        + "Location: /moved\r\n"
+                        + "Content-Length: 0\r\n"
+                        + "\r\n"));
+                return true;
+            }
+
+            return LoopbackHttpServer.WriteJsonResponse(stream, answer);
+        });
+    }
+
+    // HttpClient writes the Accept header before the Content-Type header.
+    private static bool IsDirectRequest(string request)
+    {
+        var lines = request.Split("\r\n");
+        return lines[0] == "POST /graphql HTTP/1.1"
+            && lines[2].StartsWith("Content-Type: ", StringComparison.Ordinal);
+    }
+
+    private static async Task<IRequestExecutor> CreateDirectExecutorAsync(Uri uriA, Uri uriB)
+    {
+        // Only a client without additional handlers uses the direct transport.
+        var services = new ServiceCollection();
+        services
+            .AddHttpClient("a")
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler())
+            .RemoveAllLoggers();
+        services
+            .AddHttpClient("b")
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler())
+            .RemoveAllLoggers();
+        services
+            .AddGraphQLGateway()
+            .AddInMemoryConfiguration(ComposeSchemaDocument(defaultListSize: 1, Catalog, Details))
+            .AddHttpClientConfiguration("a", uriA)
+            .AddHttpClientConfiguration("b", uriB);
+
+        return await services.BuildGatewayAsync(TestContext.Current.CancellationToken);
     }
 
     private static async Task<IExecutionResult> ExecuteAsync(

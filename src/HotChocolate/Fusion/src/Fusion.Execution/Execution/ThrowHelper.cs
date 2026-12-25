@@ -225,6 +225,10 @@ internal static class ThrowHelper
     public static ArgumentOutOfRangeException ErrorHandlingModeOutOfRange(string paramName)
         => new(paramName);
 
+    public static InvalidOperationException PropagatedHeadersChanged()
+        => new(FusionExecutionResources
+            .DirectHttp11SendBuffer_FinalizeRequest_PropagatedHeadersChanged);
+
     public static HttpRequestException ResponseHeadersEndedPrematurely()
         => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);
 

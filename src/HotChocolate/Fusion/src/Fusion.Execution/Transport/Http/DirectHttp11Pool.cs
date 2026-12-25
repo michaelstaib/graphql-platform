@@ -15,7 +15,8 @@ internal readonly record struct DirectHttp11PoolKey(
 
 internal sealed class DirectHttp11Connection : IDisposable
 {
-    public const int DefaultRecvBufferSize = 8 * 1024;
+    public const int InitialRecvBufferSize = 2 * 1024;
+    public const int MaxRetainedRecvBufferSize = 8 * 1024;
 
     private ValueTask<int> _receive;
     private CancellationTokenSource? _drainCancellation;
@@ -29,9 +30,7 @@ internal sealed class DirectHttp11Connection : IDisposable
 
     public Socket Socket { get; }
 
-    public DirectHttp11SendBuffer SendBuffer { get; } = new();
-
-    public byte[] RecvBuffer { get; set; } = new byte[DefaultRecvBufferSize];
+    public byte[] RecvBuffer { get; set; } = new byte[InitialRecvBufferSize];
 
     /// <summary>
     /// Gets the source that ends the drain of an answer when it is canceled.
@@ -82,23 +81,43 @@ internal sealed class DirectHttp11Connection : IDisposable
 
     /// <summary>
     /// Cancels <see cref="DrainCancellation"/> after the given timeout.
+    /// <see cref="TimeSpan.Zero"/> cancels it before this returns, and
     /// <see cref="Timeout.InfiniteTimeSpan"/> never cancels it.
     /// </summary>
     public void CancelDrainAfter(TimeSpan timeout)
     {
-        if (timeout != Timeout.InfiniteTimeSpan)
+        if (timeout == TimeSpan.Zero)
+        {
+            DrainCancellation.Cancel();
+        }
+        else if (timeout != Timeout.InfiniteTimeSpan)
         {
             DrainCancellation.CancelAfter(timeout);
         }
     }
 
+    /// <summary>
+    /// Makes sure that <see cref="RecvBuffer"/> has at least
+    /// <see cref="MaxRetainedRecvBufferSize"/> bytes and returns it.
+    /// The received bytes keep their positions.
+    /// </summary>
+    public byte[] ExpandRecvBuffer()
+    {
+        if (RecvBuffer.Length < MaxRetainedRecvBufferSize)
+        {
+            var expanded = new byte[MaxRetainedRecvBufferSize];
+            RecvBuffer.CopyTo(expanded, 0);
+            RecvBuffer = expanded;
+        }
+
+        return RecvBuffer;
+    }
+
     public void PrepareForReuse(long now)
     {
-        SendBuffer.Reset();
-
-        if (RecvBuffer.Length > DefaultRecvBufferSize)
+        if (RecvBuffer.Length > MaxRetainedRecvBufferSize)
         {
-            RecvBuffer = new byte[DefaultRecvBufferSize];
+            RecvBuffer = new byte[MaxRetainedRecvBufferSize];
         }
 
         LastUsedAt = now;
