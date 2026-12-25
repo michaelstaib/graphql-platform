@@ -57,6 +57,11 @@ internal static class ThrowHelper
             Source = Rethrowable
         };
 
+    public static ArgumentOutOfRangeException UnexpectedTokenType(
+        JsonTokenType expected,
+        JsonTokenType actual)
+        => new($"Expected '{expected}' but got '{actual}'.");
+
     [DoesNotReturn]
     public static void ThrowArgumentException_ValueTooLarge(int length)
     {

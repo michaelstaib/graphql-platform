@@ -134,11 +134,15 @@ public sealed partial class SourceResultDocument : IDisposable
         return row.SizeOrLength;
     }
 
-    internal int GetArrayLength(DbRow row)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetArrayLength(ref readonly DbRow row)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        CheckExpectedType(JsonTokenType.StartArray, row.TokenType);
+        if (row.TokenType is not JsonTokenType.StartArray)
+        {
+            throw ThrowHelper.UnexpectedTokenType(JsonTokenType.StartArray, row.TokenType);
+        }
 
         return row.SizeOrLength;
     }
@@ -177,6 +181,13 @@ public sealed partial class SourceResultDocument : IDisposable
         // The parser stores the node in the end row of the object.
         return _parsedData.Get(cursor + (row.NumberOfRows - 1)).ShapeNode;
     }
+
+    /// <summary>
+    /// Gets the metadata rows of a chunk, including any unused slots after the document ends.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<DbRow> GetChunkRows(int chunkIndex)
+        => _parsedData.GetChunkRows(chunkIndex);
 
     internal SourceResultElement GetArrayIndexElement(Cursor startCursor, int arrayIndex)
     {
@@ -525,7 +536,7 @@ public sealed partial class SourceResultDocument : IDisposable
     {
         if (expected != actual)
         {
-            throw new ArgumentOutOfRangeException($"Expected '{expected}' but got '{actual}'.");
+            throw ThrowHelper.UnexpectedTokenType(expected, actual);
         }
     }
 

@@ -71,7 +71,7 @@ internal readonly ref struct SourceResultElementSnapshot
     /// <exception cref="ObjectDisposedException">
     /// The parent <see cref="SourceResultDocument"/> has been disposed.
     /// </exception>
-    public int GetArrayLength() => _parent.GetArrayLength(_row);
+    public int GetArrayLength() => _parent.GetArrayLength(in _row);
 
     /// <summary>
     /// Gets the number of properties in the current object.
@@ -104,10 +104,6 @@ internal readonly ref struct SourceResultElementSnapshot
         var node = _parent.GetObjectShapeNode(_cursor, _row);
         return node < 0 ? null : shape.GetSelections(node, selectionSet);
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int GetObjectShapeNode()
-        => _parent.Shape is null ? -1 : _parent.GetObjectShapeNode(_cursor, _row);
 
     /// <summary>
     /// Gets the value of a required property with name <paramref name="propertyName"/>.

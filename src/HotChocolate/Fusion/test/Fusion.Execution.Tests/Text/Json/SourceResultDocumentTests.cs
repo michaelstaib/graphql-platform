@@ -645,6 +645,25 @@ public sealed class SourceResultDocumentTests
     }
 
     [Fact]
+    public void GetArrayLength_Should_Throw_When_SnapshotIsNotAnArray()
+    {
+        // arrange
+        var json = "{\"items\":\"text\"}"u8.ToArray();
+        using var result = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            json,
+            json.Length);
+        var property = result.Root.GetProperty("items");
+
+        // act
+        void Act() => property.CreateSnapshot().GetArrayLength();
+
+        // assert
+        var exception = Assert.Throws<ArgumentOutOfRangeException>(Act);
+        Assert.Equal("Expected 'StartArray' but got 'String'.", exception.ParamName);
+    }
+
+    [Fact]
     public void AssertUtf8String_Should_Throw_When_ElementIsDefault()
     {
         // arrange
