@@ -21,7 +21,7 @@ public ref struct Utf8GraphQLRequestParser
     private readonly IDocumentHashProvider? _hashProvider;
     private readonly IDocumentCache? _cache;
     private readonly bool _useCache;
-    private readonly ParserOptions _options;
+    private readonly ParserOptions? _options;
     private readonly bool _skipDocumentBody;
     private readonly DocumentHashCache? _hashCache;
 
@@ -315,9 +315,11 @@ public ref struct Utf8GraphQLRequestParser
 
     private readonly DocumentNode ParseUnescapedDocument(ReadOnlySpan<byte> rawQuery, bool isEscaped)
     {
+        var options = _options ?? ParserOptions.Default;
+
         if (!isEscaped)
         {
-            return Utf8GraphQLParser.Parse(rawQuery, _options);
+            return Utf8GraphQLParser.Parse(rawQuery, options);
         }
 
         var rentedBuffer = s_bytePool.Rent(rawQuery.Length);
@@ -325,7 +327,7 @@ public ref struct Utf8GraphQLRequestParser
         try
         {
             var documentBody = rentedBuffer.AsSpan(0, Unescape(rawQuery, rentedBuffer));
-            return Utf8GraphQLParser.Parse(documentBody, _options);
+            return Utf8GraphQLParser.Parse(documentBody, options);
         }
         finally
         {
@@ -533,6 +535,7 @@ public ref struct Utf8GraphQLRequestParser
         const int initialCapacity = 16;
         var rentedArray = s_requestPool.Rent(initialCapacity);
         var count = 0;
+        var remainingBatchNodes = (_options ?? ParserOptions.Default).MaxAllowedNodesPerBatch;
 
         try
         {
@@ -549,7 +552,10 @@ public ref struct Utf8GraphQLRequestParser
                         rentedArray = newArray;
                     }
 
-                    rentedArray[count] = ParseRequest(ref reader, OperationDocumentId.Empty);
+                    rentedArray[count] = ParseRequest(
+                        ref reader,
+                        OperationDocumentId.Empty,
+                        ref remainingBatchNodes);
                     count++;
                 }
             }
@@ -579,6 +585,15 @@ public ref struct Utf8GraphQLRequestParser
     }
 
     private readonly GraphQLRequest ParseRequest(ref Utf8JsonReader reader, OperationDocumentId documentId = default)
+    {
+        var remainingBatchNodes = int.MaxValue;
+        return ParseRequest(ref reader, documentId, ref remainingBatchNodes);
+    }
+
+    private readonly GraphQLRequest ParseRequest(
+        ref Utf8JsonReader reader,
+        OperationDocumentId documentId,
+        ref int remainingBatchNodes)
     {
         DocumentNode? document = null;
         OperationDocumentHash documentHash = default;
@@ -780,7 +795,8 @@ public ref struct Utf8GraphQLRequestParser
                     isDocumentEscaped,
                     ref document,
                     ref documentHash,
-                    ref documentId);
+                    ref documentId,
+                    ref remainingBatchNodes);
             }
             else if (!documentSequence.IsEmpty)
             {
@@ -789,7 +805,8 @@ public ref struct Utf8GraphQLRequestParser
                     isDocumentEscaped,
                     ref document,
                     ref documentHash,
-                    ref documentId);
+                    ref documentId,
+                    ref remainingBatchNodes);
             }
 
             // Validation
@@ -822,7 +839,8 @@ public ref struct Utf8GraphQLRequestParser
         bool isEscaped,
         ref DocumentNode? document,
         ref OperationDocumentHash documentHash,
-        ref OperationDocumentId documentId)
+        ref OperationDocumentId documentId,
+        ref int remainingBatchNodes)
     {
         byte[]? rentedBuffer = null;
 
@@ -879,7 +897,10 @@ public ref struct Utf8GraphQLRequestParser
                             documentBody = rentedBuffer.AsSpan(0, Unescape(documentBody, rentedBuffer));
                         }
 
-                        document = Utf8GraphQLParser.Parse(documentBody, _options);
+                        document = Utf8GraphQLParser.Parse(
+                            documentBody,
+                            _options,
+                            ref remainingBatchNodes);
                     }
 
                     if (documentId.IsEmpty)
@@ -890,7 +911,7 @@ public ref struct Utf8GraphQLRequestParser
             }
             else
             {
-                document = Utf8GraphQLParser.Parse(documentBody, _options);
+                document = Utf8GraphQLParser.Parse(documentBody, _options, ref remainingBatchNodes);
             }
         }
         finally
@@ -914,7 +935,8 @@ public ref struct Utf8GraphQLRequestParser
         bool isEscaped,
         ref DocumentNode? document,
         ref OperationDocumentHash documentHash,
-        ref OperationDocumentId documentId)
+        ref OperationDocumentId documentId,
+        ref int remainingBatchNodes)
     {
         // When we need to unescape, escape sequences can span segment boundaries,
         // so we must work with contiguous memory. Delegate to the span-based overload
@@ -927,7 +949,13 @@ public ref struct Utf8GraphQLRequestParser
             try
             {
                 documentBody.CopyTo(rented);
-                ParseDocument(rented.AsSpan(0, length), isEscaped, ref document, ref documentHash, ref documentId);
+                ParseDocument(
+                    rented.AsSpan(0, length),
+                    isEscaped,
+                    ref document,
+                    ref documentHash,
+                    ref documentId,
+                    ref remainingBatchNodes);
             }
             finally
             {
@@ -951,7 +979,7 @@ public ref struct Utf8GraphQLRequestParser
 
                 document = _cache!.TryGetDocument(hash.Value, out cachedDocument)
                     ? cachedDocument.Body
-                    : Utf8GraphQLParser.Parse(documentBody, _options);
+                    : Utf8GraphQLParser.Parse(documentBody, _options, ref remainingBatchNodes);
 
                 if (documentId.IsEmpty)
                 {
@@ -961,7 +989,7 @@ public ref struct Utf8GraphQLRequestParser
         }
         else
         {
-            document = Utf8GraphQLParser.Parse(documentBody, _options);
+            document = Utf8GraphQLParser.Parse(documentBody, _options, ref remainingBatchNodes);
         }
     }
 
