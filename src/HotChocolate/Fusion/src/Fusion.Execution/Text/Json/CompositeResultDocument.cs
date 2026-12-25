@@ -796,8 +796,7 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Assigns the leaf value row <paramref name="source"/> to the slot at <paramref name="target"/>
-    /// without copying the value data. The row must be one that
-    /// <see cref="GetLeafValueState(Cursor, out DbRow)"/> classified as assignable.
+    /// without copying the value data. The source must hold an assignable leaf value.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void AssignLeafValue(Cursor target, in DbRow source)
@@ -815,55 +814,86 @@ public sealed partial class CompositeResultDocument : IDisposable
     }
 
     /// <summary>
-    /// Assigns the leaf value rows <paramref name="fieldRows"/> to the slots at
+    /// Assigns the leaf values <paramref name="fieldValues"/> to the slots at
     /// <paramref name="fieldRowOffsets"/> of the object at <paramref name="startCursor"/>, each as
     /// <see cref="AssignLeafValue"/> does. The slots lie within the first
-    /// <paramref name="requiredRows"/> rows of the object.
+    /// <paramref name="requiredRows"/> rows of the object. <paramref name="rows"/> must read the
+    /// rows of this document.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void AssignLeafValues(
+        ref MetaDb.RowReader rows,
         Cursor startCursor,
-        ReadOnlySpan<int> fieldRowOffsets,
-        ReadOnlySpan<DbRow> fieldRows,
+        scoped ReadOnlySpan<int> fieldRowOffsets,
+        scoped ReadOnlySpan<LeafValuePayload> fieldValues,
         int requiredRows)
     {
-        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, requiredRows);
+        ref var blockStart = ref rows.GetRow(startCursor);
 
-        if (!Unsafe.IsNullRef(ref blockStart))
+        if (requiredRows * DbRow.Size > rows.GetRemainingBytes(startCursor))
         {
-            // Selects the selection metadata and the slot flags, which stay those of the target.
-            var slotMask = Vector128.Create(DbRow.PreserveSlotMask, 0, 0, 0).AsByte();
-
-            for (var j = 0; j < fieldRowOffsets.Length; j++)
-            {
-                ref readonly var source = ref fieldRows[j];
-                Debug.Assert(IsAssignableLeafValue(source));
-                Debug.Assert(!source.HasComplexChildren);
-
-                ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
-
-                // The rows lie in one chunk, so the packed cursor value advances by plain
-                // increments.
-                TrackValueReplacement(
-                    new Cursor(startCursor.Value + fieldRowOffsets[j]),
-                    DbRow.ReadTokenType(
-                        Unsafe.ReadUnaligned<int>(
-                            ref Unsafe.Add(ref dstRow, DbRow.SourceAndTypeOffset))));
-
-                ref var srcBytes = ref Unsafe.As<DbRow, byte>(ref Unsafe.AsRef(in source));
-                Vector128.ConditionalSelect(
-                    slotMask,
-                    Vector128.LoadUnsafe(ref dstRow, DbRow.SelectionAndFlagsOffset),
-                    Vector128.LoadUnsafe(ref srcBytes, DbRow.SelectionAndFlagsOffset))
-                    .StoreUnsafe(ref dstRow, DbRow.SelectionAndFlagsOffset);
-            }
-
+            AssignLeafValuesAcrossChunks(startCursor, fieldRowOffsets, fieldValues);
             return;
         }
 
         for (var j = 0; j < fieldRowOffsets.Length; j++)
         {
-            AssignLeafValue(startCursor + fieldRowOffsets[j], fieldRows[j]);
+            ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
+            fieldValues[j].WriteTo(this, ref blockStart, ref dstRow);
+        }
+    }
+
+    // Assigns the values of an object whose rows continue in the next chunk.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AssignLeafValuesAcrossChunks(
+        Cursor startCursor,
+        ReadOnlySpan<int> fieldRowOffsets,
+        ReadOnlySpan<LeafValuePayload> fieldValues)
+    {
+        var rows = CreateRowReader();
+        ref var blockStart = ref rows.GetRow(startCursor);
+
+        for (var j = 0; j < fieldRowOffsets.Length; j++)
+        {
+            ref var dstRow = ref rows.GetRow(startCursor + fieldRowOffsets[j]);
+            fieldValues[j].WriteTo(this, ref blockStart, ref dstRow);
+        }
+    }
+
+    /// <summary>
+    /// The value of an assignable leaf, without its parent, selection or slot flags.
+    /// </summary>
+    internal readonly struct LeafValuePayload
+    {
+        private readonly Vector128<byte> _value;
+
+        private static Vector128<byte> SlotMask
+            => Vector128.Create(DbRow.PreserveSlotMask, 0, 0, 0).AsByte();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal LeafValuePayload(in DbRow source)
+        {
+            Debug.Assert(IsAssignableLeafValue(source));
+            Debug.Assert(!source.HasComplexChildren);
+            ref var row = ref Unsafe.As<DbRow, byte>(ref Unsafe.AsRef(in source));
+            _value = Vector128.LoadUnsafe(ref row, DbRow.SelectionAndFlagsOffset) & ~SlotMask;
+        }
+
+        /// <summary>
+        /// Replaces the value of the slot at <paramref name="row"/> in the object whose first row
+        /// is <paramref name="blockStart"/>, as
+        /// <see cref="CompositeResultDocument.AssignLeafValue"/> does.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void WriteTo(CompositeResultDocument document, ref byte blockStart, ref byte row)
+        {
+            if (document.TrackValueReplacement(DbRow.ReadTokenType(ref row)))
+            {
+                MetaDb.ClearSharedFormattedBit(ref blockStart);
+            }
+
+            var slot = Vector128.LoadUnsafe(ref row, DbRow.SelectionAndFlagsOffset) & SlotMask;
+            (slot | _value).StoreUnsafe(ref row, DbRow.SelectionAndFlagsOffset);
         }
     }
 
@@ -876,17 +906,20 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Classifies the slot at <paramref name="cursor"/> for
-    /// <see cref="TryAssignLeafValue(Cursor, Cursor)"/> and gets its row.
+    /// <see cref="TryAssignLeafValue(Cursor, Cursor)"/> and gets its value if assignable.
     /// </summary>
-    internal LeafValueState GetLeafValueState(Cursor cursor, out DbRow row)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal LeafValueState GetLeafValueState(Cursor cursor, out LeafValuePayload value)
     {
-        row = _metaDb.Get(cursor);
+        var row = _metaDb.Get(cursor);
 
         if (IsAssignableLeafValue(row))
         {
+            value = new LeafValuePayload(in row);
             return LeafValueState.Assignable;
         }
 
+        value = default;
         return row.TokenType is ElementTokenType.Null
             or ElementTokenType.None
             or ElementTokenType.StartObject
@@ -1038,25 +1071,27 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
-        => TrackValueReplacement(
-            target,
-            _metaDb.GetElementTokenType(target, resolveReferences: false));
+    {
+        var replacedTokenType = _metaDb.GetElementTokenType(target, resolveReferences: false);
 
+        if (TrackValueReplacement(replacedTokenType))
+        {
+            _metaDb.ClearSharedFormattedBit(target);
+        }
+    }
+
+    // Counts the replacement of a value. Returns true when the caller must stop the object of
+    // the value from sharing its formatted JSON.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void TrackValueReplacement(Cursor target, ElementTokenType replacedTokenType)
+    private bool TrackValueReplacement(ElementTokenType replacedTokenType)
     {
         // An object that shares its formatted JSON has no empty slot.
         if (replacedTokenType is ElementTokenType.None)
         {
-            return;
+            return false;
         }
 
         _valueVersion++;
-
-        if (_hasSharedFormattedObjects)
-        {
-            _metaDb.ClearSharedFormattedBit(target);
-        }
 
         if (replacedTokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)
@@ -1064,6 +1099,8 @@ public sealed partial class CompositeResultDocument : IDisposable
             _layoutVersion++;
             _shapeVersion++;
         }
+
+        return _hasSharedFormattedObjects;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

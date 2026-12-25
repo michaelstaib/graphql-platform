@@ -742,7 +742,11 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             $$$"""{"item":{"children":[{"name":"{{{first}}}"},{"name":"{{{shared}}}"},{"name":"{{{shared}}}"}]}}""";
         using var document = Materialize(operation, payload);
         var children = document.Data.GetProperty("item").GetProperty("children");
+        var rows = document.CreateRowReader();
+        var canonicalRows = document.CreateRowReader();
         var isShared = document.TryShareLeafEntity(
+            ref rows,
+            ref canonicalRows,
             children[2].Cursor,
             document.GetStartCursor(children[2].Cursor),
             document.GetStartCursor(children[1].Cursor),
@@ -783,18 +787,24 @@ public sealed class MinimizedRawJsonFormatterTests : FusionTestBase
             operation,
             """{"item":{"children":[{"name":"old"},{"name":"old"},{"name":"new"}]}}""");
         var children = document.Data.GetProperty("item").GetProperty("children");
+        var rows = document.CreateRowReader();
+        var canonicalRows = document.CreateRowReader();
         var isShared = document.TryShareLeafEntity(
+            ref rows,
+            ref canonicalRows,
             children[1].Cursor,
             document.GetStartCursor(children[1].Cursor),
             document.GetStartCursor(children[0].Cursor),
             otherLeafRowOffsets: []);
-        var newName = document._metaDb.Get(children[2].GetProperty("name").Cursor);
+        var newName = new CompositeResultDocument.LeafValuePayload(
+            document._metaDb.Get(children[2].GetProperty("name").Cursor));
 
         // act
         document.AssignLeafValues(
+            ref rows,
             document.GetStartCursor(children[replacedIndex].Cursor),
             fieldRowOffsets: [1],
-            fieldRows: [newName],
+            fieldValues: [newName],
             requiredRows: 2);
 
         // assert

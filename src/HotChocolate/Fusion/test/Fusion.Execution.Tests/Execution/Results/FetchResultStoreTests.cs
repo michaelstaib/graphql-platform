@@ -44,6 +44,23 @@ public sealed class FetchResultStoreTests : FusionTestBase
 
     private static readonly Operation s_snapshotOperation = PlanOperation(s_snapshotSchema, "{ noop }").Operation;
 
+    private static readonly FusionSchemaDefinition s_objectFieldSchema = ComposeSchema(
+        """
+        # name: test
+        type Query {
+          foos: [Foo]
+        }
+
+        type Foo {
+          id: ID!
+          bar: Bar
+        }
+
+        type Bar {
+          id: ID!
+        }
+        """);
+
     [Theory]
     [InlineData("ABC", ErrorHandlingMode.Propagate)]
     [InlineData("BCA", ErrorHandlingMode.Propagate)]
@@ -4873,6 +4890,245 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ObjectsShareSelectionSet()
+    {
+        // arrange
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            """
+            {"data":{"foos":[
+              {"id":"1","bar":{"id":"b1"}},
+              {"id":"2","bar":{"id":"b2"}},
+              {"id":"3","bar":null},
+              null,
+              {"id":"5","bar":{"id":"b5"}},
+              {"id":"6","bar":{"id":"b6"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        RenderResultPaths(store, [bars]).MatchInlineSnapshot(
+            """
+            [foos[0].bar, foos[1].bar, foos[4].bar, foos[5].bar]
+            """);
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ThrowInvalidOperationException_When_ObjectFieldHoldsScalar()
+    {
+        // arrange
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            """
+            {"data":{"foos":[
+              {"id":"1","bar":{"id":"b1"}},
+              {"id":"2","bar":{"id":"b2"}},
+              {"id":"3","bar":"bad"}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => store.GetResultPaths(SelectionPath.Parse("$.foos.bar")));
+
+        // assert
+        Assert.Equal(
+            "Expected the value at result path 'foos[2].bar' for selection path '$.foos.bar' to be "
+                + "an object or list, but found 'String'.",
+            exception.Message);
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_SelectionSetChangesBetweenObjects()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            type A implements Item {
+              id: ID!
+              inner: Inner
+            }
+
+            type B implements Item {
+              id: ID!
+              inner: Inner
+            }
+
+            type C implements Item {
+              id: ID!
+            }
+
+            type Inner {
+              id: ID!
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { __typename id ... on A { inner { id } } ... on B { inner { id } } } }",
+            """
+            {"data":{"items":[
+              {"__typename":"A","id":"1","inner":{"id":"i1"}},
+              {"__typename":"A","id":"2","inner":{"id":"i2"}},
+              {"__typename":"A","id":"3","inner":{"id":"i3"}},
+              {"__typename":"B","id":"4","inner":{"id":"i4"}},
+              {"__typename":"B","id":"5","inner":{"id":"i5"}},
+              {"__typename":"C","id":"6"},
+              {"__typename":"A","id":"7","inner":{"id":"i7"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var inners = store.GetResultPaths(SelectionPath.Parse("$.items.inner"));
+
+        // assert
+        RenderResultPaths(store, [inners]).MatchInlineSnapshot(
+            """
+            [items[0].inner, items[1].inner, items[2].inner, items[3].inner, items[4].inner, items[6].inner]
+            """);
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(34)]
+    [InlineData(35)]
+    [InlineData(36)]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ObjectsReachChunkBorder(int count)
+    {
+        // arrange
+        // Every further foo moves the objects by one row, so the end of the first chunk of the
+        // result falls on every row of a foo in one of the cases.
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            CreateFoosWithBars(count),
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}].bar")) + "]",
+            RenderResultPaths(store, [bars]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ValuesOutgrowTheirBuffer()
+    {
+        // arrange
+        // The buffer of the collected values has room for 64 of them at first.
+        const int count = 300;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            CreateFoosWithBars(count),
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}].bar")) + "]",
+            RenderResultPaths(store, [bars]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryListElement_When_ListContinuesInNextChunk()
+    {
+        // arrange
+        // The first chunk of the result has 51 rows, fewer than the list.
+        const int count = 60;
+        var foos = string.Join(",", Enumerable.Range(0, count).Select(i => $$$"""{"id":"{{{i}}}"}"""));
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id } }",
+            $$$"""{"data":{"foos":[{{{foos}}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var paths = store.GetResultPaths(SelectionPath.Parse("$.foos"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}]")) + "]",
+            RenderResultPaths(store, [paths]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnElementsOfInnerLists_When_FieldIsListOfLists()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              rows: [[Foo]]
+            }
+
+            type Foo {
+              id: ID!
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ rows { id } }",
+            """
+            {"data":{"rows":[[{"id":"1"},null,{"id":"2"}],null,[],[{"id":"3"}]]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var paths = store.GetResultPaths(SelectionPath.Parse("$.rows"));
+
+        // assert
+        RenderResultPaths(store, [paths]).MatchInlineSnapshot(
+            """
+            [rows[0][0], rows[0][2], rows[3][0]]
+            """);
+    }
+
+    [Fact]
     public void GetResultPaths_Should_SkipObjectsBelowNulledParent_When_LookupErrorPropagatedNull()
     {
         // arrange
@@ -5841,6 +6097,14 @@ public sealed class FetchResultStoreTests : FusionTestBase
         }
 
         return output.ToString().TrimEnd();
+    }
+
+    private static string CreateFoosWithBars(int count)
+    {
+        var foos = string.Join(
+            ",",
+            Enumerable.Range(0, count).Select(i => $$$"""{"id":"{{{i}}}","bar":{"id":"b{{{i}}}"}}"""));
+        return $$$"""{"data":{"foos":[{{{foos}}}]}}""";
     }
 
     private static string RenderResultPaths(
