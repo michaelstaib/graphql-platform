@@ -27,7 +27,7 @@ internal sealed class OperationPlanContextPoolEventSource : EventSource
         }
     }
 
-    [Event(3, Level = EventLevel.Warning, Message = "Pool full, context disposed on return (dropped)")]
+    [Event(3, Level = EventLevel.Warning, Message = "Pool full or disposed, context disposed on return (dropped)")]
     public void ContextDropped()
     {
         if (IsEnabled())

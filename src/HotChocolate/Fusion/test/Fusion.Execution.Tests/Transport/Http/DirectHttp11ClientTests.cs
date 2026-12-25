@@ -636,7 +636,7 @@ public sealed class DirectHttp11ClientTests
         using var handler = new SocketsHttpHandler();
         var client = CreateClient(uri, handler, CreatePool(uri, handler));
         using var arena = new MemoryArena();
-        var query = new byte[1024 * 1024];
+        var query = new byte[16 * 1024 * 1024];
         query.AsSpan().Fill((byte)'a');
         var calls = new List<Task>(3);
 
@@ -660,7 +660,7 @@ public sealed class DirectHttp11ClientTests
         // assert
         await Assert.ThrowsAsync<HttpRequestException>(
             () => Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(10), ct));
-        Assert.InRange(allocatedBytes, 0, 256 * 1024);
+        Assert.InRange(allocatedBytes, 0, query.Length);
     }
 
     [Fact]

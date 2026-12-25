@@ -4836,6 +4836,11 @@ public sealed class FetchResultStoreTests : FusionTestBase
         ];
 
         // act
+        // the second call starts with the tables that the first one has filled
+        store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            requirements.AsSpan(0, requirementCount));
         var result = store.CreateVariableValueSets(
             SelectionPath.Root.AppendField("foos"),
             [],
