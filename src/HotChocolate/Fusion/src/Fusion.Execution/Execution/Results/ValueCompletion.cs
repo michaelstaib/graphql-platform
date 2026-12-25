@@ -467,7 +467,10 @@ internal sealed class ValueCompletion
 
         static void Visit(CompositeResultElement current, bool isPublic)
         {
-            if (!isPublic || current.IsNullOrInvalidated || current.IsNullMarker)
+            if (!isPublic
+                || current.IsNullOrInvalidated
+                || current.IsNullMarker
+                || current.IsSourceValue)
             {
                 return;
             }
@@ -514,7 +517,7 @@ internal sealed class ValueCompletion
         CompositeResultElement current,
         PolicyEvaluationResult policyResult)
     {
-        if (current.IsNullOrInvalidated || current.IsNullMarker)
+        if (current.IsNullOrInvalidated || current.IsNullMarker || current.IsSourceValue)
         {
             return true;
         }
