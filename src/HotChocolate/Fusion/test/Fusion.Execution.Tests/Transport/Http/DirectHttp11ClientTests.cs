@@ -1,9 +1,14 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using HotChocolate.Buffers;
 using HotChocolate.Fusion.Execution;
 using HotChocolate.Fusion.Text.Json;
+using HotChocolate.Language;
+using HotChocolate.Text.Json;
+using Microsoft.Extensions.Primitives;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -299,7 +304,7 @@ public sealed class DirectHttp11ClientTests
         next.MatchInlineSnapshot(Answer);
         Assert.Equal(
             ["""{"query":"{ a }"}""", """{"query":"{ b }"}""", """{"query":"{ c }"}"""],
-            server.CapturedRequests.Select(static r => r.Split("\r\n\r\n")[1]));
+            GetBodies(server));
         Assert.Equal(2, server.AcceptedConnections);
         await AssertSingleConnectionAsync(pool, ct);
     }
@@ -372,6 +377,223 @@ public sealed class DirectHttp11ClientTests
         // assert
         next.MatchInlineSnapshot(Answer);
         Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    // The client rents a page once it has read the headers and starts to read the body.
+    [Theory]
+    [InlineData("", 0)]
+    [InlineData(
+        "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: application/json; charset=utf-8\r\n"
+        + "Content-Length: 16\r\n"
+        + "\r\n"
+        + "{\"data\":",
+        1)]
+    public async Task TryExecuteSingleAsync_Should_FreeConnection_When_ConnectionIsReset(
+        string receivedBytes,
+        int expectedPageCount)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var requestCount = 0;
+        using var arena = new MemoryArena();
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            if (Interlocked.Increment(ref requestCount) == 1)
+            {
+                stream.Write(Encoding.ASCII.GetBytes(receivedBytes));
+                SpinWait.SpinUntil(
+                    () => arena.RentedPageCount == expectedPageCount,
+                    TimeSpan.FromSeconds(5));
+                stream.Socket.LingerState = new LingerOption(enable: true, seconds: 0);
+                stream.Socket.Close();
+                return false;
+            }
+
+            return LoopbackHttpServer.WriteJsonResponse(stream, Answer);
+        });
+
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+
+        // act
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var pageCount = arena.RentedPageCount;
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal(expectedPageCount, pageCount);
+        var socketException = Assert.IsType<SocketException>(exception.InnerException);
+        Assert.Equal(SocketError.ConnectionReset, socketException.SocketErrorCode);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_ThrowOperationCanceled_When_TokenIsCanceled()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // act
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await client.TryExecuteSingleAsync(
+                "{ b }"u8.ToArray(),
+                VariableValues.Empty,
+                onError: null,
+                arena,
+                shape: null,
+                new CancellationToken(canceled: true)));
+        await ExecuteAsync(client, "{ c }", arena, ct);
+
+        // assert
+        GetBodies(server).MatchInlineSnapshots(
+            ["""{"query":"{ a }"}""", """{"query":"{ c }"}"""]);
+        Assert.Equal(1, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TryExecuteSingleAsync_Should_FreeConnection_When_BodyWriteFails(
+        bool hasIdleConnection)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        if (hasIdleConnection)
+        {
+            await ExecuteAsync(client, "{ a }", arena, ct);
+        }
+
+        // act
+        var exception = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            async () => await client.TryExecuteSingleAsync(
+                "{ b }"u8.ToArray(),
+                VariableValues.Empty,
+                onError: (ErrorHandlingMode)42,
+                arena,
+                shape: null,
+                ct));
+        var next = await ExecuteAsync(client, "{ c }", arena, ct);
+
+        // assert
+        Assert.Equal("onError", exception.ParamName);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TryExecuteBatchBodyAsync_Should_FreeConnection_When_BodyWriteFails(
+        bool hasIdleConnection)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        var body = new TestRequestBody(static writer =>
+        {
+            writer.WriteStartObject();
+            throw new InvalidOperationException("The body failed.");
+        });
+
+        if (hasIdleConnection)
+        {
+            await ExecuteAsync(client, "{ a }", arena, ct);
+        }
+
+        // act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await client.TryExecuteBatchBodyAsync(body, arena, shape: null, ct));
+        var next = await ExecuteAsync(client, "{ c }", arena, ct);
+
+        // assert
+        Assert.Equal("The body failed.", exception.Message);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
+    public async Task TryExecuteBatchBodyAsync_Should_SendCompleteBodies_When_ConnectionIsReused()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        var body = new TestRequestBody(static writer =>
+        {
+            writer.WriteStartArray();
+            writer.WriteStringValue("b"u8);
+            writer.WriteStringValue("c"u8);
+            writer.WriteEndArray();
+        });
+
+        // act
+        await ExecuteAsync(client, "{ a }", arena, ct);
+        await client.TryExecuteBatchBodyAsync(body, arena, shape: null, ct);
+        await client.TryExecuteBatchBodyAsync(body, arena, shape: null, ct);
+        await ExecuteAsync(client, "{ d }", arena, ct);
+
+        // assert
+        GetBodies(server).MatchInlineSnapshots(
+            ["""{"query":"{ a }"}""", """["b","c"]""", """["b","c"]""", """{"query":"{ d }"}"""]);
+        Assert.Equal(1, server.AcceptedConnections);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_KeepOneConnection_When_ChunkedAnswerIsInvalid()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = CreateServerWithFirstResponse(
+            "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/json; charset=utf-8\r\n"
+            + "Transfer-Encoding: chunked\r\n"
+            + "\r\n"
+            + "8\r\n{\"data\":\r\n0\r\n\r\n");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        // act
+        await Assert.ThrowsAnyAsync<JsonException>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(1, server.AcceptedConnections);
         await AssertSingleConnectionAsync(pool, ct);
     }
 
@@ -785,6 +1007,439 @@ public sealed class DirectHttp11ClientTests
         Assert.Equal(1, server.AcceptedConnections);
     }
 
+    [Theory]
+    [InlineData(0, 1024, false, 2 * 1024)]
+    [InlineData(0, 1024, true, 2 * 1024)]
+    [InlineData(0, 3 * 1024, false, 8 * 1024)]
+    [InlineData(0, 3 * 1024, true, 8 * 1024)]
+    [InlineData(0, 7 * 1024, false, 8 * 1024)]
+    [InlineData(0, 7 * 1024, true, 8 * 1024)]
+    [InlineData(0, 80 * 1024, false, 2 * 1024)]
+    [InlineData(0, 80 * 1024, true, 8 * 1024)]
+    [InlineData(3 * 1024, 50, false, 4 * 1024)]
+    [InlineData(9 * 1024, 50, false, 8 * 1024)]
+    public async Task TryExecuteSingleAsync_Should_FitReceiveBufferToAnswers_When_ConnectionIsReused(
+        int headerLength,
+        int bodyLength,
+        bool isChunked,
+        int expectedBufferLength)
+    {
+        // arrange
+        var answer = CreatePayload(bodyLength);
+        var response = CreateResponse(answer, isChunked, headerLength: headerLength);
+
+        // act
+        var result = await ExecuteTwiceAsync(stream => stream.Write(response));
+
+        // assert
+        result.Answers.MatchInlineSnapshots([answer, answer]);
+        Assert.Equal(expectedBufferLength, result.RecvBufferLength);
+        Assert.Equal(1, result.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData("Content-Ty", 1024, 2 * 1024)]
+    [InlineData("Content-Ty", 3 * 1024, 8 * 1024)]
+    [InlineData("{", 1024, 2 * 1024)]
+    [InlineData("{", 3 * 1024, 8 * 1024)]
+    public async Task TryExecuteSingleAsync_Should_FitReceiveBufferToAnswers_When_ResponsePauses(
+        string pauseAfter,
+        int bodyLength,
+        int expectedBufferLength)
+    {
+        // arrange
+        var answer = CreatePayload(bodyLength);
+        var response = CreateResponse(answer, isChunked: false);
+        var split = response.AsSpan().IndexOf(Encoding.ASCII.GetBytes(pauseAfter))
+            + pauseAfter.Length;
+
+        // act
+        var result = await ExecuteTwiceAsync(stream =>
+        {
+            stream.Write(response.AsSpan(0, split));
+            Thread.Sleep(50);
+            stream.Write(response.AsSpan(split));
+        });
+
+        // assert
+        result.Answers.MatchInlineSnapshots([answer, answer]);
+        Assert.Equal(expectedBufferLength, result.RecvBufferLength);
+        Assert.Equal(1, result.AcceptedConnections);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_GrowReceiveBuffer_When_InterimResponseFillsIt()
+    {
+        // arrange
+        const string end = "\r\n\r\n";
+        var start = "HTTP/1.1 103 Early Hints\r\nX: ".PadRight((2 * 1024) - end.Length, 'x');
+        byte[] response =
+        [
+            .. Encoding.ASCII.GetBytes(start + end),
+            .. CreateResponse(Answer, isChunked: false)
+        ];
+
+        // act
+        var result = await ExecuteTwiceAsync(stream => stream.Write(response));
+
+        // assert
+        result.Answers.MatchInlineSnapshots([Answer, Answer]);
+        Assert.Equal(8 * 1024, result.RecvBufferLength);
+        Assert.Equal(1, result.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10_000)]
+    public async Task TryExecuteSingleAsync_Should_GrowReceiveBuffer_When_TrailersDoNotFit(
+        int drainTimeoutInMilliseconds)
+    {
+        // arrange
+        var answer = CreatePayload(1024);
+        var receivedEnd = $"\r\n0\r\nX: {new string('t', 1536)}\r\n\r\n";
+
+        // act
+        var result = await ExecuteTwiceAsync(
+            stream => WriteChunkedAnswer(stream, receivedEnd, answer),
+            drainTimeoutInMilliseconds);
+
+        // assert
+        result.Answers.MatchInlineSnapshots([answer, answer]);
+        Assert.Equal(8 * 1024, result.RecvBufferLength);
+        Assert.Equal(1, result.AcceptedConnections);
+    }
+
+    [Theory]
+    [InlineData("utf-8", true)]
+    [InlineData("utf-8", null)]
+    [InlineData("iso-8859-1", false)]
+    [InlineData("iso-8859-1", true)]
+    [InlineData("iso-8859-1", null)]
+    public async Task TryExecuteSingleAsync_Should_ReadCompleteAnswer_When_ReceiveBufferGrows(
+        string charset,
+        bool? isChunked)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var digits = string.Concat(Enumerable.Range(0, 1200).Select(i => i.ToString("D5")));
+        var answer = $"{{\"data\":{{\"blob\":\"{digits}\"}}}}";
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            stream.Write(CreateResponse(answer, isChunked, charset));
+            return isChunked is not null;
+        });
+        using var handler = new SocketsHttpHandler();
+        var client = CreateClient(server.Uri, handler, CreatePool(server.Uri, handler));
+        using var arena = new MemoryArena();
+
+        // act
+        var received = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        received.MatchInlineSnapshot(answer);
+    }
+
+    [Theory]
+    [InlineData(3 * 1024, 0)]
+    [InlineData(1024, 1536)]
+    [InlineData(50, 3 * 1024)]
+    public async Task TryExecuteSingleAsync_Should_ReuseConnection_When_BufferGrowsBeforeEndOfAnswer(
+        int bodyLength,
+        int trailerLength)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var answer = CreatePayload(bodyLength);
+        using var allowEnd = new ManualResetEventSlim(false);
+        await using var server = new LoopbackHttpServer((stream, request) =>
+        {
+            if (request.Contains("{ b }", StringComparison.Ordinal))
+            {
+                return LoopbackHttpServer.WriteJsonResponse(stream, Answer);
+            }
+
+            WriteChunkedAnswer(stream, receivedEnd: "\r\n0\r", answer);
+            allowEnd.Wait(TimeSpan.FromSeconds(5));
+            var delayedEnd = $"\nX: {new string('t', trailerLength)}\r\n\r\n";
+            stream.Write(Encoding.ASCII.GetBytes(delayedEnd));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = 1,
+            ResponseDrainTimeout = TimeSpan.FromSeconds(10)
+        };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena1 = new MemoryArena();
+        using var arena2 = new MemoryArena();
+
+        // act
+        var first = await ExecuteAsync(client, "{ a }", arena1, ct);
+        allowEnd.Set();
+        var second = await ExecuteAsync(client, "{ b }", arena2, ct);
+        var connection = await pool.AcquireAsync(ct);
+
+        // assert
+        new[] { first, second }.MatchInlineSnapshots([answer, Answer]);
+        Assert.Equal(8 * 1024, connection.RecvBuffer.Length);
+        Assert.Equal(1, server.AcceptedConnections);
+        pool.Discard(connection);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("HTTP/1.1 103 Early Hints\r\n\r\n")]
+    public async Task TryExecuteSingleAsync_Should_FreeConnection_When_HeadersExceedLimit(
+        string interimResponse)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var response = CreateResponse(Answer, isChunked: false, headerLength: 64 * 1024);
+        await using var server = CreateServerWithFirstResponse(
+            interimResponse + Encoding.ASCII.GetString(response));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+
+        // act
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(
+            () => ExecuteAsync(client, "{ a }", arena, ct));
+        var next = await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // assert
+        Assert.Equal(
+            "The HTTP response headers exceeded the maximum allowed size.",
+            exception.Message);
+        next.MatchInlineSnapshot(Answer);
+        Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
+    public async Task TryExecuteSingleAsync_Should_UseNewConnection_When_EndIsDelayedWithoutDrainTime()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        using var allowEnd = new ManualResetEventSlim(false);
+        await using var server = new LoopbackHttpServer((stream, request) =>
+        {
+            if (!request.Contains("{ a }", StringComparison.Ordinal))
+            {
+                return LoopbackHttpServer.WriteJsonResponse(stream, Answer);
+            }
+
+            WriteChunkedAnswer(stream, receivedEnd: "\r\n");
+            allowEnd.Wait(TimeSpan.FromSeconds(5));
+            stream.Write("0\r\n\r\n"u8);
+            return true;
+        });
+        using var handler = new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = 1,
+            ResponseDrainTimeout = TimeSpan.Zero
+        };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena1 = new MemoryArena();
+        using var arena2 = new MemoryArena();
+
+        // act
+        var first = await ExecuteAsync(client, "{ a }", arena1, ct);
+        allowEnd.Set();
+        var second = await ExecuteAsync(client, "{ b }", arena2, ct);
+
+        // assert
+        new[] { first, second }.MatchInlineSnapshots([Answer, Answer]);
+        Assert.Equal(2, server.AcceptedConnections);
+        await AssertSingleConnectionAsync(pool, ct);
+    }
+
+    [Fact]
+    public async Task TryExecuteBatchBodyAsync_Should_SendCompleteBodies_When_FirstSendIsSuspended()
+    {
+        // arrange
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        var ct = cts.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Server.ReceiveBufferSize = 4 * 1024;
+        listener.Start();
+        var uri = new Uri($"http://{listener.LocalEndpoint}/graphql");
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 2 };
+        var pool = CreatePool(uri, handler);
+        var client = CreateClient(uri, handler, pool);
+        using var arena1 = new MemoryArena();
+        using var arena2 = new MemoryArena();
+        var body1 = $"\"{new string('a', 1000)}\"";
+        var body2 = $"\"{new string('b', 1000)}\"";
+        var connection1 = await pool.AcquireAsync(ct);
+        await using var stream1 = new NetworkStream(
+            await listener.AcceptSocketAsync(ct),
+            ownsSocket: true);
+        var connection2 = await pool.AcquireAsync(ct);
+        await using var stream2 = new NetworkStream(
+            await listener.AcceptSocketAsync(ct),
+            ownsSocket: true);
+        // One byte ends the receive that each connection has started.
+        await stream1.WriteAsync(new byte[1], ct);
+        await connection1.TakeReceive();
+        await stream2.WriteAsync(new byte[1], ct);
+        await connection2.TakeReceive();
+        await FillSendBufferAsync(connection1.Socket, ct);
+        // The connection that is returned last is handed out first.
+        pool.Return(connection2);
+        pool.Return(connection1);
+        var writers = new List<JsonWriter>();
+
+        // act
+        // Both connections are open, so this thread writes both requests.
+        var first = client
+            .TryExecuteBatchBodyAsync(CreateRequestBody(body1), arena1, shape: null, ct)
+            .AsTask();
+        var second = client
+            .TryExecuteBatchBodyAsync(CreateRequestBody(body2), arena2, shape: null, ct)
+            .AsTask();
+        var received2 = await ReadRequestBodyAsync(stream2, ct);
+        LoopbackHttpServer.WriteJsonResponse(stream2, Answer);
+        await second;
+        var received1 = await ReadRequestBodyAsync(stream1, ct);
+        LoopbackHttpServer.WriteJsonResponse(stream1, Answer);
+        await first;
+
+        // assert
+        // The second request would get the buffer of the first one if that was already sent.
+        Assert.Equal(2, writers.Count);
+        Assert.NotSame(writers[0], writers[1]);
+        new[] { received1, received2 }.MatchInlineSnapshots([body1, body2]);
+
+        TestRequestBody CreateRequestBody(string json)
+            => new(writer =>
+            {
+                writers.Add(writer);
+                writer.WriteRawValue(Encoding.ASCII.GetBytes(json));
+            });
+    }
+
+    [Fact]
+    public async Task TryExecuteBatchBodyAsync_Should_DropSendBuffer_When_SendIsCanceled()
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer(
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, Answer));
+        using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 1 };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena = new MemoryArena();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        JsonWriter? canceledWriter = null;
+        var body = new TestRequestBody(writer =>
+        {
+            canceledWriter = writer;
+            writer.WriteStringValue("b"u8);
+            cts.Cancel();
+        });
+        await ExecuteAsync(client, "{ a }", arena, ct);
+
+        // act
+        // The connection is open, so this thread writes the request and rents the next buffer.
+        var canceled = client
+            .TryExecuteBatchBodyAsync(body, arena, shape: null, cts.Token)
+            .AsTask();
+        var nextWriter = DirectHttp11SendBuffer.Rent().ResetWriter();
+
+        // assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.NotNull(canceledWriter);
+        Assert.NotSame(canceledWriter, nextWriter);
+    }
+
+    [Fact]
+    public void Rent_Should_WriteNullFields_When_PreviousRequestIgnoredThem()
+    {
+        // arrange
+        var previous = DirectHttp11SendBuffer.Rent();
+        previous.ResetWriter().NullIgnoreCondition = JsonNullIgnoreCondition.FieldsAndLists;
+        DirectHttp11SendBuffer.Return(previous);
+
+        // act
+        var next = DirectHttp11SendBuffer.Rent();
+        var writer = next.ResetWriter();
+        writer.WriteStartObject();
+        writer.WritePropertyName("a"u8);
+        writer.WriteNullValue();
+        writer.WriteEndObject();
+
+        // assert
+        Assert.Same(previous, next);
+        Encoding.UTF8.GetString(next.WrittenSpan).MatchInlineSnapshot("""{"a":null}""");
+    }
+
+    [Fact]
+    public void Return_Should_KeepArrayOfSmallerRequests_When_RequestWasLarge()
+    {
+        // arrange
+        var first = WriteRequest(6 * 1024);
+
+        // act
+        var large = WriteRequest(10 * 1024);
+        var next = WriteRequest(6 * 1024);
+
+        // assert
+        Assert.NotSame(first, large);
+        Assert.Same(first, next);
+
+        static byte[] WriteRequest(int bodyLength)
+        {
+            var buffer = DirectHttp11SendBuffer.Rent();
+            var bodyStart = buffer.BeginBody(prefixLength: 0, propagatedHeadersLength: 0);
+            buffer.GetSpan(bodyLength);
+            buffer.Advance(bodyLength);
+            buffer.FinalizeRequest([], default, bodyStart);
+            MemoryMarshal.TryGetArray(buffer.Payload, out var segment);
+            DirectHttp11SendBuffer.Return(buffer);
+            return segment.Array!;
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ab")]
+    [InlineData("abcdef")]
+    public void FinalizeRequest_Should_Throw_When_PropagatedHeadersChangedLength(string value)
+    {
+        // arrange
+        var headers = new Dictionary<string, StringValues> { ["X-User"] = "abcd" };
+        var entry = new DirectHttp11HeaderPropagator.Entry(
+            capturedName: "X-User",
+            outboundName: "X-User",
+            outboundPrefix: "X-User: "u8.ToArray());
+        var prepared = new DirectHttp11HeaderPropagator.PreparedHeaders(
+            [entry],
+            headers,
+            byteCount: "X-User: abcd\r\n".Length);
+        var previous = DirectHttp11SendBuffer.Rent();
+        previous.FinalizeRequest([], in prepared, previous.BeginBody(0, prepared.ByteCount));
+        DirectHttp11SendBuffer.Return(previous);
+        var buffer = DirectHttp11SendBuffer.Rent();
+        var bodyStart = buffer.BeginBody(prefixLength: 0, prepared.ByteCount);
+        headers["X-User"] = value;
+
+        // act
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => buffer.FinalizeRequest([], in prepared, bodyStart));
+
+        // assert
+        Assert.Equal(
+            "The propagated headers changed while the request was being prepared.",
+            exception.Message);
+        Assert.Same(previous, buffer);
+        Assert.True(buffer.Payload.IsEmpty);
+    }
+
     [Fact]
     public void TryCreate_Should_ReturnNull_When_CustomDelegatingHandlerIsPresent()
     {
@@ -834,6 +1489,9 @@ public sealed class DirectHttp11ClientTests
         return outcome.Document!.Root.ToString();
     }
 
+    private static IEnumerable<string> GetBodies(LoopbackHttpServer server)
+        => server.CapturedRequests.Select(static request => request.Split("\r\n\r\n")[1]);
+
     /// <summary>
     /// Verifies that a pool with one connection per server hands out one connection at a time.
     /// </summary>
@@ -872,6 +1530,46 @@ public sealed class DirectHttp11ClientTests
         pool.Discard(next);
     }
 
+    /// <summary>
+    /// Sends two requests that get the same response through a pool with one connection. Returns
+    /// the answers, the length of the receive buffer that the connection keeps, and the number of
+    /// connections that were opened.
+    /// </summary>
+    private static async Task<(
+        string[] Answers,
+        int RecvBufferLength,
+        int AcceptedConnections)>
+        ExecuteTwiceAsync(
+            Action<NetworkStream> writeResponse,
+            int drainTimeoutInMilliseconds = 10_000)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackHttpServer((stream, _) =>
+        {
+            writeResponse(stream);
+            return true;
+        });
+        using var handler = new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = 1,
+            ResponseDrainTimeout = TimeSpan.FromMilliseconds(drainTimeoutInMilliseconds)
+        };
+        var pool = CreatePool(server.Uri, handler);
+        var client = CreateClient(server.Uri, handler, pool);
+        using var arena1 = new MemoryArena();
+        using var arena2 = new MemoryArena();
+
+        var first = await ExecuteAsync(client, "{ a }", arena1, ct);
+        var second = await ExecuteAsync(client, "{ a }", arena2, ct);
+        var connection = await pool.AcquireAsync(ct)
+            .AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        pool.Discard(connection);
+
+        return ([first, second], connection.RecvBuffer.Length, server.AcceptedConnections);
+    }
+
     private static LoopbackHttpServer CreateServerWithFirstResponse(string response)
     {
         var requestCount = 0;
@@ -893,14 +1591,105 @@ public sealed class DirectHttp11ClientTests
     /// <summary>
     /// Writes the answer as one chunk. The given end starts with the line break after its data.
     /// </summary>
-    private static void WriteChunkedAnswer(NetworkStream stream, string receivedEnd)
+    private static void WriteChunkedAnswer(
+        NetworkStream stream,
+        string receivedEnd,
+        string answer = Answer)
         => stream.Write(
             Encoding.ASCII.GetBytes(
                 "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "Transfer-Encoding: chunked\r\n"
                 + "\r\n"
-                + $"{Answer.Length:x}\r\n{Answer}{receivedEnd}"));
+                + $"{answer.Length:x}\r\n{answer}{receivedEnd}"));
+
+    /// <summary>
+    /// Creates a response with chunks of 500 bytes, with a declared length, or, when
+    /// <paramref name="isChunked"/> is <see langword="null"/>, one that ends with the connection.
+    /// </summary>
+    private static byte[] CreateResponse(
+        string json,
+        bool? isChunked,
+        string charset = "utf-8",
+        int headerLength = 0)
+    {
+        var response = new StringBuilder("HTTP/1.1 200 OK\r\n")
+            .Append($"Content-Type: application/json; charset={charset}\r\n")
+            .Append($"X: {new string('h', headerLength)}\r\n");
+
+        if (isChunked is true)
+        {
+            response.Append("Transfer-Encoding: chunked\r\n\r\n");
+
+            foreach (var chunk in json.Chunk(500))
+            {
+                response.Append($"{chunk.Length:x}\r\n").Append(chunk).Append("\r\n");
+            }
+
+            response.Append("0\r\n\r\n");
+        }
+        else
+        {
+            if (isChunked is false)
+            {
+                response.Append($"Content-Length: {json.Length}\r\n");
+            }
+
+            response.Append("\r\n").Append(json);
+        }
+
+        return Encoding.ASCII.GetBytes(response.ToString());
+    }
+
+    /// <summary>
+    /// Sends filler bytes until the socket accepts no more of them, also after a pause.
+    /// </summary>
+    private static async Task FillSendBufferAsync(
+        Socket socket,
+        CancellationToken cancellationToken)
+    {
+        var filler = new byte[256];
+        filler.AsSpan().Fill((byte)'#');
+        socket.SendBufferSize = 4 * 1024;
+        socket.Blocking = false;
+        var isFull = false;
+
+        while (!isFull)
+        {
+            await Task.Delay(50, cancellationToken);
+            isFull = true;
+
+            while (socket.Send(filler, 0, filler.Length, SocketFlags.None, out _) > 0)
+            {
+                isFull = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads one request behind any filler bytes and returns its body.
+    /// </summary>
+    private static async Task<string> ReadRequestBodyAsync(
+        NetworkStream stream,
+        CancellationToken cancellationToken)
+    {
+        var buffer = new byte[16 * 1024];
+        var request = "";
+
+        while (true)
+        {
+            var count = await stream.ReadAsync(buffer, cancellationToken);
+            Assert.NotEqual(0, count);
+            request = (request + Encoding.ASCII.GetString(buffer, 0, count)).TrimStart('#');
+            var parts = request.Split("\r\n\r\n");
+
+            if (parts.Length == 2
+                && parts[1].Length >= int.Parse(parts[0].Split("Content-Length: ")[1]))
+            {
+                return parts[1];
+            }
+        }
+    }
 
     private static DirectHttp11Pool CreatePool(Uri uri, SocketsHttpHandler handler)
         => new(new DirectHttp11PoolKey(
@@ -924,6 +1713,11 @@ public sealed class DirectHttp11ClientTests
         stream.Write(header);
         stream.Write(payload);
         stream.Write("\r\n"u8);
+    }
+
+    private sealed class TestRequestBody(Action<JsonWriter> write) : IRequestBody
+    {
+        public void WriteTo(JsonWriter writer) => write(writer);
     }
 
     private sealed class PassThroughDelegatingHandler(HttpMessageHandler inner) : DelegatingHandler(inner);

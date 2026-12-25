@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Buffers.Text;
 using HotChocolate.Fusion.Execution;
+using HotChocolate.Fusion.Transport.Serialization;
+using HotChocolate.Text.Json;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -17,12 +19,58 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     private static ReadOnlySpan<byte> ContentLengthPrefix => "Content-Length: "u8;
     private static ReadOnlySpan<byte> HeaderEnd => "\r\n\r\n"u8;
 
-    private byte[] _buffer = new byte[InitialCapacity];
+    [ThreadStatic]
+    private static DirectHttp11SendBuffer? s_cached;
+
+    private readonly JsonWriter _writer;
+    private byte[] _retained = new byte[InitialCapacity];
+    private byte[] _buffer;
     private int _position;
+
+    private DirectHttp11SendBuffer()
+    {
+        _buffer = _retained;
+        _writer = new JsonWriter(this, JsonOptionDefaults.WriterOptions);
+    }
 
     public int Length => _position;
 
     public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _position);
+
+    /// <summary>
+    /// Gets the request that <see cref="FinalizeRequest"/> has framed.
+    /// It is valid until the buffer is returned.
+    /// </summary>
+    public ReadOnlyMemory<byte> Payload { get; private set; }
+
+    /// <summary>
+    /// Gets an empty buffer that belongs to the caller until it is passed to <see cref="Return"/>.
+    /// </summary>
+    public static DirectHttp11SendBuffer Rent()
+    {
+        var buffer = s_cached;
+
+        if (buffer is null)
+        {
+            return new DirectHttp11SendBuffer();
+        }
+
+        s_cached = null;
+        return buffer;
+    }
+
+    /// <summary>
+    /// Takes back a buffer that nobody uses anymore, on any thread.
+    /// A buffer whose send has failed or was canceled must not be returned.
+    /// </summary>
+    public static void Return(DirectHttp11SendBuffer buffer)
+    {
+        if (s_cached is null)
+        {
+            buffer.Reset();
+            s_cached = buffer;
+        }
+    }
 
     /// <summary>
     /// Reserves space at the start of the buffer for the HTTP/1.1 request header so the JSON body
@@ -42,10 +90,22 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
     }
 
     /// <summary>
-    /// Writes the HTTP/1.1 request header immediately before <paramref name="bodyStart"/> and
-    /// returns the contiguous request payload ready to send on a socket.
+    /// Gets the JSON writer of this buffer in its initial state.
+    /// It is valid until the next call.
     /// </summary>
-    public ReadOnlyMemory<byte> FinalizeRequest(
+    public JsonWriter ResetWriter()
+    {
+        _writer.Reset(this);
+        _writer.NullIgnoreCondition = JsonNullIgnoreCondition.None;
+        return _writer;
+    }
+
+    /// <summary>
+    /// Writes the HTTP/1.1 request header immediately before <paramref name="bodyStart"/> and
+    /// sets <see cref="Payload"/> to the contiguous request ready to send on a socket.
+    /// Throws when the propagated headers no longer have the length they were measured with.
+    /// </summary>
+    public void FinalizeRequest(
         ReadOnlySpan<byte> prefix,
         in DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders,
         int bodyStart)
@@ -73,7 +133,14 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
 
         if (propagatedHeaders.ByteCount > 0)
         {
-            offset += propagatedHeaders.WriteTo(span[offset..]);
+            var written = propagatedHeaders.WriteTo(span[offset..]);
+
+            if (written != propagatedHeaders.ByteCount)
+            {
+                throw ThrowHelper.PropagatedHeadersChanged();
+            }
+
+            offset += written;
         }
 
         ContentLengthPrefix.CopyTo(span[offset..]);
@@ -84,20 +151,17 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
 
         HeaderEnd.CopyTo(span[offset..]);
 
-        return _buffer.AsMemory(startOffset, _position - startOffset);
+        Payload = _buffer.AsMemory(startOffset, _position - startOffset);
     }
 
     /// <summary>
-    /// Resets the write position and shrinks oversized buffers back to the default capacity.
+    /// Resets the write position and replaces an oversized array with the retained one.
     /// </summary>
     public void Reset()
     {
         _position = 0;
-
-        if (_buffer.Length > MaxRetainedCapacity)
-        {
-            _buffer = new byte[InitialCapacity];
-        }
+        Payload = default;
+        _buffer = _retained;
     }
 
     public void Advance(int count)
@@ -141,5 +205,10 @@ internal sealed class DirectHttp11SendBuffer : IBufferWriter<byte>
         }
 
         _buffer = next;
+
+        if (newLength <= MaxRetainedCapacity)
+        {
+            _retained = next;
+        }
     }
 }

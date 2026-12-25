@@ -175,14 +175,24 @@ internal sealed class DirectHttp11Client
             return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
-        return ExecuteSingleCoreAsync(
-            query,
-            variables,
-            onError,
-            propagatedHeaders,
-            arena,
-            shape,
-            cancellationToken);
+        var acquire = _pool.AcquireAsync(cancellationToken);
+
+        if (!acquire.IsCompletedSuccessfully)
+        {
+            return ExecuteSingleSlowAsync(
+                acquire,
+                query,
+                variables,
+                onError,
+                propagatedHeaders,
+                arena,
+                shape,
+                cancellationToken);
+        }
+
+        var conn = acquire.Result;
+        var sendBuffer = WriteSingleRequest(conn, query, variables, onError, propagatedHeaders);
+        return SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken);
     }
 
     public ValueTask<DirectHttp11Outcome> TryExecuteBatchBodyAsync(
@@ -196,13 +206,22 @@ internal sealed class DirectHttp11Client
             return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
-        return ExecuteBodyCoreAsync(
-            body,
-            _batchingHeaderPrefix,
-            propagatedHeaders,
-            arena,
-            shape,
-            cancellationToken);
+        var acquire = _pool.AcquireAsync(cancellationToken);
+
+        if (!acquire.IsCompletedSuccessfully)
+        {
+            return ExecuteBatchBodySlowAsync(
+                acquire,
+                body,
+                propagatedHeaders,
+                arena,
+                shape,
+                cancellationToken);
+        }
+
+        var conn = acquire.Result;
+        var sendBuffer = WriteBatchRequest(conn, body, propagatedHeaders);
+        return SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken);
     }
 
     private bool TryPrepareDirectCall(out DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
@@ -228,7 +247,8 @@ internal sealed class DirectHttp11Client
         return true;
     }
 
-    private async ValueTask<DirectHttp11Outcome> ExecuteSingleCoreAsync(
+    private async ValueTask<DirectHttp11Outcome> ExecuteSingleSlowAsync(
+        ValueTask<DirectHttp11Connection> acquire,
         ReadOnlyMemory<byte> query,
         VariableValues variables,
         ErrorHandlingMode? onError,
@@ -237,43 +257,152 @@ internal sealed class DirectHttp11Client
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
-        var conn = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
-        ReadOnlyMemory<byte> payload;
-
-        try
-        {
-            var sendBuffer = conn.SendBuffer;
-            var bodyStart = sendBuffer.BeginBody(_defaultHeaderPrefix.Length, propagatedHeaders.ByteCount);
-            WriteSingleOperationJson(sendBuffer, query.Span, in variables, onError);
-            payload = sendBuffer.FinalizeRequest(_defaultHeaderPrefix, in propagatedHeaders, bodyStart);
-        }
-        catch
-        {
-            _pool.Discard(conn);
-            throw;
-        }
-
-        return await SendAndReadAsync(conn, payload, arena, shape, cancellationToken).ConfigureAwait(false);
+        var conn = await acquire.ConfigureAwait(false);
+        var sendBuffer = WriteSingleRequest(conn, query, variables, onError, propagatedHeaders);
+        return await SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    private async ValueTask<DirectHttp11Outcome> ExecuteBodyCoreAsync(
+    private async ValueTask<DirectHttp11Outcome> ExecuteBatchBodySlowAsync(
+        ValueTask<DirectHttp11Connection> acquire,
         IRequestBody body,
-        byte[] headerPrefix,
         DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders,
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
-        var conn = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
-        ReadOnlyMemory<byte> payload;
+        var conn = await acquire.ConfigureAwait(false);
+        var sendBuffer = WriteBatchRequest(conn, body, propagatedHeaders);
+        return await SendAndReadAsync(conn, sendBuffer, arena, shape, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes the request into a rented send buffer, which then belongs to the caller.
+    /// The connection is discarded when this throws.
+    /// </summary>
+    private DirectHttp11SendBuffer WriteSingleRequest(
+        DirectHttp11Connection conn,
+        ReadOnlyMemory<byte> query,
+        VariableValues variables,
+        ErrorHandlingMode? onError,
+        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
+    {
+        try
+        {
+            var sendBuffer = DirectHttp11SendBuffer.Rent();
+            var bodyStart = sendBuffer.BeginBody(
+                _defaultHeaderPrefix.Length,
+                propagatedHeaders.ByteCount);
+            WriteSingleOperationJson(sendBuffer.ResetWriter(), query.Span, in variables, onError);
+            sendBuffer.FinalizeRequest(_defaultHeaderPrefix, in propagatedHeaders, bodyStart);
+            return sendBuffer;
+        }
+        catch
+        {
+            _pool.Discard(conn);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Writes the request into a rented send buffer, which then belongs to the caller.
+    /// The connection is discarded when this throws.
+    /// </summary>
+    private DirectHttp11SendBuffer WriteBatchRequest(
+        DirectHttp11Connection conn,
+        IRequestBody body,
+        DirectHttp11HeaderPropagator.PreparedHeaders propagatedHeaders)
+    {
+        try
+        {
+            var sendBuffer = DirectHttp11SendBuffer.Rent();
+            var bodyStart = sendBuffer.BeginBody(
+                _batchingHeaderPrefix.Length,
+                propagatedHeaders.ByteCount);
+            body.WriteTo(sendBuffer.ResetWriter());
+            sendBuffer.FinalizeRequest(_batchingHeaderPrefix, in propagatedHeaders, bodyStart);
+            return sendBuffer;
+        }
+        catch
+        {
+            _pool.Discard(conn);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Sends the payload of the buffer, returns the buffer and reads the answer.
+    /// The connection is returned or discarded once, also when this fails.
+    /// </summary>
+    private async ValueTask<DirectHttp11Outcome> SendAndReadAsync(
+        DirectHttp11Connection conn,
+        DirectHttp11SendBuffer sendBuffer,
+        IMemoryArena arena,
+        SourceResultShape? shape,
+        CancellationToken cancellationToken)
+    {
+        var buffered = 0;
+        int headerBlockEnd;
 
         try
         {
-            var sendBuffer = conn.SendBuffer;
-            var bodyStart = sendBuffer.BeginBody(headerPrefix.Length, propagatedHeaders.ByteCount);
-            var jsonWriter = new JsonWriter(sendBuffer, JsonOptionDefaults.WriterOptions);
-            body.WriteTo(jsonWriter);
-            payload = sendBuffer.FinalizeRequest(headerPrefix, in propagatedHeaders, bodyStart);
+            var sent = 0;
+
+            while (sent < sendBuffer.Payload.Length)
+            {
+                sent += await conn.Socket
+                    .SendAsync(sendBuffer.Payload[sent..], SocketFlags.None, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            DirectHttp11SendBuffer.Return(sendBuffer);
+            var receive = conn.TakeReceive();
+
+            while (true)
+            {
+                var received = await receive.ConfigureAwait(false);
+
+                if (received == 0)
+                {
+                    throw Execution.ThrowHelper.ResponseHeadersEndedPrematurely();
+                }
+
+                var recvBuf = conn.RecvBuffer;
+                var searchStart = Math.Max(0, buffered - 3);
+                buffered += received;
+
+                var idx = FindHeaderTerminator(
+                    recvBuf.AsSpan(searchStart, buffered - searchStart));
+
+                if (idx >= 0)
+                {
+                    headerBlockEnd = searchStart + idx + HeaderTerminator.Length;
+                    break;
+                }
+
+                if (buffered == recvBuf.Length)
+                {
+                    if (recvBuf.Length >= MaxHeaderBytes)
+                    {
+                        throw Execution.ThrowHelper.ResponseHeadersTooLarge();
+                    }
+
+                    var grown = new byte[Math.Min(recvBuf.Length * 2, MaxHeaderBytes)];
+                    Buffer.BlockCopy(recvBuf, 0, grown, 0, buffered);
+                    recvBuf = conn.RecvBuffer = grown;
+                }
+
+                receive = conn.Socket.ReceiveAsync(
+                    recvBuf.AsMemory(buffered),
+                    SocketFlags.None,
+                    cancellationToken);
+            }
+        }
+        catch (SocketException ex)
+        {
+            _pool.Discard(conn);
+            throw Execution.ThrowHelper.SocketFailed(ex);
         }
         catch
         {
@@ -281,12 +410,26 @@ internal sealed class DirectHttp11Client
             throw;
         }
 
-        return await SendAndReadAsync(conn, payload, arena, shape, cancellationToken).ConfigureAwait(false);
+        // The connection belongs to ReadResponseAsync from here on.
+        return await ReadResponseAsync(
+            conn,
+            conn.RecvBuffer,
+            headerBlockEnd,
+            buffered,
+            arena,
+            shape,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask<DirectHttp11Outcome> SendAndReadAsync(
+    /// <summary>
+    /// Reads the answer whose first header block ends at <paramref name="headerBlockEnd"/>.
+    /// The connection is returned or discarded once, also when this fails.
+    /// </summary>
+    private async ValueTask<DirectHttp11Outcome> ReadResponseAsync(
         DirectHttp11Connection? conn,
-        ReadOnlyMemory<byte> payload,
+        byte[] recvBuf,
+        int headerBlockEnd,
+        int bufferedEnd,
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
@@ -295,11 +438,6 @@ internal sealed class DirectHttp11Client
 
         try
         {
-            var (recvBuf, headerBlockEnd, bufferedEnd) = await SendAndReceiveHeadersAsync(
-                conn!,
-                payload,
-                cancellationToken).ConfigureAwait(false);
-
             // Skip any 1xx interim responses (such as 100 Continue).
             ResponseHeaders parsedHeaders;
             var headerStart = 0;
@@ -378,8 +516,7 @@ internal sealed class DirectHttp11Client
             if (!parsedHeaders.IsUtf8)
             {
                 (document, var hasExtraBytes) = await ReadTranscodedBodyAsync(
-                    conn!.Socket,
-                    recvBuf,
+                    conn!,
                     bodyStart,
                     bufferedEnd,
                     parsedHeaders,
@@ -392,10 +529,9 @@ internal sealed class DirectHttp11Client
             }
             else if (parsedHeaders.IsChunked)
             {
-                var (chunks, usedChunks, lastLength, canReuse, unreadBytes) =
+                var (chunks, usedChunks, lastLength, canReuse, dataEnd, unreadBytes) =
                     await ReadChunkedIntoArenaAsync(
-                        conn!.Socket,
-                        recvBuf,
+                        conn!,
                         bodyStart,
                         bufferedEnd,
                         arena,
@@ -408,7 +544,7 @@ internal sealed class DirectHttp11Client
 
                 if (canReuse is true)
                 {
-                    _pool.Return(conn);
+                    _pool.Return(conn!);
                     conn = null;
                 }
 
@@ -418,15 +554,14 @@ internal sealed class DirectHttp11Client
                 if (canReuse is null)
                 {
                     // The drain now owns the connection and does not delay the caller.
-                    _ = DrainChunkedEndAsync(conn!, unreadBytes);
+                    _ = DrainChunkedEndAsync(conn!, dataEnd, unreadBytes);
                     conn = null;
                 }
             }
             else if (parsedHeaders.HasContentLength)
             {
                 document = await ReadFixedLengthIntoArenaAsync(
-                    conn!.Socket,
-                    recvBuf,
+                    conn!,
                     bodyStart,
                     bufferedEnd,
                     parsedHeaders.ContentLength,
@@ -439,8 +574,7 @@ internal sealed class DirectHttp11Client
             else
             {
                 document = await ReadUntilEofIntoArenaAsync(
-                    conn!.Socket,
-                    recvBuf,
+                    conn!,
                     bodyStart,
                     bufferedEnd,
                     arena,
@@ -476,18 +610,15 @@ internal sealed class DirectHttp11Client
 
     /// <summary>
     /// Reads the end of a chunked answer, then returns the connection or discards it. The first
-    /// <paramref name="buffered"/> bytes of that end are at the start of the receive buffer.
+    /// <paramref name="buffered"/> bytes of that end are at the start of the receive buffer. They
+    /// were received at <paramref name="dataEnd"/>.
     /// </summary>
-    private async Task DrainChunkedEndAsync(DirectHttp11Connection conn, int buffered)
+    private async Task DrainChunkedEndAsync(
+        DirectHttp11Connection conn,
+        int dataEnd,
+        int buffered)
     {
         var timeout = _socketsHandler.ResponseDrainTimeout;
-
-        if (timeout == TimeSpan.Zero)
-        {
-            _pool.Discard(conn);
-            return;
-        }
-
         var recvBuf = conn.RecvBuffer;
         bool? canReuse = null;
         var isLimited = false;
@@ -510,6 +641,12 @@ internal sealed class DirectHttp11Client
                 var received = await receive.ConfigureAwait(false);
                 buffered += received;
                 canReuse = received == 0 ? false : IsChunkedEnd(recvBuf.AsSpan(0, buffered));
+
+                // The next answer of this size then needs only one receive.
+                if (dataEnd + buffered > recvBuf.Length)
+                {
+                    recvBuf = conn.ExpandRecvBuffer();
+                }
             }
         }
         catch
@@ -553,71 +690,15 @@ internal sealed class DirectHttp11Client
         return emptyLine + HeaderTerminator.Length == buffered.Length;
     }
 
-    private static async ValueTask<(byte[] RecvBuf, int HeaderEnd, int BufferedEnd)>
-        SendAndReceiveHeadersAsync(
-            DirectHttp11Connection conn,
-            ReadOnlyMemory<byte> payload,
-            CancellationToken cancellationToken)
-    {
-        var socket = conn.Socket;
-        var sent = 0;
-
-        while (sent < payload.Length)
-        {
-            sent += await socket
-                .SendAsync(payload[sent..], SocketFlags.None, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        var recvBuf = conn.RecvBuffer;
-        var buffered = 0;
-        var receive = conn.TakeReceive();
-
-        while (true)
-        {
-            var received = await receive.ConfigureAwait(false);
-
-            if (received == 0)
-            {
-                throw Execution.ThrowHelper.ResponseHeadersEndedPrematurely();
-            }
-
-            var searchStart = Math.Max(0, buffered - 3);
-            buffered += received;
-
-            var idx = FindHeaderTerminator(recvBuf.AsSpan(searchStart, buffered - searchStart));
-
-            if (idx >= 0)
-            {
-                return (recvBuf, searchStart + idx + HeaderTerminator.Length, buffered);
-            }
-
-            if (buffered == recvBuf.Length)
-            {
-                if (recvBuf.Length >= MaxHeaderBytes)
-                {
-                    throw Execution.ThrowHelper.ResponseHeadersTooLarge();
-                }
-
-                var grown = new byte[Math.Min(recvBuf.Length * 2, MaxHeaderBytes)];
-                Buffer.BlockCopy(recvBuf, 0, grown, 0, buffered);
-                recvBuf = conn.RecvBuffer = grown;
-            }
-
-            receive = socket.ReceiveAsync(
-                recvBuf.AsMemory(buffered),
-                SocketFlags.None,
-                cancellationToken);
-        }
-    }
-
     private static async ValueTask<(int HeaderStart, int BufferedEnd, int Received)> FillHeaderBufferAsync(
         DirectHttp11Connection conn,
         int headerStart,
         int bufferedEnd,
         CancellationToken cancellationToken)
     {
-        var recvBuf = conn.RecvBuffer;
+        var recvBuf = bufferedEnd == conn.RecvBuffer.Length
+            ? conn.ExpandRecvBuffer()
+            : conn.RecvBuffer;
 
         if (bufferedEnd == recvBuf.Length)
         {
@@ -648,8 +729,7 @@ internal sealed class DirectHttp11Client
     }
 
     private static async ValueTask<SourceResultDocument> ReadFixedLengthIntoArenaAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bodyStart,
         int bufferedEnd,
         long contentLength,
@@ -657,6 +737,8 @@ internal sealed class DirectHttp11Client
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
+        var recvBuf = conn.RecvBuffer;
+
         if (GraphQLHttpResponse.TryRentWholeChunk(arena, contentLength, out var chunk))
         {
             var length = (int)contentLength;
@@ -667,11 +749,18 @@ internal sealed class DirectHttp11Client
                 recvBuf.AsSpan(bodyStart, alreadyBuffered).CopyTo(chunk.Span);
             }
 
+            // The next answer of this size then needs only one receive.
+            if (bodyStart + length > recvBuf.Length
+                && bodyStart + length <= DirectHttp11Connection.MaxRetainedRecvBufferSize)
+            {
+                conn.ExpandRecvBuffer();
+            }
+
             var filled = alreadyBuffered;
 
             while (filled < length)
             {
-                var n = await socket
+                var n = await conn.Socket
                     .ReceiveAsync(chunk.Memory[filled..length], SocketFlags.None, cancellationToken)
                     .ConfigureAwait(false);
 
@@ -716,6 +805,11 @@ internal sealed class DirectHttp11Client
             remaining -= initialBuffered;
         }
 
+        if (remaining > 0)
+        {
+            recvBuf = conn.ExpandRecvBuffer();
+        }
+
         while (remaining > 0)
         {
             if (position == chunkSize)
@@ -734,7 +828,7 @@ internal sealed class DirectHttp11Client
             if (spaceInArenaChunk >= DirectArenaReadThreshold && remaining >= DirectArenaReadThreshold)
             {
                 var toRead = (int)Math.Min(spaceInArenaChunk, remaining);
-                var n = await socket
+                var n = await conn.Socket
                     .ReceiveAsync(current.Memory.Slice(position, toRead), SocketFlags.None, cancellationToken)
                     .ConfigureAwait(false);
 
@@ -749,7 +843,7 @@ internal sealed class DirectHttp11Client
             else
             {
                 var toRead = (int)Math.Min(recvBuf.Length, remaining);
-                var n = await socket
+                var n = await conn.Socket
                     .ReceiveAsync(recvBuf.AsMemory(0, toRead), SocketFlags.None, cancellationToken)
                     .ConfigureAwait(false);
 
@@ -776,17 +870,18 @@ internal sealed class DirectHttp11Client
     /// <summary>
     /// Reads a chunked body until its root JSON value has ended. <c>CanReuse</c> has the meaning of
     /// <see cref="IsChunkedEnd"/>, and when it is <see langword="null"/>, the first
-    /// <c>UnreadBytes</c> bytes of <paramref name="recvBuf"/> were received behind the data.
+    /// <c>UnreadBytes</c> bytes of the receive buffer were received behind the data, which ended at
+    /// <c>DataEnd</c>.
     /// </summary>
     private static async ValueTask<(
         MemorySegment[] Chunks,
         int UsedChunks,
         int LastLength,
         bool? CanReuse,
+        int DataEnd,
         int UnreadBytes)>
         ReadChunkedIntoArenaAsync(
-            Socket socket,
-            byte[] recvBuf,
+            DirectHttp11Connection conn,
             int bufPos,
             int bufEnd,
             IMemoryArena arena,
@@ -805,21 +900,20 @@ internal sealed class DirectHttp11Client
         while (true)
         {
             var chunkLength = await ReadChunkSizeLineAsync(
-                socket,
-                recvBuf,
+                conn,
                 bufPos,
                 bufEnd,
                 cancellationToken).ConfigureAwait(false);
             bufPos = chunkLength.BufPos;
             bufEnd = chunkLength.BufEnd;
 
+            var recvBuf = conn.RecvBuffer;
             var remainingInChunk = chunkLength.Size;
 
             if (remainingInChunk == 0)
             {
                 canReuse = !await ConsumeTrailersAsync(
-                    socket,
-                    recvBuf,
+                    conn,
                     bufPos,
                     bufEnd,
                     cancellationToken).ConfigureAwait(false);
@@ -846,6 +940,11 @@ internal sealed class DirectHttp11Client
                 remainingInChunk -= toCopy;
             }
 
+            if (remainingInChunk > 0)
+            {
+                recvBuf = conn.ExpandRecvBuffer();
+            }
+
             while (remainingInChunk > 0)
             {
                 if (position == chunkSize)
@@ -867,7 +966,7 @@ internal sealed class DirectHttp11Client
                     && spaceInArenaChunk >= DirectArenaReadThreshold)
                 {
                     var toRead = (int)Math.Min(remainingInChunk, spaceInArenaChunk);
-                    var n = await socket
+                    var n = await conn.Socket
                         .ReceiveAsync(current.Memory.Slice(position, toRead), SocketFlags.None, cancellationToken)
                         .ConfigureAwait(false);
 
@@ -882,7 +981,7 @@ internal sealed class DirectHttp11Client
                 }
                 else
                 {
-                    bufEnd = await socket
+                    bufEnd = await conn.Socket
                         .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
                         .ConfigureAwait(false);
 
@@ -924,14 +1023,13 @@ internal sealed class DirectHttp11Client
 
             // Consume the CRLF terminating this chunk's payload.
             (bufPos, bufEnd) = await ConsumeCrLfAsync(
-                socket,
-                recvBuf,
+                conn,
                 bufPos,
                 bufEnd,
                 cancellationToken).ConfigureAwait(false);
         }
 
-        return (chunks, chunkIndex + 1, position, canReuse, unreadBytes);
+        return (chunks, chunkIndex + 1, position, canReuse, bufPos, unreadBytes);
     }
 
     private static void ScanRootEnd(
@@ -955,14 +1053,14 @@ internal sealed class DirectHttp11Client
     }
 
     private static async ValueTask<SourceResultDocument> ReadUntilEofIntoArenaAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bodyStart,
         int bufferedEnd,
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
+        var recvBuf = conn.ExpandRecvBuffer();
         var chunks = arena.RentSegmentTable(64);
         var chunkIndex = 0;
         var chunkSize = SourceResultDocument.GetDataChunkSize(0);
@@ -985,7 +1083,7 @@ internal sealed class DirectHttp11Client
 
         while (true)
         {
-            var n = await socket
+            var n = await conn.Socket
                 .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -1009,8 +1107,7 @@ internal sealed class DirectHttp11Client
 
     private static async ValueTask<(SourceResultDocument Document, bool HasExtraBytes)>
         ReadTranscodedBodyAsync(
-            Socket socket,
-            byte[] recvBuf,
+            DirectHttp11Connection conn,
             int bodyStart,
             int bufferedEnd,
             ResponseHeaders headers,
@@ -1021,6 +1118,7 @@ internal sealed class DirectHttp11Client
         var sourceEncoding = HttpTransportUtilities.GetEncoding(headers.Charset);
         using var rawWriter = new PooledArrayWriter();
         var hasExtraBytes = false;
+        var recvBuf = conn.RecvBuffer;
 
         if (headers.IsChunked)
         {
@@ -1029,17 +1127,17 @@ internal sealed class DirectHttp11Client
 
             while (true)
             {
-                var line = await ReadChunkSizeLineAsync(socket, recvBuf, bufPos, bufEnd, cancellationToken)
+                var line = await ReadChunkSizeLineAsync(conn, bufPos, bufEnd, cancellationToken)
                     .ConfigureAwait(false);
                 bufPos = line.BufPos;
                 bufEnd = line.BufEnd;
+                recvBuf = conn.RecvBuffer;
                 var rem = line.Size;
 
                 if (rem == 0)
                 {
                     hasExtraBytes = await ConsumeTrailersAsync(
-                        socket,
-                        recvBuf,
+                        conn,
                         bufPos,
                         bufEnd,
                         cancellationToken).ConfigureAwait(false);
@@ -1050,8 +1148,9 @@ internal sealed class DirectHttp11Client
                 {
                     if (bufPos == bufEnd)
                     {
+                        recvBuf = conn.ExpandRecvBuffer();
                         bufPos = 0;
-                        bufEnd = await socket
+                        bufEnd = await conn.Socket
                             .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
                             .ConfigureAwait(false);
 
@@ -1068,7 +1167,7 @@ internal sealed class DirectHttp11Client
                     rem -= take;
                 }
 
-                (bufPos, bufEnd) = await ConsumeCrLfAsync(socket, recvBuf, bufPos, bufEnd, cancellationToken)
+                (bufPos, bufEnd) = await ConsumeCrLfAsync(conn, bufPos, bufEnd, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1087,8 +1186,9 @@ internal sealed class DirectHttp11Client
 
             while (rem > 0)
             {
+                recvBuf = conn.ExpandRecvBuffer();
                 var toRead = (int)Math.Min(recvBuf.Length, rem);
-                var n = await socket
+                var n = await conn.Socket
                     .ReceiveAsync(recvBuf.AsMemory(0, toRead), SocketFlags.None, cancellationToken)
                     .ConfigureAwait(false);
 
@@ -1112,9 +1212,11 @@ internal sealed class DirectHttp11Client
                 rawWriter.Advance(initial);
             }
 
+            recvBuf = conn.ExpandRecvBuffer();
+
             while (true)
             {
-                var n = await socket
+                var n = await conn.Socket
                     .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
                     .ConfigureAwait(false);
 
@@ -1157,15 +1259,14 @@ internal sealed class DirectHttp11Client
     }
 
     private static async ValueTask<(long Size, int BufPos, int BufEnd)> ReadChunkSizeLineAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bufPos,
         int bufEnd,
         CancellationToken cancellationToken)
     {
         while (true)
         {
-            var available = recvBuf.AsSpan(bufPos, bufEnd - bufPos);
+            var available = conn.RecvBuffer.AsSpan(bufPos, bufEnd - bufPos);
             var crlfIndex = available.IndexOf(CrLf);
 
             if (crlfIndex >= 0)
@@ -1190,23 +1291,24 @@ internal sealed class DirectHttp11Client
                 return (size, bufPos + crlfIndex + 2, bufEnd);
             }
 
-            (bufPos, bufEnd) = await CompactAndFillAsync(socket, recvBuf, bufPos, bufEnd, cancellationToken)
+            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
 
     private static async ValueTask<(int BufPos, int BufEnd)> ConsumeCrLfAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bufPos,
         int bufEnd,
         CancellationToken cancellationToken)
     {
         while (bufEnd - bufPos < 2)
         {
-            (bufPos, bufEnd) = await CompactAndFillAsync(socket, recvBuf, bufPos, bufEnd, cancellationToken)
+            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        var recvBuf = conn.RecvBuffer;
 
         if (recvBuf[bufPos] != (byte)'\r' || recvBuf[bufPos + 1] != (byte)'\n')
         {
@@ -1221,15 +1323,14 @@ internal sealed class DirectHttp11Client
     /// end were already received.
     /// </summary>
     private static async ValueTask<bool> ConsumeTrailersAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bufPos,
         int bufEnd,
         CancellationToken cancellationToken)
     {
         while (true)
         {
-            var available = recvBuf.AsSpan(bufPos, bufEnd - bufPos);
+            var available = conn.RecvBuffer.AsSpan(bufPos, bufEnd - bufPos);
             var crlfIndex = available.IndexOf(CrLf);
 
             if (crlfIndex >= 0)
@@ -1244,18 +1345,18 @@ internal sealed class DirectHttp11Client
                 continue;
             }
 
-            (bufPos, bufEnd) = await CompactAndFillAsync(socket, recvBuf, bufPos, bufEnd, cancellationToken)
+            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
                 .ConfigureAwait(false);
         }
     }
 
     private static async ValueTask<(int BufPos, int BufEnd)> CompactAndFillAsync(
-        Socket socket,
-        byte[] recvBuf,
+        DirectHttp11Connection conn,
         int bufPos,
         int bufEnd,
         CancellationToken cancellationToken)
     {
+        var recvBuf = conn.ExpandRecvBuffer();
         var remaining = bufEnd - bufPos;
 
         if (remaining > 0 && bufPos > 0)
@@ -1270,7 +1371,7 @@ internal sealed class DirectHttp11Client
             throw Execution.ThrowHelper.ChunkLineTooLong();
         }
 
-        var n = await socket
+        var n = await conn.Socket
             .ReceiveAsync(recvBuf.AsMemory(bufEnd), SocketFlags.None, cancellationToken)
             .ConfigureAwait(false);
 
@@ -1338,12 +1439,11 @@ internal sealed class DirectHttp11Client
     }
 
     private static void WriteSingleOperationJson(
-        DirectHttp11SendBuffer buffer,
+        JsonWriter writer,
         ReadOnlySpan<byte> query,
         in VariableValues variables,
         ErrorHandlingMode? onError)
     {
-        var writer = new JsonWriter(buffer, JsonOptionDefaults.WriterOptions);
         writer.WriteStartObject();
 
         if (!query.IsEmpty)
