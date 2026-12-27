@@ -98,6 +98,11 @@ public sealed partial class HttpSourceSchemaClient : ISourceSchemaClient
     /// <inheritdoc />
     public SourceSchemaClientCapabilities Capabilities { get; }
 
+    /// <summary>
+    /// Gets whether the source schema gave the direct transport an answer that is not plain.
+    /// </summary>
+    internal bool HasReceivedNonPlainAnswer => _directClient?.HasReceivedNonPlainAnswer is true;
+
     /// <inheritdoc />
     public IAsyncEnumerable<SourceSchemaResult> ExecuteAsync(
         OperationPlanContext context,

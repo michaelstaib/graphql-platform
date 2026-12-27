@@ -11,12 +11,17 @@ using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Transport.Http;
 using HotChocolate.Language;
 using HotChocolate.Types;
+using Microsoft.AspNetCore.HeaderPropagation;
 
 namespace HotChocolate.Fusion.Execution.Clients;
 
 public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTestBase
 {
     private const string JsonLines = "application/jsonl";
+    private const string FieldAnswer = """{"data":{"field":"ok"}}""";
+    private const string OkHead = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+    private const string LengthEnd = "Content-Length: 23\r\n\r\n" + FieldAnswer;
+    private const string ChunkedHead = OkHead + "Transfer-Encoding: chunked\r\n\r\n";
 
     [Fact]
     public async Task ExecuteBufferedAsync_Should_MatchExecuteAsync_When_RequestHasOneVariableSet()
@@ -1256,21 +1261,20 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     }
 
     [Fact]
-    public async Task ExecuteBufferedAsync_Should_SendMutationDirectly_When_RedirectsAreNotFollowed()
+    public async Task ExecuteBufferedAsync_Should_SendMutationThroughHttpClient_When_RedirectsAreNotFollowed()
     {
         // arrange
         await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
         await using var server = new LoopbackHttpServer(
-            (stream, _) => LoopbackHttpServer.WriteJsonResponse(
-                stream,
-                """{"data":{"field":"ok"}}"""));
+            (stream, _) => LoopbackHttpServer.WriteJsonResponse(stream, FieldAnswer));
         using var handler = new SocketsHttpHandler { AllowAutoRedirect = false };
         var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
         await using var client = CreateDirectClient(
             SourceSchemaClientCapabilities.Default,
             server.Uri,
             handler,
-            pool);
+            pool,
+            fallbackHandler: handler);
         var context = fixture.CreateContext();
         context.HasExecutionDeadline = true;
         var request = CreateRequest(
@@ -1283,7 +1287,187 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
 
         // assert
         results.MatchInlineSnapshots(["""0 root {"field":"ok"}"""]);
-        Assert.Single(server.CapturedRequests);
+        Assert.Equal(["HttpClient"], server.GetSenders());
+    }
+
+    [Theory]
+    [InlineData("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.2 200 OK\r\nContent-Type: application/json\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 2x0 OK\r\nContent-Type: application/json\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 2000 OK\r\nContent-Type: application/json\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 100 Continue\r\n\r\n" + OkHead + LengthEnd)]
+    [InlineData("HTTP/1.1 103 Early Hints\r\nX: a\r\n\r\n" + OkHead + LengthEnd)]
+    [InlineData("HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\n\r\n")]
+    [InlineData("HTTP/1.1 302 Found\r\nLocation: /result\r\nContent-Length: 0\r\n\r\n")]
+    [InlineData("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")]
+    [InlineData("HTTP/1.1 304 Not Modified\r\n\r\n")]
+    [InlineData(
+        "HTTP/1.1 200 OK\nContent-Type: application/json\nContent-Length: 23\n\n" + FieldAnswer)]
+    [InlineData(
+        "HTTP/1.1 200 OK\nContent-Type: application/json\nTransfer-Encoding: chunked\n\n"
+        + "17\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData("HTTP/1.1 200 OK\nContent-Type: application/json\n\n" + FieldAnswer)]
+    [InlineData(OkHead + "X: a\n" + LengthEnd)]
+    [InlineData(OkHead + "X: a\rb\r\n" + LengthEnd)]
+    [InlineData(OkHead + "X: a\0b\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Type:\r\n application/json\r\n" + LengthEnd)]
+    [InlineData(OkHead + "Connection: keep-alive,\r\n close\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Type : application/json\r\n" + LengthEnd)]
+    [InlineData(OkHead + ": a\r\n" + LengthEnd)]
+    [InlineData(OkHead + "a line without a colon\r\n" + LengthEnd)]
+    [InlineData(OkHead + "X(a): b\r\n" + LengthEnd)]
+    [InlineData(OkHead + "Content-Type: text/html\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n" + LengthEnd)]
+    [InlineData("HTTP/1.1 200 OK\r\n" + LengthEnd)]
+    [InlineData(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=iso-8859-1\r\n" + LengthEnd)]
+    [InlineData(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8; profile=example\r\n"
+        + LengthEnd)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Type: application/json;\r\n" + LengthEnd)]
+    [InlineData(
+        "HTTP/1.1 500 Internal Server Error\r\n"
+        + "Content-Type: application/graphql-response+json; charset=iso-8859-1\r\n" + LengthEnd)]
+    [InlineData(
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        + "Content-Type: text/html; profile=\"application/graphql-response+json\"\r\n" + LengthEnd)]
+    [InlineData(
+        "HTTP/1.1 500 Internal Server Error\r\n"
+        + "Content-Type: application/json\r\nContent-Type: text/html\r\n" + LengthEnd)]
+    [InlineData(OkHead + "Transfer-Encoding: gzip, chunked\r\n\r\n17\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(
+        OkHead + "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "17\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(OkHead + "Content-Length: 23\r\n" + LengthEnd)]
+    [InlineData(OkHead + "Content-Length: +23\r\n\r\n" + FieldAnswer)]
+    [InlineData(OkHead + "Content-Length: 9223372036854775808\r\n\r\n" + FieldAnswer)]
+    [InlineData(OkHead + "Content-Length: 00000000000000000000\r\n\r\n" + FieldAnswer)]
+    [InlineData(OkHead + "\r\n" + FieldAnswer)]
+    [InlineData(ChunkedHead + "17;a=b\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "17 \r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "17\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "17\r" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "00000000000000017\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "x\r\n" + FieldAnswer + "\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "8\r\n{\"data\":\nF\r\n{\"field\":\"ok\"}}\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "8\r\n{\"data\":\rF\r\n{\"field\":\"ok\"}}\r\n0\r\n\r\n")]
+    [InlineData(ChunkedHead + "8\r\n{\"data\":\r\n0\r\nX: a\r\n\r\n")]
+    public async Task ExecuteBufferedAsync_Should_GiveResultOfHttpClient_When_AnswerIsNotPlain(
+        string response)
+        => await AssertResultOfHttpClientAsync(response);
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_GiveResultOfHttpClient_When_HeadHasMoreThan8KB()
+        => await AssertResultOfHttpClientAsync(
+            $"{OkHead}X: {new string('h', 9 * 1024)}\r\n{LengthEnd}");
+
+    [Fact]
+    public async Task ExecuteBufferedAsync_Should_SendCookieNext_When_SourceHasSetIt()
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer((stream, request) =>
+        {
+            var answer = request.Contains("Cookie: a=b", StringComparison.Ordinal)
+                ? """{"data":{"field":"b"}}"""
+                : """{"data":{"field":"a"}}""";
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    $"{OkHead}Set-Cookie: a=b\r\nContent-Length: 22\r\n\r\n{answer}"));
+            return true;
+        });
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            pool,
+            fallbackHandler: handler);
+
+        // act
+        var first = await ExecuteQueryAsync(client, fixture);
+        var second = await ExecuteQueryAsync(client, fixture);
+
+        // assert
+        first.MatchInlineSnapshots(["""0 root {"field":"a"}"""]);
+        second.MatchInlineSnapshots(["""0 root {"field":"b"}"""]);
+        Assert.Equal(
+            ["direct", "HttpClient", "HttpClient, Cookie: a=b"],
+            server.GetSenders());
+        Assert.Equal(1, handler.CookieContainer.Count);
+    }
+
+    [Theory]
+    [InlineData(SourceSchemaClientCapabilities.Default, 0)]
+    [InlineData(SourceSchemaClientCapabilities.AliasBatching, 2)]
+    public async Task ExecuteBufferedAsync_Should_ThrowTaskCanceled_When_CallerCancels(
+        SourceSchemaClientCapabilities capabilities,
+        int variableCount)
+    {
+        // arrange
+        var ct = TestContext.Current.CancellationToken;
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = new LoopbackHttpServer((_, _) => received.TrySetResult());
+        using var handler = new SocketsHttpHandler();
+        var pool = new DirectHttp11Pool(CreatePoolKey(server.Uri, handler));
+        await using var client = CreateDirectClient(capabilities, server.Uri, handler, pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount, lookupTypeName: "Query");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        // act
+        var call = client
+            .ExecuteBufferedAsync(context, request, new RecordingSink(), cts.Token)
+            .AsTask();
+        await received.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await cts.CancelAsync();
+        var exception = await Assert.ThrowsAsync<TaskCanceledException>(() => call);
+
+        // assert
+        Assert.Equal(cts.Token, exception.CancellationToken);
+        Assert.IsAssignableFrom<OperationCanceledException>(exception.InnerException);
+        Assert.Equal(["direct"], server.GetSenders());
+    }
+
+    [Theory]
+    [InlineData(SourceSchemaClientCapabilities.Default, 0)]
+    [InlineData(SourceSchemaClientCapabilities.AliasBatching, 2)]
+    public async Task ExecuteBufferedAsync_Should_ThrowSameException_When_CallerHasNotCanceled(
+        SourceSchemaClientCapabilities capabilities,
+        int variableCount)
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        using var sockets = new SocketsHttpHandler();
+        var propagation = new HeaderPropagationValues();
+        using var handler = new HeaderPropagationMessageHandler(
+            new HeaderPropagationMessageHandlerOptions { Headers = { "X-A" } },
+            propagation)
+        {
+            InnerHandler = sockets
+        };
+        var uri = new Uri("http://127.0.0.1:5000/graphql");
+        var pool = new DirectHttp11Pool(CreatePoolKey(uri, sockets));
+        await using var client = CreateDirectClient(capabilities, uri, handler, pool);
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        var request = CreateRequest(fixture.RootNode, variableCount, lookupTypeName: "Query");
+        var expected = new OperationCanceledException(new CancellationToken(canceled: true));
+        propagation.Headers = new CallbackDictionary(() => throw expected) { ["X-A"] = "a" };
+
+        // act
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await client.ExecuteBufferedAsync(
+                context,
+                request,
+                new RecordingSink(),
+                TestContext.Current.CancellationToken));
+
+        // assert
+        Assert.Same(expected, exception);
     }
 
     [Theory]
@@ -1320,6 +1504,71 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     }
 
     /// <summary>
+    /// Verifies that two queries which get the response have the result that they have without the
+    /// direct transport, and that only the first request is sent directly.
+    /// </summary>
+    private static async Task AssertResultOfHttpClientAsync(string response)
+    {
+        // arrange
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        await using var server = CreateServer();
+        await using var httpClientServer = CreateServer();
+        using var handler = new SocketsHttpHandler();
+        await using var client = CreateDirectClient(
+            SourceSchemaClientCapabilities.Default,
+            server.Uri,
+            handler,
+            new DirectHttp11Pool(CreatePoolKey(server.Uri, handler)),
+            CreateHandlerWithoutReuse());
+        await using var httpClient = new HttpSourceSchemaClient(
+            new DefaultGraphQLHttpClient(
+                new HttpClient(CreateHandlerWithoutReuse()),
+                disposeInnerClient: true),
+            new HttpSourceSchemaClientConfiguration("A", httpClientServer.Uri));
+
+        // act
+        var expected = await ExecuteQueryAsync(httpClient, fixture);
+        var first = await ExecuteQueryAsync(client, fixture);
+        var second = await ExecuteQueryAsync(client, fixture);
+
+        // assert
+        Assert.Equal(expected, first);
+        Assert.Equal(expected, second);
+        Assert.Equal(["direct", "HttpClient", "HttpClient"], server.GetSenders());
+
+        // The server closes each connection, so each request needs a new one.
+        static SocketsHttpHandler CreateHandlerWithoutReuse()
+            => new() { PooledConnectionLifetime = TimeSpan.Zero };
+
+        LoopbackHttpServer CreateServer()
+            => new((stream, request) =>
+            {
+                if (request.StartsWith("GET ", StringComparison.Ordinal))
+                {
+                    LoopbackHttpServer.WriteJsonResponse(stream, FieldAnswer);
+                }
+                else
+                {
+                    stream.Write(Encoding.ASCII.GetBytes(response));
+                }
+
+                return false;
+            });
+    }
+
+    private static async Task<List<string>> ExecuteQueryAsync(
+        HttpSourceSchemaClient client,
+        SourceSchemaClientTestFixture fixture)
+    {
+        var context = fixture.CreateContext();
+        context.HasExecutionDeadline = true;
+        return await ExecuteBufferedAsync(
+            client,
+            context,
+            CreateRequest(fixture.RootNode, variableCount: 0));
+    }
+
+    /// <summary>
     /// Executes a request whose answer has an unexpected root and returns the error message.
     /// </summary>
     private static async Task<string> ExecuteFailingAsync(
@@ -1342,7 +1591,7 @@ public sealed class HttpSourceSchemaClientBufferedTests : SourceSchemaClientTest
     private static HttpSourceSchemaClient CreateDirectClient(
         SourceSchemaClientCapabilities capabilities,
         Uri baseAddress,
-        SocketsHttpHandler handler,
+        HttpMessageHandler handler,
         DirectHttp11Pool pool,
         HttpMessageHandler? fallbackHandler = null)
     {

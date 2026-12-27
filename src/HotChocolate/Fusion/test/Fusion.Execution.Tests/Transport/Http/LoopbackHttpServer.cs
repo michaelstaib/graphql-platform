@@ -38,6 +38,25 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
     public List<string> CapturedRequests { get; } = [];
 
     /// <summary>
+    /// Gets for each POST request whether the direct transport or <see cref="HttpClient"/> has sent
+    /// it, and the cookies that came with it.
+    /// </summary>
+    public IEnumerable<string> GetSenders()
+        => CapturedRequests
+            .Where(static request => request.StartsWith("POST ", StringComparison.Ordinal))
+            .Select(static request =>
+            {
+                // HttpClient writes the Accept header before the Content-Type header.
+                var lines = request.Split("\r\n");
+                var sender = lines[2].StartsWith("Content-Type:", StringComparison.Ordinal)
+                    ? "direct"
+                    : "HttpClient";
+                var cookies = lines.Where(
+                    static line => line.StartsWith("Cookie:", StringComparison.Ordinal));
+                return string.Join(", ", cookies.Prepend(sender));
+            });
+
+    /// <summary>
     /// Writes a successful response that declares the length of <paramref name="json"/> and keeps
     /// the connection open.
     /// </summary>

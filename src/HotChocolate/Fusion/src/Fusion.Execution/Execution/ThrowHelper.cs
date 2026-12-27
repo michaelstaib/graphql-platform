@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 using HotChocolate.Execution;
@@ -205,9 +204,26 @@ internal static class ThrowHelper
         string host,
         int port,
         Exception? innerException)
-        => new(
-            string.Format(FusionExecutionResources.DirectHttp11Pool_ConnectFailed, host, port),
-            innerException);
+    {
+        if (innerException is not SocketException socketException)
+        {
+            return new HttpRequestException(
+                string.Format(FusionExecutionResources.DirectHttp11Pool_ConnectFailed, host, port),
+                innerException);
+        }
+
+        // HttpClient reports the same errors.
+        return new HttpRequestException(
+            socketException.SocketErrorCode is SocketError.HostNotFound or SocketError.TryAgain
+                ? HttpRequestError.NameResolutionError
+                : HttpRequestError.ConnectionError,
+            string.Format(
+                FusionExecutionResources.DirectHttp11Pool_ConnectFailed_SocketError,
+                socketException.Message,
+                host,
+                port),
+            socketException);
+    }
 
     public static HttpRequestException NoAddressResolved(string host)
         => new(string.Format(
@@ -220,6 +236,11 @@ internal static class ThrowHelper
     public static HttpRequestException SocketFailed(SocketError error)
         => SocketFailed(new SocketException((int)error));
 
+    public static TaskCanceledException RequestCanceled(
+        OperationCanceledException exception,
+        CancellationToken cancellationToken)
+        => new(new OperationCanceledException().Message, exception, cancellationToken);
+
     public static NotSupportedException HeaderCaptureNotSupported()
         => new();
 
@@ -227,45 +248,19 @@ internal static class ThrowHelper
         => new(paramName);
 
     public static HttpRequestException ResponseHeadersEndedPrematurely()
-        => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);
-
-    public static HttpRequestException ResponseHeadersTooLarge()
-        => new(FusionExecutionResources.DirectHttp11Client_ResponseHeadersTooLarge);
+        => new(
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);
 
     public static HttpRequestException ResponseEndedPrematurely()
-        => new(FusionExecutionResources.DirectHttp11Client_ResponseEndedPrematurely);
+        => new(
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ResponseEndedPrematurely);
 
     public static HttpRequestException ChunkedResponseEndedPrematurely()
-        => new(FusionExecutionResources.DirectHttp11Client_ChunkedResponseEndedPrematurely);
-
-    public static HttpRequestException ChunkLineTooLong()
-        => new(FusionExecutionResources.DirectHttp11Client_ChunkLineTooLong);
-
-    public static HttpRequestException InvalidChunkSize()
-        => new(FusionExecutionResources.DirectHttp11Client_InvalidChunkSize);
-
-    public static HttpRequestException InvalidChunkTerminator()
-        => new(FusionExecutionResources.DirectHttp11Client_InvalidChunkTerminator);
-
-    public static HttpRequestException MalformedStatusLine()
-        => new(FusionExecutionResources.DirectHttp11Client_MalformedStatusLine);
-
-    public static HttpRequestException MalformedStatusCode()
-        => new(FusionExecutionResources.DirectHttp11Client_MalformedStatusCode);
-
-    public static HttpRequestException UnsupportedResponseVersion()
-        => new(FusionExecutionResources.DirectHttp11Client_UnsupportedResponseVersion);
-
-    public static InvalidOperationException UnexpectedResponseContentType()
-        => new(FusionExecutionResources.DirectHttp11Client_UnexpectedResponseContentType);
-
-    public static HttpRequestException ResponseStatusCodeNotSuccessful(int statusCode)
         => new(
-            string.Format(
-                FusionExecutionResources.DirectHttp11Client_ResponseStatusCodeNotSuccessful,
-                statusCode),
-            inner: null,
-            (HttpStatusCode)statusCode);
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ChunkedResponseEndedPrematurely);
 
     public static InvalidOperationException OperationPlanTaskCompletedWithoutResult()
         => new("The operation plan task completed without a result.");

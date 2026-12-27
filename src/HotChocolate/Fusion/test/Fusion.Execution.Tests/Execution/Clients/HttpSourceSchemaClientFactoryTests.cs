@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using HotChocolate.Features;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Transport.Http;
@@ -150,12 +151,70 @@ public sealed class HttpSourceSchemaClientFactoryTests : SourceSchemaClientTestB
         AssertDirectTransport(server);
     }
 
-    private static LoopbackHttpServer CreateServer()
-        => new((stream, _) =>
+    [Fact]
+    public async Task TryGetSharedClient_Should_PauseDirectTransportForOneHour_When_AnswerIsNotPlain()
+    {
+        // arrange
+        await using var server = CreateServer("X : a");
+        await using var services = CreateServices(Timeout.InfiniteTimeSpan);
+        using var factory = CreateFactory(services, CreateOptionsMonitor(services));
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var configuration = CreateConfiguration(server.Uri);
+        var start = Stopwatch.GetTimestamp();
+
+        // act
+        // The first client is replaced after three minutes, which starts the pause.
+        foreach (var minutes in new[] { 0, 3, 6, 62, 64 })
         {
-            LoopbackHttpServer.WriteJsonResponse(stream, Answer);
+            var now = start + (minutes * 60 * Stopwatch.Frequency);
+            await ExecuteAsync(GetSharedClient(factory, configuration, now), fixture);
+        }
+
+        // assert
+        Assert.Equal(
+            ["direct", "HttpClient", "HttpClient", "HttpClient", "HttpClient", "direct"],
+            server.GetSenders());
+    }
+
+    [Fact]
+    public async Task TryGetSharedClient_Should_UseDirectTransport_When_OptionsChangeAfterNonPlainAnswer()
+    {
+        // arrange
+        await using var server = CreateServer("X : a");
+        await using var services = CreateServices(Timeout.InfiniteTimeSpan);
+        var options = CreateOptionsMonitor(services);
+        using var factory = CreateFactory(services, options);
+        await using var fixture = await SourceSchemaClientTestFixture.CreateAsync();
+        var configuration = CreateConfiguration(server.Uri);
+        await ExecuteAsync(GetSharedClient(factory, configuration), fixture);
+
+        // act
+        options.Change();
+        await ExecuteAsync(GetSharedClient(factory, configuration), fixture);
+
+        // assert
+        Assert.Equal(["direct", "HttpClient", "direct"], server.GetSenders());
+    }
+
+    /// <summary>
+    /// Creates a server whose first answer has the header line.
+    /// </summary>
+    private static LoopbackHttpServer CreateServer(string firstHeaderLine = "X: a")
+    {
+        var requestCount = 0;
+        return new LoopbackHttpServer((stream, _) =>
+        {
+            var headerLine = Interlocked.Increment(ref requestCount) == 1
+                ? firstHeaderLine
+                : "X: a";
+            stream.Write(
+                Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 200 OK\r\n{headerLine}\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + $"Content-Length: {Answer.Length}\r\n\r\n{Answer}"));
             return true;
         });
+    }
 
     // Only a client without additional handlers uses the direct transport.
     private static ServiceProvider CreateServices(TimeSpan handlerLifetime)
@@ -180,6 +239,12 @@ public sealed class HttpSourceSchemaClientFactoryTests : SourceSchemaClientTestB
     private static HttpSourceSchemaClient GetSharedClient(
         HttpSourceSchemaClientFactory factory,
         HttpSourceSchemaClientConfiguration configuration)
+        => GetSharedClient(factory, configuration, Stopwatch.GetTimestamp());
+
+    private static HttpSourceSchemaClient GetSharedClient(
+        HttpSourceSchemaClientFactory factory,
+        HttpSourceSchemaClientConfiguration configuration,
+        long now)
     {
         var features = new FeatureCollection();
         features.Set(new FusionRequestOptions());
@@ -187,7 +252,7 @@ public sealed class HttpSourceSchemaClientFactoryTests : SourceSchemaClientTestB
             Utf8GraphQLParser.Parse(FileResource.Open("fusion1.graphql")),
             features: features);
 
-        Assert.True(factory.TryGetSharedClient(schema, configuration, out var client));
+        Assert.True(factory.TryGetSharedClient(schema, configuration, now, out var client));
         return (HttpSourceSchemaClient)client.Client;
     }
 
@@ -235,14 +300,8 @@ public sealed class HttpSourceSchemaClientFactoryTests : SourceSchemaClientTestB
         }
     }
 
-    // HttpClient writes the Accept header before the Content-Type header.
     private static void AssertDirectTransport(LoopbackHttpServer server)
-        => Assert.All(
-            server.CapturedRequests,
-            request => Assert.StartsWith(
-                $"POST /graphql HTTP/1.1\r\nHost: {server.Uri.Authority}\r\nContent-Type: ",
-                request,
-                StringComparison.Ordinal));
+        => Assert.All(server.GetSenders(), static sender => Assert.Equal("direct", sender));
 
     private static HttpSourceSchemaClientConfiguration CreateConfiguration(Uri baseAddress)
         => new("a", baseAddress);

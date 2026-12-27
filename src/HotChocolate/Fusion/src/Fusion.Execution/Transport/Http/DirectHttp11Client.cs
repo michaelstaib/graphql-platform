@@ -1,8 +1,9 @@
-using System.Buffers.Text;
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HotChocolate.Buffers;
 using HotChocolate.Fusion.Execution;
@@ -29,16 +30,20 @@ internal readonly struct DirectHttp11Outcome(
 }
 
 /// <summary>
-/// Sends GraphQL over HTTP/1.1 POST requests directly over pooled keep-alive sockets and streams
-/// UTF-8 JSON responses directly into an <see cref="IMemoryArena"/>.
+/// Sends GraphQL queries over HTTP/1.1 POST requests directly over pooled keep-alive sockets and
+/// streams plain answers directly into an <see cref="IMemoryArena"/>. A plain answer is one that
+/// every version of <see cref="HttpClient"/> reads in the same way. For any other answer the caller
+/// gets <see cref="DirectHttp11Outcome.Fallback"/> and sends the query again.
 /// </summary>
 internal sealed class DirectHttp11Client
 {
     private const string LifetimeTrackingHandlerTypeName =
         "Microsoft.Extensions.Http.LifetimeTrackingHttpMessageHandler";
     private const int DirectArenaReadThreshold = 4096;
-    private const int MaxHeaderBytes = 64 * 1024;
     private const int DefaultMaxResponseHeadersLength = 64;
+    private const int StatusCodeEnd = 12;
+    private const int MaxChunkSizeDigits = 16;
+    private const int MaxContentLengthDigits = 18;
 
     private const string JsonUtf8ContentType = $"{ContentType.Json}; charset=utf-8";
     private const string GraphQLUtf8ContentType = $"{ContentType.GraphQL}; charset=utf-8";
@@ -51,42 +56,44 @@ internal sealed class DirectHttp11Client
         "application/graphql-response+json"u8;
     private static ReadOnlySpan<byte> JsonMediaTypeBytes =>
         "application/json"u8;
-    private static ReadOnlySpan<byte> HeaderTerminator => "\r\n\r\n"u8;
-    private static ReadOnlySpan<byte> CrLf => "\r\n"u8;
-    private static ReadOnlySpan<byte> FinalChunkLine => "\r\n0\r\n"u8;
+    private static ReadOnlySpan<byte> Utf8ParameterBytes =>
+        "charset=utf-8"u8;
+    private static ReadOnlySpan<byte> QuotedUtf8ParameterBytes =>
+        "charset=\"utf-8\""u8;
+
+    private static readonly SearchValues<byte> s_tokenBytes = SearchValues.Create(
+        "!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"u8);
 
     private readonly DirectHttp11Pool _pool;
     private readonly DirectHttp11HeaderPropagator? _headerPropagator;
     private readonly SocketsHttpHandler _socketsHandler;
-    private readonly Uri _baseAddress;
     private readonly byte[] _defaultHeaderPrefix;
     private readonly byte[] _batchingHeaderPrefix;
     private readonly bool _useCookies;
-    private bool _requiresHttpClient;
+    private readonly Func<bool> _requiresHttpClient;
+    private volatile bool _hasReceivedNonPlainAnswer;
 
     private DirectHttp11Client(
         DirectHttp11Pool pool,
         DirectHttp11HeaderPropagator? headerPropagator,
         SocketsHttpHandler socketsHandler,
-        Uri baseAddress,
         byte[] defaultHeaderPrefix,
         byte[] batchingHeaderPrefix)
     {
         _pool = pool;
         _headerPropagator = headerPropagator;
         _socketsHandler = socketsHandler;
-        _baseAddress = baseAddress;
         _defaultHeaderPrefix = defaultHeaderPrefix;
         _batchingHeaderPrefix = batchingHeaderPrefix;
         _useCookies = socketsHandler.UseCookies;
-        FollowsRedirects = socketsHandler.AllowAutoRedirect;
+        _requiresHttpClient = RequiresHttpClient;
     }
 
     /// <summary>
-    /// Gets whether redirects are followed. The caller then sends an operation that was redirected
-    /// a second time through <see cref="HttpClient"/>, so only queries may be executed.
+    /// Gets whether an answer was not plain. All further calls are then left to
+    /// <see cref="HttpClient"/>.
     /// </summary>
-    public bool FollowsRedirects { get; }
+    public bool HasReceivedNonPlainAnswer => _hasReceivedNonPlainAnswer;
 
     public static DirectHttp11Client? TryCreate(
         HttpMessageHandler handler,
@@ -169,7 +176,6 @@ internal sealed class DirectHttp11Client
             pool,
             headerPropagator,
             socketsHandler,
-            baseAddress,
             defaultPrefix,
             batchingPrefix);
     }
@@ -236,11 +242,11 @@ internal sealed class DirectHttp11Client
             return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
-        ValueTask<DirectHttp11Connection> acquire;
+        ValueTask<DirectHttp11Connection?> acquire;
 
         try
         {
-            acquire = _pool.AcquireAsync(cancellationToken);
+            acquire = _pool.AcquireAsync(_requiresHttpClient, cancellationToken);
         }
         catch
         {
@@ -286,30 +292,18 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Returns whether a call was redirected or the handler has cookies. Both leave all further
-    /// calls to <see cref="HttpClient"/>.
+    /// Returns whether the next call is left to <see cref="HttpClient"/>, because an answer was not
+    /// plain or the handler has cookies.
     /// </summary>
     private bool RequiresHttpClient()
-    {
-        if (Volatile.Read(ref _requiresHttpClient))
-        {
-            return true;
-        }
-
-        if (!_useCookies || _socketsHandler.CookieContainer.Count == 0)
-        {
-            return false;
-        }
-
-        Volatile.Write(ref _requiresHttpClient, true);
-        return true;
-    }
+        => _hasReceivedNonPlainAnswer
+            || (_useCookies && _socketsHandler.CookieContainer.Count > 0);
 
     /// <summary>
     /// Waits for the connection and writes the request once it has it.
     /// </summary>
     private async ValueTask<DirectHttp11Outcome> WaitAndExecuteSingleAsync(
-        ValueTask<DirectHttp11Connection> acquire,
+        ValueTask<DirectHttp11Connection?> acquire,
         IDictionary<string, StringValues>? headers,
         ReadOnlyMemory<byte> query,
         JsonSegment variables,
@@ -334,7 +328,7 @@ internal sealed class DirectHttp11Client
 
     /// <inheritdoc cref="WaitAndExecuteSingleAsync"/>
     private async ValueTask<DirectHttp11Outcome> WaitAndExecuteBatchAsync(
-        ValueTask<DirectHttp11Connection> acquire,
+        ValueTask<DirectHttp11Connection?> acquire,
         IDictionary<string, StringValues>? headers,
         IRequestBody batch,
         IMemoryArena arena,
@@ -358,10 +352,11 @@ internal sealed class DirectHttp11Client
     /// <summary>
     /// Writes the body, and the headers when <paramref name="sendBuffer"/> is
     /// <see langword="null"/>, sends the request over the connection and reads the answer.
-    /// The connection is returned or discarded once, also when this fails.
+    /// The connection is returned or discarded once, also when this fails. Without one the call is
+    /// left to <see cref="HttpClient"/>.
     /// </summary>
     private ValueTask<DirectHttp11Outcome> WriteAndSendAsync(
-        DirectHttp11Connection conn,
+        DirectHttp11Connection? conn,
         DirectHttp11SendBuffer? sendBuffer,
         IDictionary<string, StringValues>? headers,
         IRequestBody? batch,
@@ -373,14 +368,18 @@ internal sealed class DirectHttp11Client
         CancellationToken cancellationToken)
     {
         // Another call can have changed the result since this one asked for the connection.
-        if (RequiresHttpClient())
+        if (conn is null || RequiresHttpClient())
         {
             if (sendBuffer is not null)
             {
                 DirectHttp11SendBuffer.Return(sendBuffer);
             }
 
-            _pool.Discard(conn);
+            if (conn is not null)
+            {
+                _pool.Discard(conn);
+            }
+
             return new ValueTask<DirectHttp11Outcome>(DirectHttp11Outcome.Fallback);
         }
 
@@ -474,7 +473,7 @@ internal sealed class DirectHttp11Client
         CancellationToken cancellationToken)
     {
         var buffered = 0;
-        int headerBlockEnd;
+        ResponseHead head;
 
         try
         {
@@ -510,29 +509,19 @@ internal sealed class DirectHttp11Client
                     throw Execution.ThrowHelper.ResponseHeadersEndedPrematurely();
                 }
 
-                var recvBuf = conn.RecvBuffer;
-                var searchStart = Math.Max(0, buffered - 3);
                 buffered += received;
+                var recvBuf = conn.RecvBuffer;
+                head = ReadHead(conn, recvBuf.AsSpan(0, buffered));
 
-                var idx = FindHeaderTerminator(
-                    recvBuf.AsSpan(searchStart, buffered - searchStart));
-
-                if (idx >= 0)
+                if (head.State is not ReadState.Incomplete
+                    || buffered == DirectHttp11Connection.MaxRetainedRecvBufferSize)
                 {
-                    headerBlockEnd = searchStart + idx + HeaderTerminator.Length;
                     break;
                 }
 
                 if (buffered == recvBuf.Length)
                 {
-                    if (recvBuf.Length >= MaxHeaderBytes)
-                    {
-                        throw Execution.ThrowHelper.ResponseHeadersTooLarge();
-                    }
-
-                    var grown = new byte[Math.Min(recvBuf.Length * 2, MaxHeaderBytes)];
-                    Buffer.BlockCopy(recvBuf, 0, grown, 0, buffered);
-                    recvBuf = conn.RecvBuffer = grown;
+                    recvBuf = conn.ExpandRecvBuffer();
                 }
 
                 receive = conn.Socket.ReceiveAsync(
@@ -552,11 +541,17 @@ internal sealed class DirectHttp11Client
             throw;
         }
 
+        if (head.State is not ReadState.Complete)
+        {
+            _hasReceivedNonPlainAnswer = true;
+            _pool.Discard(conn);
+            return DirectHttp11Outcome.Fallback;
+        }
+
         // The connection belongs to ReadResponseAsync from here on.
         return await ReadResponseAsync(
             conn,
-            conn.RecvBuffer,
-            headerBlockEnd,
+            head,
             buffered,
             arena,
             shape,
@@ -564,116 +559,37 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Reads the answer whose first header block ends at <paramref name="headerBlockEnd"/>.
+    /// Reads the answer whose head is at the start of the receive buffer.
     /// The connection is returned or discarded once, also when this fails.
     /// </summary>
     private async ValueTask<DirectHttp11Outcome> ReadResponseAsync(
         DirectHttp11Connection? conn,
-        byte[] recvBuf,
-        int headerBlockEnd,
+        ResponseHead head,
         int bufferedEnd,
         IMemoryArena arena,
         SourceResultShape? shape,
         CancellationToken cancellationToken)
     {
+        var bodyStart = head.Length;
         var keepAlive = false;
 
         try
         {
-            // Skip any 1xx interim responses (such as 100 Continue).
-            ResponseHeaders parsedHeaders;
-            var headerStart = 0;
-
-            while (true)
-            {
-                parsedHeaders = ParseResponseHeaders(
-                    conn!,
-                    recvBuf.AsSpan(headerStart, headerBlockEnd - headerStart));
-
-                if (IsInterimStatusCode(parsedHeaders.StatusCode))
-                {
-                    headerStart = headerBlockEnd;
-
-                    while (true)
-                    {
-                        var nextEnd = FindHeaderTerminator(recvBuf.AsSpan(headerStart, bufferedEnd - headerStart));
-
-                        if (nextEnd >= 0)
-                        {
-                            headerBlockEnd = headerStart + nextEnd + HeaderTerminator.Length;
-                            break;
-                        }
-
-                        var (newHeaderStart, newBufferedEnd, received) = await FillHeaderBufferAsync(
-                            conn!,
-                            headerStart,
-                            bufferedEnd,
-                            cancellationToken).ConfigureAwait(false);
-                        recvBuf = conn!.RecvBuffer;
-                        headerStart = newHeaderStart;
-                        bufferedEnd = newBufferedEnd;
-
-                        if (received == 0)
-                        {
-                            throw Execution.ThrowHelper.ResponseHeadersEndedPrematurely();
-                        }
-                    }
-
-                    continue;
-                }
-
-                break;
-            }
-
-            // HttpClient sends the redirected query again and gets all further calls.
-            if (FollowsRedirects
-                && parsedHeaders.StatusCode is 300 or 301 or 302 or 303 or 307 or 308)
-            {
-                Volatile.Write(ref _requiresHttpClient, true);
-                return DirectHttp11Outcome.Fallback;
-            }
-
-            // An answer without a body has already ended, also when it is rejected below.
-            keepAlive = parsedHeaders.KeepAlive
-                && parsedHeaders.StatusCode is 204 or 304
-                && bufferedEnd == headerBlockEnd;
-
-            if (parsedHeaders.MediaKind == MediaKind.None)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                EnsureSuccessStatusCode(parsedHeaders.StatusCode);
-                throw Execution.ThrowHelper.UnexpectedResponseContentType();
-            }
-
-            if (parsedHeaders.MediaKind == MediaKind.Json)
-            {
-                EnsureSuccessStatusCode(parsedHeaders.StatusCode);
-            }
-            else if (parsedHeaders.MediaKind != MediaKind.GraphQL)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                EnsureSuccessStatusCode(parsedHeaders.StatusCode);
-                throw Execution.ThrowHelper.UnexpectedResponseContentType();
-            }
-
-            var bodyStart = headerBlockEnd;
             SourceResultDocument document;
 
-            if (!parsedHeaders.IsUtf8)
+            if (head.IsRejected)
             {
-                (document, var hasExtraBytes) = await ReadTranscodedBodyAsync(
-                    conn!,
-                    bodyStart,
-                    bufferedEnd,
-                    parsedHeaders,
-                    arena,
-                    shape,
-                    cancellationToken).ConfigureAwait(false);
-                keepAlive = parsedHeaders.KeepAlive
-                    && !hasExtraBytes
-                    && (parsedHeaders.IsChunked || parsedHeaders.HasContentLength);
+                cancellationToken.ThrowIfCancellationRequested();
+                keepAlive = head.KeepAlive
+                    && IsCompleteBody(
+                        head,
+                        conn!.RecvBuffer.AsSpan(bodyStart, bufferedEnd - bodyStart));
+                EnsureSuccessStatusCode(
+                    head.StatusCode,
+                    conn!.RecvBuffer.AsSpan(0, bodyStart));
             }
-            else if (parsedHeaders.IsChunked)
+
+            if (head.Framing is BodyFraming.Chunked)
             {
                 var (chunks, usedChunks, lastLength, canReuse, dataEnd, unreadBytes) =
                     await ReadChunkedIntoArenaAsync(
@@ -683,7 +599,12 @@ internal sealed class DirectHttp11Client
                         arena,
                         cancellationToken).ConfigureAwait(false);
 
-                if (!parsedHeaders.KeepAlive)
+                if (chunks is null)
+                {
+                    return DirectHttp11Outcome.Fallback;
+                }
+
+                if (!head.KeepAlive)
                 {
                     canReuse = false;
                 }
@@ -695,7 +616,12 @@ internal sealed class DirectHttp11Client
                 }
 
                 // Parse while any trailing 0\r\n\r\n packet is still in flight from the server.
-                document = SourceResultDocument.ParseFilled(arena, chunks, usedChunks, lastLength, shape);
+                document = SourceResultDocument.ParseFilled(
+                    arena,
+                    chunks,
+                    usedChunks,
+                    lastLength,
+                    shape);
 
                 if (canReuse is null)
                 {
@@ -704,35 +630,23 @@ internal sealed class DirectHttp11Client
                     conn = null;
                 }
             }
-            else if (parsedHeaders.HasContentLength)
+            else
             {
                 document = await ReadFixedLengthIntoArenaAsync(
                     conn!,
                     bodyStart,
                     bufferedEnd,
-                    parsedHeaders.ContentLength,
+                    head.ContentLength,
                     arena,
                     shape,
                     cancellationToken).ConfigureAwait(false);
-                keepAlive = parsedHeaders.KeepAlive
-                    && bufferedEnd - bodyStart <= parsedHeaders.ContentLength;
-            }
-            else
-            {
-                document = await ReadUntilEofIntoArenaAsync(
-                    conn!,
-                    bodyStart,
-                    bufferedEnd,
-                    arena,
-                    shape,
-                    cancellationToken).ConfigureAwait(false);
-                keepAlive = false;
+                keepAlive = head.KeepAlive && bufferedEnd - bodyStart <= head.ContentLength;
             }
 
             return new DirectHttp11Outcome(
                 handled: true,
                 document,
-                parsedHeaders.RawContentType);
+                head.RawContentType);
         }
         catch (SocketException ex)
         {
@@ -813,66 +727,21 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Checks the bytes behind the data of the last chunk. Returns <see langword="true"/> when they
-    /// are exactly the end of the answer, <see langword="null"/> when more bytes are needed, and
-    /// <see langword="false"/> when the connection cannot be used again.
+    /// Checks the bytes behind the data of a chunk. Returns <see langword="true"/> when they are
+    /// exactly the end of the answer, <see langword="null"/> when they are only the start of it,
+    /// and <see langword="false"/> when the connection cannot be used again.
     /// </summary>
-    private static bool? IsChunkedEnd(ReadOnlySpan<byte> buffered)
+    private bool? IsChunkedEnd(ReadOnlySpan<byte> buffered)
     {
-        var lineLength = Math.Min(buffered.Length, FinalChunkLine.Length);
+        var state = ReadChunkSize(buffered, isFirst: false, out var size, out var length);
 
-        if (!FinalChunkLine.StartsWith(buffered[..lineLength])
-            && !buffered.StartsWith("\r\n0;"u8))
+        if (state is ReadState.NotPlain)
         {
+            _hasReceivedNonPlainAnswer = true;
             return false;
         }
 
-        var emptyLine = buffered.IndexOf(HeaderTerminator);
-
-        if (emptyLine < 0)
-        {
-            return null;
-        }
-
-        return emptyLine + HeaderTerminator.Length == buffered.Length;
-    }
-
-    private static async ValueTask<(int HeaderStart, int BufferedEnd, int Received)> FillHeaderBufferAsync(
-        DirectHttp11Connection conn,
-        int headerStart,
-        int bufferedEnd,
-        CancellationToken cancellationToken)
-    {
-        var recvBuf = bufferedEnd == conn.RecvBuffer.Length
-            ? conn.ExpandRecvBuffer()
-            : conn.RecvBuffer;
-
-        if (bufferedEnd == recvBuf.Length)
-        {
-            if (headerStart > 0)
-            {
-                var remaining = bufferedEnd - headerStart;
-                Buffer.BlockCopy(recvBuf, headerStart, recvBuf, 0, remaining);
-                headerStart = 0;
-                bufferedEnd = remaining;
-            }
-            else if (recvBuf.Length >= MaxHeaderBytes)
-            {
-                throw Execution.ThrowHelper.ResponseHeadersTooLarge();
-            }
-            else
-            {
-                var grown = new byte[Math.Min(recvBuf.Length * 2, MaxHeaderBytes)];
-                Buffer.BlockCopy(recvBuf, 0, grown, 0, bufferedEnd);
-                recvBuf = conn.RecvBuffer = grown;
-            }
-        }
-
-        var received = await conn.Socket
-            .ReceiveAsync(recvBuf.AsMemory(bufferedEnd), SocketFlags.None, cancellationToken)
-            .ConfigureAwait(false);
-
-        return (headerStart, bufferedEnd + received, received);
+        return state is ReadState.Incomplete ? null : size == 0 && length == buffered.Length;
     }
 
     private static async ValueTask<SourceResultDocument> ReadFixedLengthIntoArenaAsync(
@@ -1015,13 +884,14 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Reads a chunked body until its root JSON value has ended. <c>CanReuse</c> has the meaning of
-    /// <see cref="IsChunkedEnd"/>, and when it is <see langword="null"/>, the first
+    /// Reads a chunked body until its root JSON value has ended. <c>Chunks</c> is
+    /// <see langword="null"/> when the answer was not plain before that. <c>CanReuse</c> has the
+    /// meaning of <see cref="IsChunkedEnd"/>, and when it is <see langword="null"/>, the first
     /// <c>UnreadBytes</c> bytes of the receive buffer were received behind the data, which ended at
     /// <c>DataEnd</c>.
     /// </summary>
-    private static async ValueTask<(
-        MemorySegment[] Chunks,
+    private async ValueTask<(
+        MemorySegment[]? Chunks,
         int UsedChunks,
         int LastLength,
         bool? CanReuse,
@@ -1044,28 +914,28 @@ internal sealed class DirectHttp11Client
         bool? canReuse;
         var unreadBytes = 0;
 
-        while (true)
+        for (var isFirst = true; ; isFirst = false)
         {
-            var chunkLength = await ReadChunkSizeLineAsync(
+            (var state, var remainingInChunk, bufPos, bufEnd) = await ReadChunkSizeAsync(
                 conn,
                 bufPos,
                 bufEnd,
+                isFirst,
                 cancellationToken).ConfigureAwait(false);
-            bufPos = chunkLength.BufPos;
-            bufEnd = chunkLength.BufEnd;
 
-            var recvBuf = conn.RecvBuffer;
-            var remainingInChunk = chunkLength.Size;
+            if (state is ReadState.NotPlain)
+            {
+                _hasReceivedNonPlainAnswer = true;
+                return default;
+            }
 
             if (remainingInChunk == 0)
             {
-                canReuse = !await ConsumeTrailersAsync(
-                    conn,
-                    bufPos,
-                    bufEnd,
-                    cancellationToken).ConfigureAwait(false);
+                canReuse = bufPos == bufEnd;
                 break;
             }
+
+            var recvBuf = conn.RecvBuffer;
 
             // Copy any bytes of this chunk that are already sitting in recvBuf.
             var bufferedAvail = bufEnd - bufPos;
@@ -1167,13 +1037,6 @@ internal sealed class DirectHttp11Client
 
                 break;
             }
-
-            // Consume the CRLF terminating this chunk's payload.
-            (bufPos, bufEnd) = await ConsumeCrLfAsync(
-                conn,
-                bufPos,
-                bufEnd,
-                cancellationToken).ConfigureAwait(false);
         }
 
         return (chunks, chunkIndex + 1, position, canReuse, bufPos, unreadBytes);
@@ -1200,335 +1063,147 @@ internal sealed class DirectHttp11Client
     }
 
     /// <summary>
-    /// Reads a UTF-8 body that has neither a declared length nor chunks until its root JSON value or
-    /// the connection ends.
+    /// Receives until the size of the next chunk is complete or not plain. <c>BufPos</c> is then
+    /// the start of the data of that chunk.
     /// </summary>
-    private static async ValueTask<SourceResultDocument> ReadUntilEofIntoArenaAsync(
-        DirectHttp11Connection conn,
-        int bodyStart,
-        int bufferedEnd,
-        IMemoryArena arena,
-        SourceResultShape? shape,
-        CancellationToken cancellationToken)
-    {
-        var recvBuf = conn.ExpandRecvBuffer();
-        var chunks = arena.RentSegmentTable(64);
-        var chunkIndex = 0;
-        var chunkSize = SourceResultDocument.GetDataChunkSize(0);
-        var current = chunks[0] = arena.Rent(chunkSize);
-        var position = 0;
-        var scanner = default(JsonRootEndScanner);
-        var rootEnded = false;
-        var received = recvBuf.AsMemory(bodyStart, bufferedEnd - bodyStart);
-
-        while (true)
-        {
-            ScanRootEnd(ref scanner, ref rootEnded, received.Span);
-            AppendSpanToArena(
-                received.Span,
-                arena,
-                ref chunks,
-                ref chunkIndex,
-                ref chunkSize,
-                ref current,
-                ref position);
-
-            if (rootEnded)
-            {
-                break;
-            }
-
-            var n = await conn.Socket
-                .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (n == 0)
-            {
-                break;
-            }
-
-            received = recvBuf.AsMemory(0, n);
-        }
-
-        return SourceResultDocument.ParseFilled(arena, chunks, chunkIndex + 1, position, shape);
-    }
-
-    private static async ValueTask<(SourceResultDocument Document, bool HasExtraBytes)>
-        ReadTranscodedBodyAsync(
+    private static async ValueTask<(ReadState State, long Size, int BufPos, int BufEnd)>
+        ReadChunkSizeAsync(
             DirectHttp11Connection conn,
-            int bodyStart,
-            int bufferedEnd,
-            ResponseHeaders headers,
-            IMemoryArena arena,
-            SourceResultShape? shape,
+            int bufPos,
+            int bufEnd,
+            bool isFirst,
             CancellationToken cancellationToken)
     {
-        var sourceEncoding = HttpTransportUtilities.GetEncoding(headers.Charset);
-        using var rawWriter = new PooledArrayWriter();
-        var hasExtraBytes = false;
-        var recvBuf = conn.RecvBuffer;
-
-        if (headers.IsChunked)
-        {
-            var bufPos = bodyStart;
-            var bufEnd = bufferedEnd;
-
-            while (true)
-            {
-                var line = await ReadChunkSizeLineAsync(conn, bufPos, bufEnd, cancellationToken)
-                    .ConfigureAwait(false);
-                bufPos = line.BufPos;
-                bufEnd = line.BufEnd;
-                recvBuf = conn.RecvBuffer;
-                var rem = line.Size;
-
-                if (rem == 0)
-                {
-                    hasExtraBytes = await ConsumeTrailersAsync(
-                        conn,
-                        bufPos,
-                        bufEnd,
-                        cancellationToken).ConfigureAwait(false);
-                    break;
-                }
-
-                while (rem > 0)
-                {
-                    if (bufPos == bufEnd)
-                    {
-                        recvBuf = conn.ExpandRecvBuffer();
-                        bufPos = 0;
-                        bufEnd = await conn.Socket
-                            .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
-                            .ConfigureAwait(false);
-
-                        if (bufEnd == 0)
-                        {
-                            throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
-                        }
-                    }
-
-                    var take = (int)Math.Min(bufEnd - bufPos, rem);
-                    recvBuf.AsSpan(bufPos, take).CopyTo(rawWriter.GetSpan(take));
-                    rawWriter.Advance(take);
-                    bufPos += take;
-                    rem -= take;
-                }
-
-                (bufPos, bufEnd) = await ConsumeCrLfAsync(conn, bufPos, bufEnd, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-        else if (headers.HasContentLength)
-        {
-            var rem = headers.ContentLength;
-            hasExtraBytes = bufferedEnd - bodyStart > rem;
-            var take = (int)Math.Min(bufferedEnd - bodyStart, rem);
-
-            if (take > 0)
-            {
-                recvBuf.AsSpan(bodyStart, take).CopyTo(rawWriter.GetSpan(take));
-                rawWriter.Advance(take);
-                rem -= take;
-            }
-
-            while (rem > 0)
-            {
-                recvBuf = conn.ExpandRecvBuffer();
-                var toRead = (int)Math.Min(recvBuf.Length, rem);
-                var n = await conn.Socket
-                    .ReceiveAsync(recvBuf.AsMemory(0, toRead), SocketFlags.None, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (n == 0)
-                {
-                    throw Execution.ThrowHelper.ResponseEndedPrematurely();
-                }
-
-                recvBuf.AsSpan(0, n).CopyTo(rawWriter.GetSpan(n));
-                rawWriter.Advance(n);
-                rem -= n;
-            }
-        }
-        else
-        {
-            var initial = bufferedEnd - bodyStart;
-
-            if (initial > 0)
-            {
-                recvBuf.AsSpan(bodyStart, initial).CopyTo(rawWriter.GetSpan(initial));
-                rawWriter.Advance(initial);
-            }
-
-            recvBuf = conn.ExpandRecvBuffer();
-
-            while (true)
-            {
-                var n = await conn.Socket
-                    .ReceiveAsync(recvBuf.AsMemory(), SocketFlags.None, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (n == 0)
-                {
-                    break;
-                }
-
-                recvBuf.AsSpan(0, n).CopyTo(rawWriter.GetSpan(n));
-                rawWriter.Advance(n);
-            }
-        }
-
-        var utf8Bytes = sourceEncoding is not null && HttpTransportUtilities.NeedsTranscoding(sourceEncoding)
-            ? Encoding.Convert(sourceEncoding, Encoding.UTF8, rawWriter.WrittenSpan.ToArray())
-            : rawWriter.WrittenSpan.ToArray();
-
-        var chunks = arena.RentSegmentTable(64);
-        var chunkIndex = 0;
-        var chunkSize = SourceResultDocument.GetDataChunkSize(0);
-        var current = chunks[0] = arena.Rent(chunkSize);
-        var position = 0;
-
-        AppendSpanToArena(
-            utf8Bytes,
-            arena,
-            ref chunks,
-            ref chunkIndex,
-            ref chunkSize,
-            ref current,
-            ref position);
-
-        var document = SourceResultDocument.ParseFilled(
-            arena,
-            chunks,
-            chunkIndex + 1,
-            position,
-            shape);
-        return (document, hasExtraBytes);
-    }
-
-    private static async ValueTask<(long Size, int BufPos, int BufEnd)> ReadChunkSizeLineAsync(
-        DirectHttp11Connection conn,
-        int bufPos,
-        int bufEnd,
-        CancellationToken cancellationToken)
-    {
         while (true)
         {
-            var available = conn.RecvBuffer.AsSpan(bufPos, bufEnd - bufPos);
-            var crlfIndex = available.IndexOf(CrLf);
+            var state = ReadChunkSize(
+                conn.RecvBuffer.AsSpan(bufPos, bufEnd - bufPos),
+                isFirst,
+                out var size,
+                out var length);
 
-            if (crlfIndex >= 0)
+            if (state is not ReadState.Incomplete)
             {
-                ReadOnlySpan<byte> line = available[..crlfIndex];
-                var semicolon = line.IndexOf((byte)';');
-
-                if (semicolon >= 0)
-                {
-                    line = line[..semicolon];
-                }
-
-                line = TrimAsciiWhiteSpace(line);
-
-                if (!Utf8Parser.TryParse(line, out long size, out var consumed, 'X')
-                    || consumed != line.Length
-                    || size < 0)
-                {
-                    throw Execution.ThrowHelper.InvalidChunkSize();
-                }
-
-                return (size, bufPos + crlfIndex + 2, bufEnd);
+                return (state, size, bufPos + length, bufEnd);
             }
 
-            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
+            var recvBuf = conn.ExpandRecvBuffer();
+            var remaining = bufEnd - bufPos;
+            recvBuf.AsSpan(bufPos, remaining).CopyTo(recvBuf);
+
+            var received = await conn.Socket
+                .ReceiveAsync(recvBuf.AsMemory(remaining), SocketFlags.None, cancellationToken)
                 .ConfigureAwait(false);
+
+            if (received == 0)
+            {
+                throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
+            }
+
+            bufPos = 0;
+            bufEnd = remaining + received;
         }
-    }
-
-    private static async ValueTask<(int BufPos, int BufEnd)> ConsumeCrLfAsync(
-        DirectHttp11Connection conn,
-        int bufPos,
-        int bufEnd,
-        CancellationToken cancellationToken)
-    {
-        while (bufEnd - bufPos < 2)
-        {
-            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        var recvBuf = conn.RecvBuffer;
-
-        if (recvBuf[bufPos] != (byte)'\r' || recvBuf[bufPos + 1] != (byte)'\n')
-        {
-            throw Execution.ThrowHelper.InvalidChunkTerminator();
-        }
-
-        return (bufPos + 2, bufEnd);
     }
 
     /// <summary>
-    /// Reads to the end of a chunked answer. Returns <see langword="true"/> when bytes after the
-    /// end were already received.
+    /// Reads the size of a chunk. The line break behind the data of the previous chunk belongs to
+    /// it unless it is the first one, and the end of the answer belongs to a size of zero.
+    /// <paramref name="length"/> is the number of bytes that were read.
     /// </summary>
-    private static async ValueTask<bool> ConsumeTrailersAsync(
-        DirectHttp11Connection conn,
-        int bufPos,
-        int bufEnd,
-        CancellationToken cancellationToken)
+    private static ReadState ReadChunkSize(
+        ReadOnlySpan<byte> received,
+        bool isFirst,
+        out long size,
+        out int length)
     {
-        while (true)
+        size = 0;
+        length = 0;
+        ReadState state;
+
+        if (!isFirst)
         {
-            var available = conn.RecvBuffer.AsSpan(bufPos, bufEnd - bufPos);
-            var crlfIndex = available.IndexOf(CrLf);
+            state = ReadLineBreak(received);
 
-            if (crlfIndex >= 0)
+            if (state is not ReadState.Complete)
             {
-                bufPos += crlfIndex + 2;
-
-                if (crlfIndex == 0)
-                {
-                    return bufPos < bufEnd;
-                }
-
-                continue;
+                return state;
             }
 
-            (bufPos, bufEnd) = await CompactAndFillAsync(conn, bufPos, bufEnd, cancellationToken)
-                .ConfigureAwait(false);
+            length = 2;
         }
+
+        var digitCount = 0;
+
+        while (length < received.Length && char.IsAsciiHexDigit((char)received[length]))
+        {
+            if (++digitCount > MaxChunkSizeDigits)
+            {
+                return ReadState.NotPlain;
+            }
+
+            // The low bits of a letter are its value less nine.
+            var digit = received[length++];
+            size = (size << 4) | (uint)((digit & 0xF) + ((digit >> 6) * 9));
+        }
+
+        if (size < 0 || (digitCount == 0 && length < received.Length))
+        {
+            return ReadState.NotPlain;
+        }
+
+        state = ReadLineBreak(received[length..]);
+
+        if (state is not ReadState.Complete)
+        {
+            return state;
+        }
+
+        length += 2;
+
+        if (size > 0)
+        {
+            return ReadState.Complete;
+        }
+
+        state = ReadLineBreak(received[length..]);
+        length += 2;
+        return state;
     }
 
-    private static async ValueTask<(int BufPos, int BufEnd)> CompactAndFillAsync(
-        DirectHttp11Connection conn,
-        int bufPos,
-        int bufEnd,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns whether the received bytes are exactly the body of the answer.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsCompleteBody(ResponseHead head, ReadOnlySpan<byte> received)
     {
-        var recvBuf = conn.ExpandRecvBuffer();
-        var remaining = bufEnd - bufPos;
-
-        if (remaining > 0 && bufPos > 0)
+        if (head.Framing is not BodyFraming.Chunked)
         {
-            Buffer.BlockCopy(recvBuf, bufPos, recvBuf, 0, remaining);
+            return head.Framing is BodyFraming.Length && received.Length == head.ContentLength;
         }
 
-        bufEnd = remaining;
-
-        if (bufEnd == recvBuf.Length)
+        for (var isFirst = true; ; isFirst = false)
         {
-            throw Execution.ThrowHelper.ChunkLineTooLong();
+            var state = ReadChunkSize(received, isFirst, out var size, out var length);
+
+            if (state is not ReadState.Complete)
+            {
+                return false;
+            }
+
+            received = received[length..];
+
+            if (size == 0)
+            {
+                return received.IsEmpty;
+            }
+
+            if (size > received.Length)
+            {
+                return false;
+            }
+
+            received = received[(int)size..];
         }
-
-        var n = await conn.Socket
-            .ReceiveAsync(recvBuf.AsMemory(bufEnd), SocketFlags.None, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (n == 0)
-        {
-            throw Execution.ThrowHelper.ChunkedResponseEndedPrematurely();
-        }
-
-        return (0, bufEnd + n);
     }
 
     private static void AppendSpanToArena(
@@ -1658,95 +1333,66 @@ internal sealed class DirectHttp11Client
         destination.Write("\""u8);
     }
 
-    private ResponseHeaders ParseResponseHeaders(
-        DirectHttp11Connection conn,
-        ReadOnlySpan<byte> headerBlock)
+    /// <summary>
+    /// Reads the head of an answer, which starts with the first received byte.
+    /// </summary>
+    private ResponseHead ReadHead(DirectHttp11Connection conn, ReadOnlySpan<byte> received)
     {
-        var firstCrLf = headerBlock.IndexOf(CrLf);
+        var state = ReadLine(received, out var length);
 
-        if (firstCrLf < 12)
+        if (state is not ReadState.Complete)
         {
-            throw Execution.ThrowHelper.MalformedStatusLine();
+            return new ResponseHead { State = state };
         }
 
-        var statusLine = headerBlock[..firstCrLf];
-
-        if (!statusLine.StartsWith("HTTP/1."u8)
-            || statusLine[8] != (byte)' ')
+        if (!TryReadStatusCode(received[..length], out var statusCode))
         {
-            throw Execution.ThrowHelper.UnsupportedResponseVersion();
+            return new ResponseHead { State = ReadState.NotPlain };
         }
 
-        var isHttp11 = statusLine[7] == (byte)'1';
-
-        if (!isHttp11 && statusLine[7] != (byte)'0')
-        {
-            throw Execution.ThrowHelper.UnsupportedResponseVersion();
-        }
-
-        // The status line has at least the twelve bytes up to the end of the status code.
-        var hundreds = statusLine[9] - '0';
-        var tens = statusLine[10] - '0';
-        var ones = statusLine[11] - '0';
-
-        if (hundreds is < 0 or > 9
-            || tens is < 0 or > 9
-            || ones is < 0 or > 9
-            || (statusLine.Length > 12 && statusLine[12] != (byte)' '))
-        {
-            throw Execution.ThrowHelper.MalformedStatusCode();
-        }
-
-        var statusCode = (hundreds * 100) + (tens * 10) + ones;
-        var keepAlive = isHttp11;
-        var canReuse = true;
-        var hasContentLength = false;
+        var position = length + 2;
+        var isPlain = true;
+        var keepAlive = true;
+        var framing = BodyFraming.None;
         long contentLength = 0;
-        var isChunked = false;
-        var mediaKind = MediaKind.None;
-        var isUtf8 = true;
-        string? charset = null;
-        string? rawContentType = null;
+        var hasContentType = false;
+        ReadOnlySpan<byte> contentType = default;
 
-        var remaining = headerBlock[(firstCrLf + 2)..];
-
-        while (!remaining.IsEmpty)
+        while (true)
         {
-            var lineEnd = remaining.IndexOf(CrLf);
-            ReadOnlySpan<byte> line;
+            var line = received[position..];
+            var nameLength = line.IndexOfAnyExcept(s_tokenBytes);
 
-            if (lineEnd < 0)
+            if (nameLength <= 0)
             {
-                line = remaining;
-                remaining = default;
-            }
-            else
-            {
-                line = remaining[..lineEnd];
-                remaining = remaining[(lineEnd + 2)..];
-            }
+                // Only the empty line that ends the head has no name.
+                state = nameLength < 0 ? ReadState.Incomplete : ReadLineBreak(line);
 
-            if (line.IsEmpty)
-            {
+                if (state is not ReadState.Complete)
+                {
+                    return new ResponseHead { State = state };
+                }
+
+                position += 2;
                 break;
             }
 
-            if (line[0] is (byte)' ' or (byte)'\t')
+            if (line[nameLength] != (byte)':')
             {
-                // A folded line can belong to a field that ends the use of the connection.
-                canReuse = false;
-                continue;
+                return new ResponseHead { State = ReadState.NotPlain };
             }
 
-            var colon = line.IndexOf((byte)':');
+            var name = line[..nameLength];
+            var value = line[(nameLength + 1)..];
+            state = ReadLine(value, out length);
 
-            if (colon <= 0)
+            if (state is not ReadState.Complete)
             {
-                continue;
+                return new ResponseHead { State = state };
             }
 
-            var name = line[..colon];
-            var value = line[(colon + 1)..];
+            position += nameLength + length + 3;
+            value = value[..length];
 
             // Most values have one space in front and none behind.
             value = value.Length > 1 && value[0] == (byte)' ' && value[1] > ' ' && value[^1] > ' '
@@ -1756,78 +1402,115 @@ internal sealed class DirectHttp11Client
             switch (name.Length)
             {
                 case 10 when IsHeaderName(name, "Connection"u8):
-                    if (ContainsIgnoreCaseAscii(value, "close"u8))
-                    {
-                        canReuse = false;
-                    }
-                    else if (!isHttp11 && ContainsIgnoreCaseAscii(value, "keep-alive"u8))
-                    {
-                        keepAlive = true;
-                    }
-
+                    keepAlive &= !ContainsIgnoreCaseAscii(value, "close"u8);
                     break;
 
-                case 10 when _useCookies
-                    && !IsInterimStatusCode(statusCode)
-                    && IsHeaderName(name, "Set-Cookie"u8):
-                    SetCookies(value);
+                case 10 when _useCookies && IsHeaderName(name, "Set-Cookie"u8):
+                    isPlain = false;
                     break;
 
                 case 10 when IsHeaderName(name, "Keep-Alive"u8):
-                    canReuse &= ApplyKeepAlive(conn, value);
+                    keepAlive &= ApplyKeepAlive(conn, value);
                     break;
 
                 case 12 when IsHeaderName(name, "Content-Type"u8):
-                    ParseContentType(
-                        value,
-                        out mediaKind,
-                        out isUtf8,
-                        out charset,
-                        out rawContentType);
+                    isPlain &= !hasContentType;
+                    hasContentType = true;
+                    contentType = value;
                     break;
 
                 case 14 when IsHeaderName(name, "Content-Length"u8):
-                    if (TryParseContentLength(value, out var parsedLength))
-                    {
-                        hasContentLength = true;
-                        contentLength = parsedLength;
-                    }
-
+                    framing = framing is BodyFraming.None
+                        && TryParseContentLength(value, out contentLength)
+                            ? BodyFraming.Length
+                            : BodyFraming.NotPlain;
                     break;
 
                 case 17 when IsHeaderName(name, "Transfer-Encoding"u8):
-                    if (ContainsIgnoreCaseAscii(value, "chunked"u8))
-                    {
-                        isChunked = true;
-                    }
-
+                    framing = framing is BodyFraming.None
+                        && Ascii.EqualsIgnoreCase(value, "chunked"u8)
+                            ? BodyFraming.Chunked
+                            : BodyFraming.NotPlain;
                     break;
             }
         }
 
-        // RFC 9112 §6.3: 204 and 304 have no body. Transfer-Encoding overrides Content-Length.
-        if (statusCode is 204 or 304)
+        var isRejected = statusCode >= 300
+            && !ContainsIgnoreCaseAscii(contentType, GraphQLMediaTypeBytes);
+        string? rawContentType = null;
+
+        if (!isRejected)
         {
-            isChunked = false;
-            hasContentLength = true;
-            contentLength = 0;
-        }
-        else if (isChunked)
-        {
-            hasContentLength = false;
-            contentLength = 0;
+            rawContentType = ReadContentType(contentType);
+            isPlain &= rawContentType is not null
+                && framing is BodyFraming.Length or BodyFraming.Chunked;
         }
 
-        return new ResponseHeaders(
-            statusCode,
-            keepAlive && canReuse,
-            hasContentLength,
-            contentLength,
-            isChunked,
-            mediaKind,
-            isUtf8,
-            charset,
-            rawContentType);
+        return new ResponseHead
+        {
+            State = isPlain ? ReadState.Complete : ReadState.NotPlain,
+            Length = position,
+            StatusCode = statusCode,
+            IsRejected = isRejected,
+            KeepAlive = keepAlive,
+            Framing = framing,
+            ContentLength = contentLength,
+            RawContentType = rawContentType
+        };
+    }
+
+    /// <summary>
+    /// Reads the status code of a status line. Returns <see langword="false"/> when the line is not
+    /// plain, which includes interim answers, redirects and answers without a body.
+    /// </summary>
+    private static bool TryReadStatusCode(ReadOnlySpan<byte> line, out int statusCode)
+    {
+        var start = "HTTP/1.1 "u8;
+        statusCode = 0;
+
+        if (!line.StartsWith(start)
+            || line.Length < StatusCodeEnd
+            || (line.Length > StatusCodeEnd && line[StatusCodeEnd] != (byte)' '))
+        {
+            return false;
+        }
+
+        foreach (var b in line[start.Length..StatusCodeEnd])
+        {
+            var digit = b - '0';
+
+            if (digit is < 0 or > 9)
+            {
+                return false;
+            }
+
+            statusCode = (statusCode * 10) + digit;
+        }
+
+        return statusCode is >= 200 and not 204 and (< 300 or >= 400);
+    }
+
+    /// <summary>
+    /// Finds the end of a line. <paramref name="length"/> is the length without the line break.
+    /// </summary>
+    private static ReadState ReadLine(ReadOnlySpan<byte> received, out int length)
+    {
+        length = received.IndexOfAny((byte)'\r', (byte)'\n', (byte)'\0');
+        return length < 0 ? ReadState.Incomplete : ReadLineBreak(received[length..]);
+    }
+
+    private static ReadState ReadLineBreak(ReadOnlySpan<byte> received)
+    {
+        if (received.Length > 1)
+        {
+            return received[0] == (byte)'\r' && received[1] == (byte)'\n'
+                ? ReadState.Complete
+                : ReadState.NotPlain;
+        }
+
+        return received.IsEmpty || received[0] == (byte)'\r'
+            ? ReadState.Incomplete
+            : ReadState.NotPlain;
     }
 
     /// <summary>
@@ -1852,11 +1535,11 @@ internal sealed class DirectHttp11Client
             var name = TrimAsciiWhiteSpace(parameter[..separator]);
             var argument = TrimAsciiWhiteSpace(parameter[(separator + 1)..]);
 
-            if (EqualsIgnoreCaseAscii(name, "max"u8))
+            if (Ascii.EqualsIgnoreCase(name, "max"u8))
             {
                 canReuse &= !argument.SequenceEqual("0"u8);
             }
-            else if (EqualsIgnoreCaseAscii(name, "timeout"u8)
+            else if (Ascii.EqualsIgnoreCase(name, "timeout"u8)
                 && int.TryParse(
                     argument,
                     NumberStyles.None,
@@ -1879,30 +1562,20 @@ internal sealed class DirectHttp11Client
         return canReuse;
     }
 
-    private void SetCookies(ReadOnlySpan<byte> value)
-    {
-        try
-        {
-            _socketsHandler.CookieContainer.SetCookies(
-                _baseAddress,
-                Encoding.Latin1.GetString(value));
-            Volatile.Write(ref _requiresHttpClient, true);
-        }
-        catch (CookieException)
-        {
-            // An invalid header is ignored.
-        }
-    }
-
     private static bool TryParseContentLength(ReadOnlySpan<byte> value, out long contentLength)
     {
         contentLength = 0;
+
+        if (value.Length is 0 or > MaxContentLengthDigits)
+        {
+            return false;
+        }
 
         foreach (var b in value)
         {
             var digit = b - '0';
 
-            if (digit is < 0 or > 9 || contentLength > (long.MaxValue - digit) / 10)
+            if (digit is < 0 or > 9)
             {
                 return false;
             }
@@ -1910,109 +1583,56 @@ internal sealed class DirectHttp11Client
             contentLength = (contentLength * 10) + digit;
         }
 
-        return !value.IsEmpty;
+        return true;
     }
 
-    private static void ParseContentType(
-        ReadOnlySpan<byte> value,
-        out MediaKind mediaKind,
-        out bool isUtf8,
-        out string? charset,
-        out string? rawContentType)
+    /// <summary>
+    /// Gets the content type as it was received, or <see langword="null"/> when it is not plain.
+    /// </summary>
+    private static string? ReadContentType(ReadOnlySpan<byte> value)
     {
         if (value.SequenceEqual(GraphQLUtf8ContentTypeBytes))
         {
-            mediaKind = MediaKind.GraphQL;
-            isUtf8 = true;
-            charset = null;
-            rawContentType = GraphQLUtf8ContentType;
-            return;
+            return GraphQLUtf8ContentType;
         }
 
         if (value.SequenceEqual(JsonUtf8ContentTypeBytes))
         {
-            mediaKind = MediaKind.Json;
-            isUtf8 = true;
-            charset = null;
-            rawContentType = JsonUtf8ContentType;
-            return;
+            return JsonUtf8ContentType;
         }
 
         if (value.SequenceEqual(GraphQLMediaTypeBytes))
         {
-            mediaKind = MediaKind.GraphQL;
-            isUtf8 = true;
-            charset = null;
-            rawContentType = ContentType.GraphQL;
-            return;
+            return ContentType.GraphQL;
         }
 
-        if (value.SequenceEqual(JsonMediaTypeBytes))
-        {
-            mediaKind = MediaKind.Json;
-            isUtf8 = true;
-            charset = null;
-            rawContentType = ContentType.Json;
-            return;
-        }
+        return value.SequenceEqual(JsonMediaTypeBytes)
+            ? ContentType.Json
+            : ReadUncommonContentType(value);
+    }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string? ReadUncommonContentType(ReadOnlySpan<byte> value)
+    {
+        var mediaType = value;
         var semicolon = value.IndexOf((byte)';');
-        var mediaSpan = semicolon < 0 ? value : TrimAsciiWhiteSpace(value[..semicolon]);
-
-        if (EqualsIgnoreCaseAscii(mediaSpan, GraphQLMediaTypeBytes))
-        {
-            mediaKind = MediaKind.GraphQL;
-        }
-        else if (EqualsIgnoreCaseAscii(mediaSpan, JsonMediaTypeBytes))
-        {
-            mediaKind = MediaKind.Json;
-        }
-        else
-        {
-            mediaKind = MediaKind.Other;
-        }
-
-        isUtf8 = true;
-        charset = null;
 
         if (semicolon >= 0)
         {
-            var parameters = value[(semicolon + 1)..];
-            var charsetIndex = IndexOfIgnoreCaseAscii(parameters, "charset="u8);
+            var parameter = value[(semicolon + 1)..].TrimStart((byte)' ');
+            mediaType = value[..semicolon];
 
-            if (charsetIndex >= 0)
+            if (!Ascii.EqualsIgnoreCase(parameter, Utf8ParameterBytes)
+                && !Ascii.EqualsIgnoreCase(parameter, QuotedUtf8ParameterBytes))
             {
-                var rest = parameters[(charsetIndex + 8)..];
-                var nextSemi = rest.IndexOf((byte)';');
-                var charsetSpan = TrimAsciiWhiteSpace(nextSemi >= 0 ? rest[..nextSemi] : rest);
-
-                if (charsetSpan.Length > 1 && charsetSpan[0] == (byte)'"' && charsetSpan[^1] == (byte)'"')
-                {
-                    charsetSpan = TrimAsciiWhiteSpace(charsetSpan[1..^1]);
-                }
-
-                if (!EqualsIgnoreCaseAscii(charsetSpan, "utf-8"u8))
-                {
-                    isUtf8 = false;
-                    charset = Encoding.ASCII.GetString(charsetSpan);
-                }
+                return null;
             }
         }
 
-        if (isUtf8 && semicolon >= 0 && mediaKind == MediaKind.GraphQL
-            && EqualsIgnoreCaseAscii(value, GraphQLUtf8ContentTypeBytes))
-        {
-            rawContentType = GraphQLUtf8ContentType;
-        }
-        else if (isUtf8 && semicolon >= 0 && mediaKind == MediaKind.Json
-            && EqualsIgnoreCaseAscii(value, JsonUtf8ContentTypeBytes))
-        {
-            rawContentType = JsonUtf8ContentType;
-        }
-        else
-        {
-            rawContentType = Encoding.Latin1.GetString(value);
-        }
+        return Ascii.EqualsIgnoreCase(mediaType, GraphQLMediaTypeBytes)
+            || Ascii.EqualsIgnoreCase(mediaType, JsonMediaTypeBytes)
+                ? Encoding.ASCII.GetString(value)
+                : null;
     }
 
     private static bool IsSupportedSocketsHandler(SocketsHttpHandler handler, Uri baseAddress)
@@ -2101,19 +1721,20 @@ internal sealed class DirectHttp11Client
         return true;
     }
 
-    private static void EnsureSuccessStatusCode(int statusCode)
+    /// <summary>
+    /// Throws the exception of <see cref="HttpResponseMessage.EnsureSuccessStatusCode"/> for the
+    /// status code and the reason phrase of <paramref name="head"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EnsureSuccessStatusCode(int statusCode, ReadOnlySpan<byte> head)
     {
-        if (statusCode is < 200 or >= 300)
+        var reason = head[StatusCodeEnd..head.IndexOf((byte)'\r')];
+        using var response = new HttpResponseMessage((HttpStatusCode)statusCode)
         {
-            throw Execution.ThrowHelper.ResponseStatusCodeNotSuccessful(statusCode);
-        }
+            ReasonPhrase = reason.IsEmpty ? "" : Encoding.Latin1.GetString(reason[1..])
+        };
+        response.EnsureSuccessStatusCode();
     }
-
-    private static bool IsInterimStatusCode(int statusCode)
-        => statusCode is >= 100 and < 200 and not 101;
-
-    private static int FindHeaderTerminator(ReadOnlySpan<byte> span)
-        => span.IndexOf(HeaderTerminator);
 
     private static ReadOnlySpan<byte> TrimAsciiWhiteSpace(ReadOnlySpan<byte> span)
     {
@@ -2134,92 +1755,70 @@ internal sealed class DirectHttp11Client
     }
 
     private static bool IsHeaderName(ReadOnlySpan<byte> name, ReadOnlySpan<byte> expected)
-        => name.SequenceEqual(expected) || EqualsIgnoreCaseAscii(name, expected);
+        => name.SequenceEqual(expected) || Ascii.EqualsIgnoreCase(name, expected);
 
-    private static bool EqualsIgnoreCaseAscii(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    private static bool ContainsIgnoreCaseAscii(
+        ReadOnlySpan<byte> haystack,
+        ReadOnlySpan<byte> needle)
     {
-        if (left.Length != right.Length)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < left.Length; i++)
-        {
-            if ((left[i] | 0x20) != (right[i] | 0x20))
-            {
-                return false;
-            }
-
-            if (left[i] != right[i] && !IsAsciiLetter(left[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool ContainsIgnoreCaseAscii(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
-        => IndexOfIgnoreCaseAscii(haystack, needle) >= 0;
-
-    private static int IndexOfIgnoreCaseAscii(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
-    {
-        if (needle.Length == 0)
-        {
-            return 0;
-        }
-
         var limit = haystack.Length - needle.Length;
 
         for (var i = 0; i <= limit; i++)
         {
-            if (EqualsIgnoreCaseAscii(haystack.Slice(i, needle.Length), needle))
+            if (Ascii.EqualsIgnoreCase(haystack.Slice(i, needle.Length), needle))
             {
-                return i;
+                return true;
             }
         }
 
-        return -1;
+        return false;
     }
 
-    private static bool IsAsciiLetter(byte b)
-        => (uint)((b | 0x20) - 'a') <= ('z' - 'a');
+    /// <summary>
+    /// The result of reading a part of an answer from the bytes that were received so far.
+    /// </summary>
+    private enum ReadState : byte
+    {
+        Incomplete,
+        Complete,
+        NotPlain
+    }
 
-    private enum MediaKind
+    private enum BodyFraming : byte
     {
         None,
-        GraphQL,
-        Json,
-        Other
+        Length,
+        Chunked,
+        NotPlain
     }
 
-    private readonly struct ResponseHeaders(
-        int statusCode,
-        bool keepAlive,
-        bool hasContentLength,
-        long contentLength,
-        bool isChunked,
-        MediaKind mediaKind,
-        bool isUtf8,
-        string? charset,
-        string? rawContentType)
+    /// <summary>
+    /// The head of an answer. The other values are only valid when <see cref="State"/> is
+    /// <see cref="ReadState.Complete"/>.
+    /// </summary>
+    private readonly struct ResponseHead
     {
-        public int StatusCode { get; } = statusCode;
+        public ReadState State { get; init; }
 
-        public bool KeepAlive { get; } = keepAlive;
+        public int Length { get; init; }
 
-        public bool HasContentLength { get; } = hasContentLength;
+        public int StatusCode { get; init; }
 
-        public long ContentLength { get; } = contentLength;
+        /// <summary>
+        /// Gets whether the call fails with the status code, whatever the body is.
+        /// </summary>
+        public bool IsRejected { get; init; }
 
-        public bool IsChunked { get; } = isChunked;
+        public bool KeepAlive { get; init; }
 
-        public MediaKind MediaKind { get; } = mediaKind;
+        public BodyFraming Framing { get; init; }
 
-        public bool IsUtf8 { get; } = isUtf8;
+        public long ContentLength { get; init; }
 
-        public string? Charset { get; } = charset;
-
-        public string? RawContentType { get; } = rawContentType;
+        /// <summary>
+        /// Gets the content type as it was received, or <see langword="null"/> when the answer is
+        /// rejected.
+        /// </summary>
+        public string? RawContentType { get; init; }
     }
 }

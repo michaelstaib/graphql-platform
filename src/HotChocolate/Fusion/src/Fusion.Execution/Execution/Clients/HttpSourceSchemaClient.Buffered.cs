@@ -41,7 +41,7 @@ public sealed partial class HttpSourceSchemaClient
             && context.HasExecutionDeadline
             && request.Variables.Length <= 1
             && !request.RequiresFileUpload
-            && (request.OperationType is OperationType.Query || !_directClient!.FollowsRedirects)
+            && request.OperationType is OperationType.Query
             ? ExecuteSingleDirectAsync(context, request, sink, cancellationToken)
             : ExecuteSingleBufferedAsync(context, request, sink, cancellationToken);
     }
@@ -57,13 +57,23 @@ public sealed partial class HttpSourceSchemaClient
         var variableValues = variables.IsDefaultOrEmpty ? VariableValues.Empty : variables[0];
         var resultShape = request.ResultShape?.Single;
 
-        var outcome = await _directClient!.TryExecuteSingleAsync(
-            request.OperationSourceText.Value,
-            variableValues,
-            _onError,
-            context.Memory,
-            resultShape,
-            cancellationToken).ConfigureAwait(false);
+        DirectHttp11Outcome outcome;
+
+        try
+        {
+            outcome = await _directClient!.TryExecuteSingleAsync(
+                request.OperationSourceText.Value,
+                variableValues,
+                _onError,
+                context.Memory,
+                resultShape,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw ThrowHelper.RequestCanceled(exception, cancellationToken);
+        }
 
         if (outcome.Handled)
         {

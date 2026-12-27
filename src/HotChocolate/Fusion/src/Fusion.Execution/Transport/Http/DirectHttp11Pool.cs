@@ -30,7 +30,7 @@ internal sealed class DirectHttp11Connection : IDisposable
 
     public Socket Socket { get; }
 
-    public byte[] RecvBuffer { get; set; } = new byte[InitialRecvBufferSize];
+    public byte[] RecvBuffer { get; private set; } = new byte[InitialRecvBufferSize];
 
     /// <summary>
     /// Gets the source that ends the drain of an answer when it is canceled.
@@ -120,16 +120,6 @@ internal sealed class DirectHttp11Connection : IDisposable
         return RecvBuffer;
     }
 
-    public void PrepareForReuse(long now)
-    {
-        if (RecvBuffer.Length > MaxRetainedRecvBufferSize)
-        {
-            RecvBuffer = new byte[MaxRetainedRecvBufferSize];
-        }
-
-        LastUsedAt = now;
-    }
-
     public void Dispose()
     {
         if (_receive.IsFaulted)
@@ -204,8 +194,12 @@ internal sealed class DirectHttp11Pool
     /// <summary>
     /// Gets a connection that has started to receive the answer of the next request.
     /// The caller must pass it to either <see cref="Return"/> or <see cref="Discard"/> once.
+    /// Returns <see langword="null"/> when the call needs a new connection and
+    /// <paramref name="requiresHttpClient"/> returns <see langword="true"/>.
     /// </summary>
-    public ValueTask<DirectHttp11Connection> AcquireAsync(CancellationToken cancellationToken)
+    public ValueTask<DirectHttp11Connection?> AcquireAsync(
+        Func<bool> requiresHttpClient,
+        CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -264,13 +258,13 @@ internal sealed class DirectHttp11Pool
             if (idle is null)
             {
                 return waiter is null
-                    ? ConnectAndTrackAsync(cancellationToken)
-                    : WaitForConnectionAsync(waiter, cancellationToken);
+                    ? ConnectAndTrackAsync(requiresHttpClient, cancellationToken)
+                    : WaitForConnectionAsync(waiter, requiresHttpClient, cancellationToken);
             }
 
             if (idle.TryStartReceive(cancellationToken))
             {
-                return new ValueTask<DirectHttp11Connection>(idle);
+                return new ValueTask<DirectHttp11Connection?>(idle);
             }
 
             Discard(idle);
@@ -280,7 +274,7 @@ internal sealed class DirectHttp11Pool
     public void Return(DirectHttp11Connection connection)
     {
         var now = Stopwatch.GetTimestamp();
-        connection.PrepareForReuse(now);
+        connection.LastUsedAt = now;
         HandOverOrStore(connection, now);
     }
 
@@ -440,8 +434,9 @@ internal sealed class DirectHttp11Pool
         }
     }
 
-    private async ValueTask<DirectHttp11Connection> WaitForConnectionAsync(
+    private async ValueTask<DirectHttp11Connection?> WaitForConnectionAsync(
         TaskCompletionSource<DirectHttp11Connection?> waiter,
+        Func<bool> requiresHttpClient,
         CancellationToken cancellationToken)
     {
         var registration = cancellationToken.Register(
@@ -470,11 +465,20 @@ internal sealed class DirectHttp11Pool
             conn.Dispose();
         }
 
-        return await ConnectAndTrackAsync(cancellationToken).ConfigureAwait(false);
+        return await ConnectAndTrackAsync(requiresHttpClient, cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    private async ValueTask<DirectHttp11Connection> ConnectAndTrackAsync(CancellationToken cancellationToken)
+    private async ValueTask<DirectHttp11Connection?> ConnectAndTrackAsync(
+        Func<bool> requiresHttpClient,
+        CancellationToken cancellationToken)
     {
+        if (requiresHttpClient())
+        {
+            ReleaseConnectionSlot();
+            return null;
+        }
+
         try
         {
             var socket = await ConnectSocketAsync(cancellationToken).ConfigureAwait(false);
@@ -569,7 +573,17 @@ internal sealed class DirectHttp11Pool
             }
         }
 
-        var resolved = await Dns.GetHostAddressesAsync(_host, cancellationToken).ConfigureAwait(false);
+        IPAddress[] resolved;
+
+        try
+        {
+            resolved = await Dns.GetHostAddressesAsync(_host, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (SocketException ex)
+        {
+            throw ThrowHelper.ConnectFailed(_host, _port, ex);
+        }
 
         if (resolved.Length == 0)
         {

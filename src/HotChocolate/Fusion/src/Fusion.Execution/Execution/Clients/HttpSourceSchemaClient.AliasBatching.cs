@@ -249,6 +249,12 @@ public sealed partial class HttpSourceSchemaClient
                 resultShape,
                 cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException exception)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            ReturnItems(items, itemCount);
+            throw ThrowHelper.RequestCanceled(exception, cancellationToken);
+        }
         catch
         {
             ReturnItems(items, itemCount);
