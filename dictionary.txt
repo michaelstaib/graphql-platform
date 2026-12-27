@@ -68,6 +68,7 @@ cacache
 cadastre
 callsite
 Carmmunity
+Carryless
 CBID
 CCPA
 chillicream
@@ -75,6 +76,7 @@ choco
 codearts
 codeartsdoer
 codebuddy
+codegenopt
 codemaker
 CODESIGN
 codestudio
@@ -152,6 +154,7 @@ fixpoint
 foos
 forgecode
 fricking
+fromkeys
 frontends
 FULLYQUALIFIEDNAMESPACE
 fuser
@@ -265,6 +268,7 @@ minidump
 Minkowski
 misaligning
 miscategorizes
+miscompilation
 Misordered
 mkfifo
 moby
@@ -334,6 +338,7 @@ partitioners
 pasteable
 pathfinding
 payg
+Pclmulqdq
 permset
 pgdn
 pgup
@@ -443,6 +448,7 @@ speedscope
 Splashback
 sqft
 srid
+Ssse
 sszzz
 Staib
 Starships
