@@ -23,6 +23,7 @@ public sealed class CostPlan
     private CostEstimate _lazyAssumedBound;
     private bool _lazyAssumedBoundComputed;
     private object? _lazyAssumedBoundGate;
+    private CostAnalysisResult? _constantResult;
 
     /// <summary>
     /// Creates a cost plan that is exact or includes upper bounds for parts that exceeded the case budget.
@@ -65,6 +66,31 @@ public sealed class CostPlan
     /// coerced variable values.
     /// </summary>
     public bool DependsOnVariables => _root?.DependsOnVariables ?? true;
+
+    /// <summary>
+    /// Gets the result for a request with one variable set, or <see langword="null"/> when this
+    /// plan's estimate depends on coerced variable values.
+    /// </summary>
+    internal CostAnalysisResult? ConstantResult
+    {
+        get
+        {
+            if (DependsOnVariables)
+            {
+                return null;
+            }
+
+            if (_constantResult is null)
+            {
+                Interlocked.CompareExchange(
+                    ref _constantResult,
+                    new CostAnalysisResult(this, [_assumedBound]),
+                    null);
+            }
+
+            return _constantResult;
+        }
+    }
 
     /// <summary>
     /// Gets whether compilation exhausted <see cref="CostSchemaIndexOptions.CaseBudget"/>.

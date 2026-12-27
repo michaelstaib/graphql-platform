@@ -190,12 +190,14 @@ internal sealed partial class FetchResultStore
             ReturnPooled(ref _reuseProducerCursors);
         }
 
+        // forget the previous lookup to unroot the result document and the plan
+        _previousLookup = null;
+        _previousLookupDocument = null;
+        ReturnPooled(ref _previousTargets);
+
         // clear the entity reuse buffers to unroot the result document and the plan;
         // drop them if a wide lookup made them grow.
-        TrimOrClearPooled(ref _reuseTargetObjects, maxCollectTargetRetainLength);
-        TrimOrClearPooled(ref _reuseMatches, maxCollectTargetRetainLength);
-        TrimOrClearPooled(ref _reuseProducerHits, maxCollectTargetRetainLength);
-        TrimOrClearPooled(ref _reuseProducerRows, maxCollectTargetRetainLength);
+        TrimOrClearPooled(ref _reuseProducerValues, maxCollectTargetRetainLength);
         TrimOrClearPooled(ref _leafRowOffsets, maxCollectTargetRetainLength);
         TrimOrClearPooled(ref _leafRowOffsetEntries, maxCollectTargetRetainLength);
         _leafRowOffsetEntryCount = 0;

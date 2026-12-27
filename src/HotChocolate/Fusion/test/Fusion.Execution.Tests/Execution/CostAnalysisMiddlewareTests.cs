@@ -3,6 +3,7 @@ using HotChocolate.CostAnalysis;
 using HotChocolate.Caching.Memory;
 using HotChocolate.Collections.Immutable;
 using HotChocolate.Execution;
+using HotChocolate.Fusion.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using HotChocolate.Fusion.Execution.Nodes;
 
@@ -247,6 +248,61 @@ public sealed class CostAnalysisMiddlewareTests : FusionTestBase
         var costPlanCache = executor.Schema.Services.GetRequiredService<Cache<CostPlan>>();
         Assert.Equal(0, operationPlanCache.Count);
         Assert.Equal(1, costPlanCache.Count);
+        Assert.Equal(0, observation.DownstreamCalls);
+    }
+
+    [Fact]
+    public async Task VariableBatch_Should_SumCostOfEverySet_When_PlanIsConstant()
+    {
+        // arrange
+        // both branches cost the same, so the plan does not depend on the variable
+        const string query =
+            """
+            query($x: Boolean!) {
+              ... @include(if: $x) {
+                a: costlyLeaf
+                b: costlyLeaf
+              }
+              ... @skip(if: $x) {
+                c: costlyLeaf
+                d: costlyLeaf
+              }
+            }
+            """;
+        var observation = new CostObservation();
+        await using var services = CreateServices(
+            options =>
+            {
+                options.MaxFieldCost = 5000;
+                options.MaxTypeCost = double.PositiveInfinity;
+            },
+            observation);
+        var executor = await services.GetRequestExecutorAsync(
+            cancellationToken: TestContext.Current.CancellationToken);
+        using var variables = JsonDocument.Parse("""[{ "x": true }, { "x": false }]""");
+        using var request = VariableBatchRequest.FromSourceText(query, variables);
+
+        // act
+        var result = await executor.ExecuteAsync(request, TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.False(observation.Result!.Plan.DependsOnVariables);
+        Assert.Equal([4000d, 4000d], observation.Result.Estimates.Select(t => t.FieldCost));
+        result.ExpectOperationResult().MatchInlineSnapshot(
+            """
+            {
+              "errors": [
+                {
+                  "message": "The maximum allowed field cost was exceeded.",
+                  "extensions": {
+                    "code": "HC0047",
+                    "fieldCost": 8000,
+                    "maxFieldCost": 5000
+                  }
+                }
+              ]
+            }
+            """);
         Assert.Equal(0, observation.DownstreamCalls);
     }
 
@@ -557,6 +613,62 @@ public sealed class CostAnalysisMiddlewareTests : FusionTestBase
     }
 
     [Fact]
+    public async Task RequestCostOptions_Should_ApplyToEachRequest_When_RequestsShareConstantPlan()
+    {
+        // arrange
+        var observation = new CostObservation();
+        await using var services = CreateServices(
+            options =>
+            {
+                options.MaxFieldCost = 5000;
+                options.MaxTypeCost = double.PositiveInfinity;
+            },
+            observation);
+        var executor = await services.GetRequestExecutorAsync(
+            cancellationToken: TestContext.Current.CancellationToken);
+        using var limitedRequest = OperationRequestBuilder.New()
+            .SetDocument("{ costlyLeaf }")
+            .SetCostOptions(new FusionRequestCostOptions(
+                maxFieldCost: 1,
+                maxTypeCost: double.PositiveInfinity,
+                enforceCostLimits: true,
+                skipAnalyzer: false,
+                maxResponseSize: null))
+            .Build();
+
+        // act
+        var result = await executor.ExecuteAsync(
+            "{ costlyLeaf }",
+            TestContext.Current.CancellationToken);
+        var analysisResult = observation.Result;
+        observation.Result = null;
+        var limitedResult = await executor.ExecuteAsync(
+            limitedRequest,
+            TestContext.Current.CancellationToken);
+
+        // assert
+        Assert.Empty(result.ExpectOperationResult().Errors);
+        limitedResult.ExpectOperationResult().MatchInlineSnapshot(
+            """
+            {
+              "errors": [
+                {
+                  "message": "The maximum allowed field cost was exceeded.",
+                  "extensions": {
+                    "code": "HC0047",
+                    "fieldCost": 2000,
+                    "maxFieldCost": 1
+                  }
+                }
+              ]
+            }
+            """);
+        Assert.Equal(2000, Assert.Single(analysisResult!.Estimates).FieldCost);
+        Assert.Same(analysisResult, observation.Result);
+        Assert.Equal([(2000d, 1d), (2000d, 1d)], observation.OperationCosts);
+    }
+
+    [Fact]
     public async Task RequestCostOptions_Should_FailFast_When_MaxResponseSizeIsSetButGatewayDisablesIt()
     {
         // arrange
@@ -773,6 +885,7 @@ public sealed class CostAnalysisMiddlewareTests : FusionTestBase
         if (observation is not null)
         {
             builder
+                .AddDiagnosticEventListener(_ => new OperationCostListener(observation))
                 .UseRequest(
                     (_, next) => context => ObserveAsync(context, next, observation),
                     before: WellKnownRequestMiddleware.CostAnalyzerMiddleware,
@@ -815,5 +928,17 @@ public sealed class CostAnalysisMiddlewareTests : FusionTestBase
         public CostAnalysisResult? Result { get; set; }
 
         public int DownstreamCalls { get; set; }
+
+        public List<(double FieldCost, double TypeCost)> OperationCosts { get; } = [];
+    }
+
+    private sealed class OperationCostListener(CostObservation observation)
+        : FusionExecutionDiagnosticEventListener
+    {
+        public override void OperationCost(
+            RequestContext context,
+            double fieldCost,
+            double typeCost)
+            => observation.OperationCosts.Add((fieldCost, typeCost));
     }
 }

@@ -25,7 +25,7 @@ public sealed partial class HttpSourceSchemaClient
         }
 
         ref readonly var variable = ref variables.ItemRef(0);
-        return new SourceSchemaResult(variable.Path, document, additionalPaths: variable.AdditionalPaths);
+        return new SourceSchemaResult(in variable, document);
     }
 
     private static bool TryCreateResult(
@@ -34,15 +34,22 @@ public sealed partial class HttpSourceSchemaClient
         SourceResultDocument document,
         [NotNullWhen(true)] out SourceSchemaResult? result)
     {
-        if (!TryGetResultPath(in request, variableIndex, out var path, out var additionalPaths))
+        var variables = request.Variables;
+
+        if (variables.IsDefaultOrEmpty)
+        {
+            result = new SourceSchemaResult(CompactPath.Root, document);
+            return true;
+        }
+
+        if ((uint)variableIndex >= (uint)variables.Length)
         {
             result = null;
             return false;
         }
 
-        result = additionalPaths.IsDefaultOrEmpty
-            ? new SourceSchemaResult(path, document)
-            : new SourceSchemaResult(path, document, additionalPaths: additionalPaths);
+        ref readonly var variable = ref variables.ItemRef(variableIndex);
+        result = new SourceSchemaResult(in variable, document);
         return true;
     }
 
@@ -206,32 +213,16 @@ public sealed partial class HttpSourceSchemaClient
         }
     }
 
-    private static bool TryGetResultPath(
-        in SourceSchemaClientRequest request,
-        int variableIndex,
-        out CompactPath path,
-        out CompactPathSegment additionalPaths)
+    private static bool IsValidVariableIndex(in SourceSchemaClientRequest request, int variableIndex)
     {
         var variables = request.Variables;
 
-        if (variables.Length == 0)
+        if (variables.IsDefaultOrEmpty)
         {
-            path = CompactPath.Root;
-            additionalPaths = default;
             return true;
         }
 
-        if ((uint)variableIndex >= (uint)variables.Length)
-        {
-            path = CompactPath.Root;
-            additionalPaths = default;
-            return false;
-        }
-
-        ref readonly var variable = ref variables.ItemRef(variableIndex);
-        path = variable.Path;
-        additionalPaths = variable.AdditionalPaths;
-        return true;
+        return (uint)variableIndex < (uint)variables.Length;
     }
 
     /// <summary>
@@ -298,7 +289,7 @@ public sealed partial class HttpSourceSchemaClient
             }
 
             ref readonly var variable = ref _variables.ItemRef(index);
-            result = new SourceSchemaResult(variable.Path, document, additionalPaths: variable.AdditionalPaths);
+            result = new SourceSchemaResult(in variable, document);
             return true;
         }
 
@@ -308,7 +299,7 @@ public sealed partial class HttpSourceSchemaClient
         public readonly SourceSchemaResult CreateErrorResult(int index)
         {
             ref readonly var variable = ref _variables.ItemRef(index);
-            return _errorResult!.WithPath(variable.Path, variable.AdditionalPaths);
+            return _errorResult!.WithPath(in variable);
         }
 
         private bool TryGetIndex(SourceResultDocument document, out int index)
@@ -347,7 +338,8 @@ public sealed partial class HttpSourceSchemaClient
 
         private void SetErrorResult(SourceResultDocument document, out SourceSchemaResult? result)
         {
-            _errorResult = new SourceSchemaResult(_variables.ItemRef(0).Path, document);
+            ref readonly var variable = ref _variables.ItemRef(0);
+            _errorResult = new SourceSchemaResult(in variable, document);
             result = null;
         }
     }
@@ -488,7 +480,7 @@ public sealed partial class HttpSourceSchemaClient
                 return;
             }
 
-            if (!TryGetResultPath(in request, _variableIndex, out _, out _))
+            if (!IsValidVariableIndex(in request, _variableIndex))
             {
                 document.Dispose();
                 throw ThrowHelper.InvalidVariableIndex(_variableIndex, request.Node.Id);

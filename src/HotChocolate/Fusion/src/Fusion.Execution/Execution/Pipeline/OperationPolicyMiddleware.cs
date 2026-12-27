@@ -14,11 +14,12 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class OperationPolicyMiddleware
+internal sealed class OperationPolicyMiddleware : RequestPipelineStep
 {
     private const string Key = "FusionOperationPolicyMiddleware";
     private const string ExpiryClaimType = "exp";
 
+    private readonly RequestPipelineStep _next;
     private readonly PolicyEvaluator _evaluator;
     private readonly IAuditProvider _auditProvider;
     private readonly FusionPolicyOptions _options;
@@ -28,6 +29,7 @@ internal sealed class OperationPolicyMiddleware
     private readonly TimeProvider _timeProvider;
 
     private OperationPolicyMiddleware(
+        RequestDelegate next,
         PolicyEvaluator evaluator,
         IAuditProvider auditProvider,
         FusionPolicyOptions options,
@@ -36,6 +38,7 @@ internal sealed class OperationPolicyMiddleware
         IInputType booleanType,
         TimeProvider timeProvider)
     {
+        _next = FromDelegate(next);
         _evaluator = evaluator;
         _auditProvider = auditProvider;
         _options = options;
@@ -45,26 +48,28 @@ internal sealed class OperationPolicyMiddleware
         _timeProvider = timeProvider;
     }
 
-    public ValueTask InvokeAsync(RequestContext context, RequestDelegate next)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var plan = context.GetOperationPlan() ?? throw ThrowHelper.OperationPolicyRequiresPlan();
 
-        return plan.Policies.IsEmpty
-            ? next(context)
-            : InvokeProtectedAsync(context, plan, next);
+        if (plan.Policies.IsEmpty)
+        {
+            return _next.InvokeAsync(context);
+        }
+
+        return InvokeProtectedAsync(context, plan);
     }
 
     private async ValueTask InvokeProtectedAsync(
         RequestContext context,
-        OperationPlan plan,
-        RequestDelegate next)
+        OperationPlan plan)
     {
         var policies = plan.Policies;
         var variableSets = context.VariableValues;
 
         if (variableSets.IsDefaultOrEmpty)
         {
-            await next(context).ConfigureAwait(false);
+            await _next.InvokeAsync(context).ConfigureAwait(false);
             return;
         }
 
@@ -191,7 +196,7 @@ internal sealed class OperationPolicyMiddleware
             context.SetPolicyEvaluationResults(ImmutableCollectionsMarshal.AsImmutableArray(policyResults));
         }
 
-        await next(context).ConfigureAwait(false);
+        await _next.InvokeAsync(context).ConfigureAwait(false);
 
         if (expiry is { } end
             && subscriptionScope is not null
@@ -297,6 +302,7 @@ internal sealed class OperationPolicyMiddleware
                 var booleanType = GetBooleanType(schema);
                 var timeProvider = fc.SchemaServices.GetService<TimeProvider>() ?? TimeProvider.System;
                 var middleware = new OperationPolicyMiddleware(
+                    next,
                     new PolicyEvaluator(options, diagnosticEvents),
                     auditProvider,
                     options,
@@ -304,7 +310,7 @@ internal sealed class OperationPolicyMiddleware
                     diagnosticEvents,
                     booleanType,
                     timeProvider);
-                return requestContext => middleware.InvokeAsync(requestContext, next);
+                return middleware.Delegate;
             },
             Key);
 

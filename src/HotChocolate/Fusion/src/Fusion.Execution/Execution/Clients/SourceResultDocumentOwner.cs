@@ -25,6 +25,8 @@ public sealed class SourceResultDocumentOwner : IDisposable
         _references = references;
     }
 
+    internal SourceResultDocument Document => _document;
+
     /// <summary>
     /// Releases one reference to the document and frees the document with the last reference.
     /// </summary>

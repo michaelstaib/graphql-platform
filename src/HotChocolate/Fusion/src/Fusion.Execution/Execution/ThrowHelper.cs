@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text.Json;
 using HotChocolate.Execution;
 #if !NITRO
@@ -193,6 +194,74 @@ internal static class ThrowHelper
     public static InvalidOperationException DeliveryPathSelectionSetMissing(string segmentName)
         => new($"Selection path segment '{segmentName}' has no selection set.");
 
+    public static HttpRequestException UnexpectedReceiveOnNewConnection(string host, int port)
+        => new(string.Format(
+            FusionExecutionResources.DirectHttp11Pool_UnexpectedReceiveOnNewConnection,
+            host,
+            port));
+
+    public static HttpRequestException ConnectFailed(
+        string host,
+        int port,
+        Exception? innerException)
+    {
+        if (innerException is not SocketException socketException)
+        {
+            return new HttpRequestException(
+                string.Format(FusionExecutionResources.DirectHttp11Pool_ConnectFailed, host, port),
+                innerException);
+        }
+
+        // HttpClient reports the same errors.
+        return new HttpRequestException(
+            socketException.SocketErrorCode is SocketError.HostNotFound or SocketError.TryAgain
+                ? HttpRequestError.NameResolutionError
+                : HttpRequestError.ConnectionError,
+            string.Format(
+                FusionExecutionResources.DirectHttp11Pool_ConnectFailed_SocketError,
+                socketException.Message,
+                host,
+                port),
+            socketException);
+    }
+
+    public static HttpRequestException NoAddressResolved(string host)
+        => new(string.Format(
+            FusionExecutionResources.DirectHttp11Pool_NoAddressResolved,
+            host));
+
+    public static HttpRequestException SocketFailed(Exception exception)
+        => new(exception.Message, exception);
+
+    public static HttpRequestException SocketFailed(SocketError error)
+        => SocketFailed(new SocketException((int)error));
+
+    public static TaskCanceledException RequestCanceled(
+        OperationCanceledException exception,
+        CancellationToken cancellationToken)
+        => new(new OperationCanceledException().Message, exception, cancellationToken);
+
+    public static NotSupportedException HeaderCaptureNotSupported()
+        => new();
+
+    public static ArgumentOutOfRangeException ErrorHandlingModeOutOfRange(string paramName)
+        => new(paramName);
+
+    public static HttpRequestException ResponseHeadersEndedPrematurely()
+        => new(
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ResponseHeadersEndedPrematurely);
+
+    public static HttpRequestException ResponseEndedPrematurely()
+        => new(
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ResponseEndedPrematurely);
+
+    public static HttpRequestException ChunkedResponseEndedPrematurely()
+        => new(
+            HttpRequestError.ResponseEnded,
+            FusionExecutionResources.DirectHttp11Client_ChunkedResponseEndedPrematurely);
+
     public static InvalidOperationException OperationPlanTaskCompletedWithoutResult()
         => new("The operation plan task completed without a result.");
 
@@ -250,6 +319,17 @@ internal static class ThrowHelper
             sourcePath,
             actualCount,
             expectedCount));
+
+    public static ArgumentException ResultsEmpty(string paramName)
+        => new(FusionExecutionResources.FetchResultStore_ResultsEmpty, paramName);
+
+    public static NotImplementedException SegmentKindNotSupported(SelectionPathSegmentKind kind)
+        => new(string.Format(
+            FusionExecutionResources.FetchResultStore_SegmentKindNotSupported,
+            kind));
+
+    public static InvalidOperationException SelectionSetMissing()
+        => new(FusionExecutionResources.ValueCompletion_SelectionSetMissing);
 
     public static GraphQLException VariableNotFound(
         string variableName) =>

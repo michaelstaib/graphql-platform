@@ -1,7 +1,12 @@
 using eShop.Gateway;
 using eShop.Gateway.BenchmarkDiagnostics;
 
+#if SLIM_HOST
+var builder = WebApplication.CreateSlimBuilder(args);
+builder.Logging.ClearProviders();
+#else
 var builder = WebApplication.CreateBuilder(args);
+#endif
 
 if (Environment.GetEnvironmentVariable("BENCH_DIAGNOSTIC_RUN") == "1")
 {

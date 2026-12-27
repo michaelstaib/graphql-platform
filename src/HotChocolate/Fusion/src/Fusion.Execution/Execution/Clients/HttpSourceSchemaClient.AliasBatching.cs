@@ -13,6 +13,8 @@ namespace HotChocolate.Fusion.Execution.Clients;
 
 public sealed partial class HttpSourceSchemaClient
 {
+    private static readonly List<Utf8VariableDefinitionNode> s_emptySharedVariables = [];
+
     private static ReadOnlySpan<byte> ErrorsProperty => "errors"u8;
 
     /// <summary>
@@ -26,8 +28,7 @@ public sealed partial class HttpSourceSchemaClient
     {
         var requests = ImmutableArray.Create(request);
         var items = new AliasBatchItem[request.Variables.Length];
-        var sharedVariables = new List<Utf8VariableDefinitionNode>();
-        var itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+        var itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
         await foreach (var result in ExecuteAliasBatchStreamAsync(
             context, requests, items, itemCount, sharedVariables, cancellationToken)
@@ -47,8 +48,7 @@ public sealed partial class HttpSourceSchemaClient
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var items = new AliasBatchItem[CountVariableSets(requests)];
-        var sharedVariables = new List<Utf8VariableDefinitionNode>();
-        var itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+        var itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
         // A batch that merges fewer than two items gains nothing from the alias protocol, so
         // every request stays on the protocol the source schema natively supports.
@@ -100,21 +100,41 @@ public sealed partial class HttpSourceSchemaClient
     {
         var itemBufferLength = request.Variables.Length;
         var items = ArrayPool<AliasBatchItem>.Shared.Rent(itemBufferLength);
-        GraphQLHttpRequest httpRequest;
+        AliasBatchedRequestBody body;
         int itemCount;
 
         try
         {
             var requests = new ReadOnlySpan<SourceSchemaClientRequest>(in request);
-            var sharedVariables = new List<Utf8VariableDefinitionNode>();
-            itemCount = CollectItems(requests, items, sharedVariables);
-            httpRequest = CreateAliasBatchHttpRequest(context, requests, items, itemCount, sharedVariables);
+            itemCount = CollectItems(requests, items, out var sharedVariables);
+            body = CreateAliasBatchBody(context, requests, items, itemCount, sharedVariables);
         }
         catch
         {
             ReturnItems(items, itemBufferLength);
             throw;
         }
+
+        if (_canUseDirectTransport && context.HasExecutionDeadline)
+        {
+            return SendAliasBatchDirectAsync(
+                context,
+                request.Node,
+                request.SchemaName,
+                request.OperationType,
+                body,
+                request.ResultShape?.AliasBatch,
+                items,
+                itemCount,
+                sink,
+                cancellationToken);
+        }
+
+        var httpRequest = CreateAliasBatchHttpRequest(
+            context,
+            request.Node,
+            request.OperationType,
+            body);
 
         return SendAliasBatchAsync(
             context,
@@ -140,13 +160,12 @@ public sealed partial class HttpSourceSchemaClient
     {
         var itemBufferLength = CountVariableSets(requests);
         var items = ArrayPool<AliasBatchItem>.Shared.Rent(itemBufferLength);
-        GraphQLHttpRequest httpRequest;
+        AliasBatchedRequestBody body;
         int itemCount;
 
         try
         {
-            var sharedVariables = new List<Utf8VariableDefinitionNode>();
-            itemCount = CollectItems(requests.AsSpan(), items, sharedVariables);
+            itemCount = CollectItems(requests.AsSpan(), items, out var sharedVariables);
 
             // A batch with too few items or with a request that cannot join it is executed on the
             // streaming path, which sends those requests on their own.
@@ -159,7 +178,7 @@ public sealed partial class HttpSourceSchemaClient
                     cancellationToken);
             }
 
-            httpRequest = CreateAliasBatchHttpRequest(
+            body = CreateAliasBatchBody(
                 context,
                 requests.AsSpan(),
                 items,
@@ -173,17 +192,118 @@ public sealed partial class HttpSourceSchemaClient
         }
 
         ref readonly var firstRequest = ref requests.ItemRef(0);
+        var resultShape = GetAliasBatchResultShape(requests.AsSpan(), items.AsSpan(0, itemCount));
+
+        if (_canUseDirectTransport && context.HasExecutionDeadline)
+        {
+            return SendAliasBatchDirectAsync(
+                context,
+                firstRequest.Node,
+                firstRequest.SchemaName,
+                firstRequest.OperationType,
+                body,
+                resultShape,
+                items,
+                itemCount,
+                sink,
+                cancellationToken);
+        }
+
+        var httpRequest = CreateAliasBatchHttpRequest(
+            context,
+            firstRequest.Node,
+            firstRequest.OperationType,
+            body);
 
         return SendAliasBatchAsync(
             context,
             firstRequest.Node,
             firstRequest.SchemaName,
             httpRequest,
-            GetAliasBatchResultShape(requests.AsSpan(), items.AsSpan(0, itemCount)),
+            resultShape,
             items,
             itemCount,
             sink,
             cancellationToken);
+    }
+
+    private async ValueTask SendAliasBatchDirectAsync(
+        OperationPlanContext context,
+        ExecutionNode node,
+        string schemaName,
+        OperationType operationType,
+        AliasBatchedRequestBody body,
+        SourceResultShape? resultShape,
+        AliasBatchItem[] items,
+        int itemCount,
+        ISourceSchemaResultSink sink,
+        CancellationToken cancellationToken)
+    {
+        DirectHttp11Outcome outcome;
+
+        try
+        {
+            outcome = await _directClient!.TryExecuteBatchBodyAsync(
+                body,
+                context.Memory,
+                resultShape,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            ReturnItems(items, itemCount);
+            throw ThrowHelper.RequestCanceled(exception, cancellationToken);
+        }
+        catch
+        {
+            ReturnItems(items, itemCount);
+            throw;
+        }
+
+        if (!outcome.Handled)
+        {
+            GraphQLHttpRequest httpRequest;
+
+            try
+            {
+                httpRequest = CreateAliasBatchHttpRequest(context, node, operationType, body);
+            }
+            catch
+            {
+                ReturnItems(items, itemCount);
+                throw;
+            }
+
+            await SendAliasBatchAsync(
+                context,
+                node,
+                schemaName,
+                httpRequest,
+                resultShape,
+                items,
+                itemCount,
+                sink,
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            context.TrackTransport(node, _configuration.BaseAddress, outcome.RawContentType);
+            DeliverAliasBatch(
+                context,
+                node,
+                schemaName,
+                outcome.Document!,
+                items,
+                itemCount,
+                sink);
+        }
+        finally
+        {
+            ReturnItems(items, itemCount);
+        }
     }
 
     /// <summary>
@@ -201,40 +321,105 @@ public sealed partial class HttpSourceSchemaClient
         ISourceSchemaResultSink sink,
         CancellationToken cancellationToken)
     {
-        var results = ArrayPool<SourceSchemaResult>.Shared.Rent(itemCount);
-        var resultCount = 0;
-        var delivered = 0;
+        var requestToSend = httpRequest;
+
+        // Only the telemetry reads the HTTP request after it was sent.
+        if (!context.CollectTelemetry)
+        {
+            httpRequest = null!;
+        }
 
         try
         {
             GraphQLHttpResponse? httpResponse = null;
+            SourceResultDocument document;
 
             try
             {
-                httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-                context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
+                httpResponse = await _client
+                    .SendAsync(requestToSend, cancellationToken)
+                    .ConfigureAwait(false);
+                context.TrackTransport(node, httpRequest?.Uri, httpResponse.RawContentType);
 
-                var document = await httpResponse
+                document = await httpResponse
                     .ReadAsResultAsync(context.Memory, resultShape, cancellationToken)
                     .ConfigureAwait(false);
-
-                try
-                {
-                    SplitResponse(document, items.AsSpan(0, itemCount), results, schemaName);
-                    resultCount = itemCount;
-                }
-                catch
-                {
-                    document.Dispose();
-                    throw;
-                }
             }
             finally
             {
                 httpResponse?.Dispose();
             }
 
-            var onSourceSchemaResult = _configuration.OnSourceSchemaResult;
+            DeliverAliasBatch(context, node, schemaName, document, items, itemCount, sink);
+        }
+        finally
+        {
+            ReturnItems(items, itemCount);
+        }
+    }
+
+    /// <summary>
+    /// Hands the result of every item in <paramref name="document"/> to <paramref name="sink"/> in
+    /// item order and releases the results that the sink did not receive.
+    /// </summary>
+    private void DeliverAliasBatch(
+        OperationPlanContext context,
+        ExecutionNode node,
+        string schemaName,
+        SourceResultDocument document,
+        AliasBatchItem[] items,
+        int itemCount,
+        ISourceSchemaResultSink sink)
+    {
+        var onSourceSchemaResult = _configuration.OnSourceSchemaResult;
+
+        if (onSourceSchemaResult is null && sink.AcceptsAliasBatches)
+        {
+            var mergeItems = ArrayPool<AliasBatchMergeItem>.Shared.Rent(itemCount);
+            var handedOff = false;
+
+            try
+            {
+                if (AliasBatchResponseSplitter.TrySplitNoErrors(
+                        document,
+                        items.AsSpan(0, itemCount),
+                        mergeItems)
+                    && sink.TryOnAliasBatchNoErrors(
+                        document,
+                        items.AsSpan(0, itemCount),
+                        mergeItems,
+                        itemCount))
+                {
+                    handedOff = true;
+                    return;
+                }
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    mergeItems.AsSpan(0, itemCount).Clear();
+                    ArrayPool<AliasBatchMergeItem>.Shared.Return(mergeItems);
+                }
+            }
+        }
+
+        var results = ArrayPool<SourceSchemaResult>.Shared.Rent(itemCount);
+        var resultCount = 0;
+        var delivered = 0;
+
+        try
+        {
+            try
+            {
+                SplitResponse(document, items.AsSpan(0, itemCount), results, schemaName);
+                resultCount = itemCount;
+            }
+            catch
+            {
+                document.Dispose();
+                throw;
+            }
 
             while (delivered < resultCount)
             {
@@ -243,7 +428,11 @@ public sealed partial class HttpSourceSchemaClient
 
                 // A result whose callback throws was not handed out, so it stays in the
                 // undelivered range.
-                onSourceSchemaResult?.Invoke(context, node, result);
+                if (onSourceSchemaResult is not null)
+                {
+                    result.ResolvePath();
+                    onSourceSchemaResult(context, node, result);
+                }
 
                 // The sink frees the result it receives, so the result leaves the undelivered
                 // range before it is handed out.
@@ -266,7 +455,6 @@ public sealed partial class HttpSourceSchemaClient
 
             results.AsSpan(0, itemCount).Clear();
             ArrayPool<SourceSchemaResult>.Shared.Return(results);
-            ReturnItems(items, itemCount);
         }
     }
 
@@ -307,13 +495,15 @@ public sealed partial class HttpSourceSchemaClient
             itemCount,
             sharedVariables);
 
+        // Only the telemetry reads the HTTP request after it was sent.
+        var trackedRequest = context.CollectTelemetry ? httpRequest : null;
         GraphQLHttpResponse? httpResponse = null;
         var results = new SourceSchemaResult[itemCount];
 
         try
         {
             httpResponse = await _client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-            context.TrackTransport(node, httpRequest.Uri, httpResponse.RawContentType);
+            context.TrackTransport(node, trackedRequest?.Uri, httpResponse.RawContentType);
 
             var document = await httpResponse
                 .ReadAsResultAsync(
@@ -345,7 +535,13 @@ public sealed partial class HttpSourceSchemaClient
             while (pending < itemCount)
             {
                 var result = results[pending];
-                onSourceSchemaResult?.Invoke(context, node, result);
+
+                if (onSourceSchemaResult is not null)
+                {
+                    result.ResolvePath();
+                    onSourceSchemaResult(context, node, result);
+                }
+
                 var requestIndex = items[pending].RequestIndex;
 
                 // The caller frees the result it receives, so the result leaves the pending range
@@ -367,18 +563,17 @@ public sealed partial class HttpSourceSchemaClient
     }
 
     /// <summary>
-    /// Creates the batched request that merges the items into one aliased operation.
+    /// Creates the batched request body that merges the items into one aliased operation.
     /// </summary>
-    private GraphQLHttpRequest CreateAliasBatchHttpRequest(
+    private AliasBatchedRequestBody CreateAliasBatchBody(
         OperationPlanContext context,
         ReadOnlySpan<SourceSchemaClientRequest> requests,
         AliasBatchItem[] items,
         int itemCount,
         List<Utf8VariableDefinitionNode> sharedVariables)
     {
-        ref readonly var request = ref requests[0];
         var operation = context.OperationPlan.Operation;
-        var body = new AliasBatchedRequestBody(
+        return new AliasBatchedRequestBody(
             items,
             itemCount,
             sharedVariables,
@@ -387,16 +582,40 @@ public sealed partial class HttpSourceSchemaClient
             ComputeCompositionHash(requests, items, itemCount),
             _onError,
             _aliasBatchQueryCache);
+    }
 
+    private GraphQLHttpRequest CreateAliasBatchHttpRequest(
+        OperationPlanContext context,
+        ExecutionNode node,
+        OperationType operationType,
+        AliasBatchedRequestBody body)
+    {
         var httpRequest = new GraphQLHttpRequest(body, _configuration.BaseAddress)
         {
             AcceptHeaderValue = _configuration.BatchingAcceptHeaderValue,
-            OperationKind = GetOperationKindHint(request.OperationType),
+            OperationKind = GetOperationKindHint(operationType),
             HasDeadline = context.HasExecutionDeadline
         };
 
-        SourceSchemaCallbackHelper.ConfigureCallbacks(httpRequest, context, request.Node, _configuration);
+        SourceSchemaCallbackHelper.ConfigureCallbacks(
+            httpRequest,
+            context,
+            node,
+            _configuration,
+            _client);
         return httpRequest;
+    }
+
+    private GraphQLHttpRequest CreateAliasBatchHttpRequest(
+        OperationPlanContext context,
+        ReadOnlySpan<SourceSchemaClientRequest> requests,
+        AliasBatchItem[] items,
+        int itemCount,
+        List<Utf8VariableDefinitionNode> sharedVariables)
+    {
+        ref readonly var request = ref requests[0];
+        var body = CreateAliasBatchBody(context, requests, items, itemCount, sharedVariables);
+        return CreateAliasBatchHttpRequest(context, request.Node, request.OperationType, body);
     }
 
     /// <summary>
@@ -461,11 +680,10 @@ public sealed partial class HttpSourceSchemaClient
                 {
                     var variables = items[i].Variables;
                     results[i] = new SourceSchemaResult(
-                        variables.Path,
+                        in variables,
                         document,
                         documentOwner: documentOwner,
-                        errors: errors,
-                        additionalPaths: variables.AdditionalPaths);
+                        errors: errors);
                 }
 
                 return;
@@ -520,9 +738,10 @@ public sealed partial class HttpSourceSchemaClient
     private static int CollectItems(
         ReadOnlySpan<SourceSchemaClientRequest> requests,
         AliasBatchItem[] items,
-        List<Utf8VariableDefinitionNode> sharedVariables)
+        out List<Utf8VariableDefinitionNode> sharedVariables)
     {
         var itemCount = 0;
+        List<Utf8VariableDefinitionNode>? collectedShared = null;
 
         for (var requestIndex = 0; requestIndex < requests.Length; requestIndex++)
         {
@@ -535,7 +754,8 @@ public sealed partial class HttpSourceSchemaClient
 
             if (!request.ForwardedVariables.IsEmpty)
             {
-                CollectSharedVariables(request.ForwardedVariables, operation, sharedVariables);
+                collectedShared ??= [];
+                CollectSharedVariables(request.ForwardedVariables, operation, collectedShared);
             }
 
             var lookupTypeName = request.LookupTypeName!;
@@ -554,9 +774,14 @@ public sealed partial class HttpSourceSchemaClient
             }
         }
 
-        if (sharedVariables.Count > 0)
+        if (collectedShared is { Count: > 0 })
         {
-            DemoteConflictingVariables(requests, sharedVariables);
+            DemoteConflictingVariables(requests, collectedShared);
+            sharedVariables = collectedShared;
+        }
+        else
+        {
+            sharedVariables = s_emptySharedVariables;
         }
 
         return itemCount;

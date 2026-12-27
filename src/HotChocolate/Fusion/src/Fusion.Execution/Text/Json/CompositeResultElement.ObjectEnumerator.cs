@@ -37,7 +37,7 @@ public readonly partial struct CompositeResultElement
                     return default;
                 }
 
-                return new CompositeResultProperty(new CompositeResultElement(_document, _cursor + 1));
+                return new CompositeResultProperty(new CompositeResultElement(_document, _cursor));
             }
         }
 
@@ -114,7 +114,7 @@ public readonly partial struct CompositeResultElement
                 return false;
             }
 
-            var next = _cursor += 2;
+            var next = _cursor + 1;
             if (next < _end)
             {
                 _cursor = next;

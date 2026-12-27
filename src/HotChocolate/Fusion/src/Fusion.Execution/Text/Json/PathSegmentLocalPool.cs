@@ -34,9 +34,9 @@ internal sealed class PathSegmentLocalPool : IDisposable
         _freeLength = Math.Max(BatchSize, _capacity);
         _ownedLength = _capacity + BatchSize;
         _shared = shared;
-        _free = ArrayPool<int[]?>.Shared.Rent(_freeLength);
+        _free = [];
         _freeCount = 0;
-        _owned = ArrayPool<int[]?>.Shared.Rent(_ownedLength);
+        _owned = [];
         _ownedCount = 0;
     }
 
@@ -145,6 +145,12 @@ internal sealed class PathSegmentLocalPool : IDisposable
     {
         Debug.Assert(_freeCount == 0);
 
+        if (_owned.Length == 0)
+        {
+            _free = ArrayPool<int[]?>.Shared.Rent(_freeLength);
+            _owned = ArrayPool<int[]?>.Shared.Rent(_ownedLength);
+        }
+
         EnsureCapacity(ref _free, _freeCount, BatchSize);
         EnsureCapacity(ref _owned, _ownedCount, _ownedCount + BatchSize);
 
@@ -182,8 +188,11 @@ internal sealed class PathSegmentLocalPool : IDisposable
             _shared.Return(_owned.AsSpan(0, _ownedCount));
         }
 
-        ArrayPool<int[]?>.Shared.Return(_free, clearArray: true);
-        ArrayPool<int[]?>.Shared.Return(_owned, clearArray: true);
+        if (_owned.Length > 0)
+        {
+            ArrayPool<int[]?>.Shared.Return(_free, clearArray: true);
+            ArrayPool<int[]?>.Shared.Return(_owned, clearArray: true);
+        }
 
         _free = [];
         _freeCount = 0;

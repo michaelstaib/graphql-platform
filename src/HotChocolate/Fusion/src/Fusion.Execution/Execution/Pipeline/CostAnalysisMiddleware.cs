@@ -9,26 +9,29 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class CostAnalysisMiddleware
+internal sealed class CostAnalysisMiddleware : RequestPipelineStep
 {
+    private readonly RequestPipelineStep _next;
     private readonly CostSchemaIndex _schemaIndex;
     private readonly Cache<CostPlan> _cache;
     private readonly FusionCostOptions _options;
     private readonly IFusionExecutionDiagnosticEvents _diagnosticEvents;
 
     private CostAnalysisMiddleware(
+        RequestDelegate next,
         CostSchemaIndex schemaIndex,
         Cache<CostPlan> cache,
         FusionCostOptions options,
         IFusionExecutionDiagnosticEvents diagnosticEvents)
     {
+        _next = FromDelegate(next);
         _schemaIndex = schemaIndex;
         _cache = cache;
         _options = options;
         _diagnosticEvents = diagnosticEvents;
     }
 
-    public ValueTask InvokeAsync(RequestContext context, RequestDelegate next)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var requestOptions = context.TryGetCostOptions();
         var effectiveOptions = requestOptions is null
@@ -38,7 +41,7 @@ internal sealed class CostAnalysisMiddleware
 
         if (mode == CostAnalysisMode.Skip)
         {
-            return next(context);
+            return _next.InvokeAsync(context);
         }
 
         // A request can override the response-size limit only if the gateway enables the analysis.
@@ -81,20 +84,31 @@ internal sealed class CostAnalysisMiddleware
                 _cache.TryAdd(operationId, plan);
             }
 
-            var builder = ImmutableArray.CreateBuilder<CostEstimate>(context.VariableValues.Length);
-            var adapter = new CostVariableValuesAdapter();
+            var analysisResult = context.VariableValues.Length == 1 ? plan.ConstantResult : null;
 
-            foreach (var variableValues in context.VariableValues)
+            if (analysisResult is not null)
             {
-                adapter.SetValues(variableValues);
-                var estimate = plan.Evaluate(adapter);
-                builder.Add(estimate);
+                var estimate = analysisResult.Estimates[0];
                 _diagnosticEvents.OperationCost(context, estimate.FieldCost, estimate.TypeCost);
             }
+            else
+            {
+                var builder = ImmutableArray.CreateBuilder<CostEstimate>(
+                    context.VariableValues.Length);
+                var adapter = new CostVariableValuesAdapter();
 
-            estimates = builder.MoveToImmutable();
+                foreach (var variableValues in context.VariableValues)
+                {
+                    adapter.SetValues(variableValues);
+                    var estimate = plan.Evaluate(adapter);
+                    builder.Add(estimate);
+                    _diagnosticEvents.OperationCost(context, estimate.FieldCost, estimate.TypeCost);
+                }
 
-            var analysisResult = new CostAnalysisResult(plan, estimates);
+                analysisResult = new CostAnalysisResult(plan, builder.MoveToImmutable());
+            }
+
+            estimates = analysisResult.Estimates;
             context.Features.Set(analysisResult);
 
             if ((mode & CostAnalysisMode.Enforce) == CostAnalysisMode.Enforce)
@@ -134,14 +148,12 @@ internal sealed class CostAnalysisMiddleware
 
         if ((mode & CostAnalysisMode.Execute) == CostAnalysisMode.Execute)
         {
-            var execution = next(context);
-
             if ((mode & CostAnalysisMode.Report) == CostAnalysisMode.Report)
             {
-                return AwaitAndReportAsync(context, execution, estimates);
+                return AwaitAndReportAsync(context, _next.InvokeAsync(context), estimates);
             }
 
-            return execution;
+            return _next.InvokeAsync(context);
         }
 
         if ((mode & CostAnalysisMode.Report) == CostAnalysisMode.Report)
@@ -326,8 +338,13 @@ internal sealed class CostAnalysisMiddleware
                 var options = fc.SchemaServices.GetRequiredService<FusionCostOptions>();
                 var diagnosticEvents =
                     fc.SchemaServices.GetRequiredService<IFusionExecutionDiagnosticEvents>();
-                var middleware = new CostAnalysisMiddleware(schemaIndex, cache, options, diagnosticEvents);
-                return context => middleware.InvokeAsync(context, next);
+                var middleware = new CostAnalysisMiddleware(
+                    next,
+                    schemaIndex,
+                    cache,
+                    options,
+                    diagnosticEvents);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.CostAnalyzerMiddleware);
 }

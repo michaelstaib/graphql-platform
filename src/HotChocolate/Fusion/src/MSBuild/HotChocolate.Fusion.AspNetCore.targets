@@ -2,6 +2,8 @@
   <!--HotChocolateFusionStaticPgo: enable|disable-->
   <ItemGroup Condition="'$(PublishAot)' == 'true' AND '$(HotChocolateFusionStaticPgo)' != 'disable'">
     <MibcFile Include="$(MSBuildThisFileDirectory)HotChocolate.Fusion.AspNetCore.mibc" />
+    <!--Workaround for https://github.com/dotnet/runtime/issues/137063, a miscompilation that needs a static profile.-->
+    <IlcArg Include="--codegenopt:JitObjectStackAllocationConditionalEscape=0" />
   </ItemGroup>
 
   <!--HotChocolateFusionCodeOrder: enable|disable-->

@@ -467,7 +467,10 @@ internal sealed class ValueCompletion
 
         static void Visit(CompositeResultElement current, bool isPublic)
         {
-            if (!isPublic || current.IsNullOrInvalidated || current.IsNullMarker)
+            if (!isPublic
+                || current.IsNullOrInvalidated
+                || current.IsNullMarker
+                || current.IsSourceValue)
             {
                 return;
             }
@@ -514,7 +517,7 @@ internal sealed class ValueCompletion
         CompositeResultElement current,
         PolicyEvaluationResult policyResult)
     {
-        if (current.IsNullOrInvalidated || current.IsNullMarker)
+        if (current.IsNullOrInvalidated || current.IsNullMarker || current.IsSourceValue)
         {
             return true;
         }
@@ -1229,6 +1232,21 @@ internal sealed class ValueCompletion
 
         if (target.ValueKind is JsonValueKind.Undefined)
         {
+            if (errorTrie is null
+                && elementTypeKind is TypeKind.Object
+                && (resultSelectionSet is null || !resultSelectionSet.HasSubtreeCompletionFeatures))
+            {
+                return TryCompleteNewObjectListCore(
+                    in source,
+                    ref _store.Result.GetRowReference(target.Cursor),
+                    target.Cursor,
+                    selection,
+                    (IObjectTypeDefinition)selection.NamedType,
+                    isNonNull,
+                    depth,
+                    _store.Result.EnsureSourceRegistered(source._parent));
+            }
+
             targetEnumerator = target.InitializeArrayValue(source.GetArrayLength());
         }
         else if (target.IsNullOrInvalidated && errorTrie is null or { Count: 0 })
@@ -1363,6 +1381,508 @@ TryCompleteList_MoveNext:
         }
 
         return !propagateItemNull || TryCompleteNullContainer(target);
+    }
+
+    /// <summary>
+    /// Completes a list of objects into the undefined slot at <paramref name="targetCursor"/>,
+    /// whose row is <paramref name="targetRow"/>.
+    /// </summary>
+    private bool TryCompleteNewObjectList(
+        in SourceResultElementSnapshot source,
+        ref byte targetRow,
+        CompositeResultDocument.Cursor targetCursor,
+        Selection selection,
+        IObjectTypeDefinition objectType,
+        bool isNonNull,
+        int depth,
+        int sourceDocumentId)
+    {
+        AssertDepthAllowed(ref depth);
+        return TryCompleteNewObjectListCore(
+            in source,
+            ref targetRow,
+            targetCursor,
+            selection,
+            objectType,
+            isNonNull,
+            depth,
+            sourceDocumentId);
+    }
+
+    [SkipLocalsInit]
+    private bool TryCompleteNewObjectListCore(
+        in SourceResultElementSnapshot source,
+        ref byte targetRow,
+        CompositeResultDocument.Cursor targetCursor,
+        Selection selection,
+        IObjectTypeDefinition objectType,
+        bool isNonNull,
+        int depth,
+        int sourceDocumentId)
+    {
+        var result = _store.Result;
+        var target = new CompositeResultElement(result, targetCursor);
+        var length = source.GetArrayLength();
+        ref var blockStart = ref result.InitializeNewArrayBlock(
+            ref targetRow,
+            targetCursor,
+            length,
+            out var startCursor);
+        var listObjectSelectionSet = selection.GetSelectionSet(objectType)
+            ?? throw ThrowHelper.SelectionSetMissing();
+        var parent = source._parent;
+        var shape = parent.Shape;
+        var chunkIndex = source._cursor.Chunk;
+        var rows = parent.GetChunkRows(chunkIndex);
+        var nextRow = source._cursor.Row + 1;
+        var propagateItemNull = false;
+        var cachedShapeNode = SourceResultShape.NoNode;
+        Selection?[]? cachedSelections = null;
+        var elementCursor = startCursor;
+
+        for (var i = 0; i < length; i++)
+        {
+            if ((uint)nextRow >= (uint)rows.Length)
+            {
+                // The next element lies in a later chunk.
+                var next = SourceResultDocument.Cursor.From(chunkIndex, 0) + nextRow;
+                chunkIndex = next.Chunk;
+                rows = parent.GetChunkRows(chunkIndex);
+                nextRow = next.Row;
+            }
+
+            var rowIndex = nextRow;
+            ref readonly var row = ref rows[rowIndex];
+            nextRow += row.NumberOfRows;
+
+            // The rows of a contiguous block have consecutive cursor values.
+            elementCursor = Unsafe.IsNullRef(ref blockStart)
+                ? elementCursor + 1
+                : new CompositeResultDocument.Cursor(elementCursor.Value + 1);
+            var targetElement = new CompositeResultElement(result, elementCursor);
+            var tokenType = row.TokenType;
+
+            if (tokenType is JsonTokenType.Null or JsonTokenType.None)
+            {
+                if (isNonNull)
+                {
+                    var error = ErrorHelper.NonNullViolation(
+                        targetElement.CompactPath.ToPath(targetElement.Operation));
+                    _store.AddError(_errorHandler.Handle(error));
+
+                    if (_propagateNullValues && !selection.IsLeaf)
+                    {
+                        return TryCompleteNullContainer(target);
+                    }
+
+                    propagateItemNull |= _propagateNullValues;
+                }
+
+                targetElement.SetNullValue();
+                continue;
+            }
+
+            var cursor = SourceResultDocument.Cursor.From(chunkIndex, rowIndex);
+            var elementSnapshot = new SourceResultElementSnapshot(parent, cursor, row);
+            Selection?[]? elementSelections = null;
+
+            if (shape is not null && tokenType is JsonTokenType.StartObject)
+            {
+                // The element ends one row before the next element.
+                var endRow = nextRow - 1;
+                var node = (uint)endRow < (uint)rows.Length
+                    ? rows[endRow].ShapeNode
+                    : parent.GetObjectShapeNode(cursor, row);
+
+                if (node >= 0)
+                {
+                    if (node != cachedShapeNode)
+                    {
+                        cachedShapeNode = node;
+                        cachedSelections = shape.GetSelections(node, listObjectSelectionSet);
+                    }
+
+                    elementSelections = cachedSelections;
+                }
+            }
+
+            ref var elementRow = ref Unsafe.IsNullRef(ref blockStart)
+                ? ref result.GetRowReference(elementCursor)
+                : ref CompositeResultDocument.MetaDb.GetBlockRow(ref blockStart, i + 1);
+
+            if (!TryCompleteNewObjectValue(
+                in elementSnapshot,
+                ref elementRow,
+                elementCursor,
+                depth,
+                listObjectSelectionSet,
+                elementSelections,
+                sourceDocumentId))
+            {
+                if (isNonNull)
+                {
+                    return TryCompleteNullContainer(target);
+                }
+
+                targetElement.SetNullValue();
+            }
+        }
+
+        return !propagateItemNull || TryCompleteNullContainer(target);
+    }
+
+    /// <summary>
+    /// Completes an object into the undefined slot at <paramref name="targetCursor"/>, whose row
+    /// is <paramref name="targetRow"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryCompleteNewObjectValue(
+        in SourceResultElementSnapshot source,
+        ref byte targetRow,
+        CompositeResultDocument.Cursor targetCursor,
+        int depth,
+        SelectionSet objectSelectionSet,
+        Selection?[]? propertySelections,
+        int sourceDocumentId)
+    {
+        AssertDepthAllowed(ref depth);
+        return TryCompleteNewObjectValueCore(
+            in source,
+            ref targetRow,
+            targetCursor,
+            depth,
+            objectSelectionSet,
+            propertySelections,
+            sourceDocumentId);
+    }
+
+    [SkipLocalsInit]
+    private bool TryCompleteNewObjectValueCore(
+        in SourceResultElementSnapshot source,
+        ref byte targetRow,
+        CompositeResultDocument.Cursor targetCursor,
+        int depth,
+        SelectionSet objectSelectionSet,
+        Selection?[]? propertySelections,
+        int sourceDocumentId)
+    {
+        var result = _store.Result;
+        var target = new CompositeResultElement(result, targetCursor);
+        ref var blockStart = ref result.InitializeNewObjectBlock(
+            ref targetRow,
+            targetCursor,
+            objectSelectionSet,
+            out var startCursor,
+            out var numberOfRows);
+
+        // The loop below writes into a contiguous block and reads one source value for every
+        // entry of the shape, so it needs a source object with exactly that many properties.
+        if (propertySelections is null
+            || numberOfRows == 1
+            || Unsafe.IsNullRef(ref blockStart)
+            || source.TokenType is not JsonTokenType.StartObject
+            || source._row.SizeOrLength != propertySelections.Length)
+        {
+            return TryCompleteNewObjectValueFallback(
+                in source,
+                target,
+                new CompositeObjectContext(result, startCursor, objectSelectionSet, numberOfRows),
+                depth,
+                propertySelections,
+                sourceDocumentId);
+        }
+
+        var parent = source._parent;
+        var chunkIndex = source._cursor.Chunk;
+        var rows = parent.GetChunkRows(chunkIndex);
+        var nextRow = source._cursor.Row + 2;
+        var selectionSetId = objectSelectionSet.Id;
+        var startCursorValue = startCursor.Value;
+
+        // The shape has one entry per source property, including unselected properties.
+        // Each value spans NumberOfRows (one for a scalar), followed by the next name row.
+        foreach (var selection in propertySelections)
+        {
+            if ((uint)nextRow >= (uint)rows.Length)
+            {
+                // The next value lies in a later chunk.
+                var next = SourceResultDocument.Cursor.From(chunkIndex, 0) + nextRow;
+                chunkIndex = next.Chunk;
+                rows = parent.GetChunkRows(chunkIndex);
+                nextRow = next.Row;
+            }
+
+            var rowIndex = nextRow;
+            ref readonly var row = ref rows[rowIndex];
+            nextRow += row.NumberOfRows + 1;
+
+            if (selection is null)
+            {
+                continue;
+            }
+
+            var rowOffset = selection.Id - selectionSetId;
+            var tokenType = row.TokenType;
+
+            if (tokenType is >= JsonTokenType.String and <= JsonTokenType.False
+                && (tokenType is not JsonTokenType.String || !selection.IsEnumValue))
+            {
+                Debug.Assert((ElementTokenType)tokenType == tokenType.ToElementTokenType());
+                CompositeResultDocument.MetaDb.WriteNewObjectScalarLeaf(
+                    ref blockStart,
+                    rowOffset,
+                    (ElementTokenType)tokenType,
+                    row.Location,
+                    row.SizeOrLength,
+                    sourceDocumentId);
+                continue;
+            }
+
+            var cursor = SourceResultDocument.Cursor.From(chunkIndex, rowIndex);
+            var propertyValueSnapshot = new SourceResultElementSnapshot(parent, cursor, row);
+            var targetProperty = new CompositeResultElement(
+                result,
+                new CompositeResultDocument.Cursor(startCursorValue + rowOffset));
+
+            if (tokenType is JsonTokenType.String)
+            {
+                CompleteEnumValue(
+                    propertyValueSnapshot,
+                    targetProperty,
+                    Unsafe.As<FusionEnumTypeDefinition>(selection.NamedType));
+                continue;
+            }
+
+            if (tokenType is JsonTokenType.StartObject
+                && selection.UnwrappedKind is TypeKind.Object)
+            {
+                var namedType = selection.NamedType;
+                var childObjectType = Unsafe.As<ITypeDefinition, IObjectTypeDefinition>(ref namedType);
+                var childSelectionSet = selection.GetSelectionSet(childObjectType)
+                    ?? throw ThrowHelper.SelectionSetMissing();
+
+                // The child ends two rows before the value of the next property.
+                var endRow = nextRow - 2;
+                var node = (uint)endRow < (uint)rows.Length
+                    ? rows[endRow].ShapeNode
+                    : parent.GetObjectShapeNode(cursor, row);
+                var childSelections = node < 0
+                    ? null
+                    : parent.Shape!.GetSelections(node, childSelectionSet);
+
+                if (!TryCompleteNewObjectValue(
+                    in propertyValueSnapshot,
+                    ref CompositeResultDocument.MetaDb.GetBlockRow(ref blockStart, rowOffset),
+                    targetProperty.Cursor,
+                    depth,
+                    childSelectionSet,
+                    childSelections,
+                    sourceDocumentId))
+                {
+                    return TryCompleteNullContainer(target);
+                }
+
+                continue;
+            }
+
+            if (tokenType is JsonTokenType.StartArray
+                && selection.UnwrappedKind is TypeKind.List)
+            {
+                if (selection.ListElementKind is TypeKind.Object)
+                {
+                    var namedType = selection.NamedType;
+
+                    if (!TryCompleteNewObjectList(
+                        in propertyValueSnapshot,
+                        ref CompositeResultDocument.MetaDb.GetBlockRow(ref blockStart, rowOffset),
+                        targetProperty.Cursor,
+                        selection,
+                        Unsafe.As<ITypeDefinition, IObjectTypeDefinition>(ref namedType),
+                        selection.IsNonNullListElement,
+                        depth,
+                        sourceDocumentId))
+                    {
+                        return TryCompleteNullContainer(target);
+                    }
+
+                    continue;
+                }
+
+                if (!TryCompleteList(
+                    propertyValueSnapshot,
+                    targetProperty,
+                    errorTrie: null,
+                    selection,
+                    selection.ListElementType!,
+                    selection.ListElementKind,
+                    selection.IsNonNullListElement,
+                    depth,
+                    resultSelectionSet: null))
+                {
+                    return TryCompleteNullContainer(target);
+                }
+
+                continue;
+            }
+
+            if (!TryCompleteValue(
+                propertyValueSnapshot,
+                targetProperty,
+                errorTrie: null,
+                selection,
+                depth,
+                resultSelectionSet: null))
+            {
+                return TryCompleteNullContainer(target);
+            }
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryCompleteNewObjectValueFallback(
+        in SourceResultElementSnapshot source,
+        CompositeResultElement target,
+        CompositeObjectContext objectContext,
+        int depth,
+        Selection?[]? propertySelections,
+        int sourceDocumentId)
+    {
+        var properties = source.EnumeratePropertySnapshots();
+        var fallbackPropertyIndex = 0;
+
+        while (properties.MoveNext())
+        {
+            CompositeResultElement targetProperty;
+            Selection? selection;
+
+            if (propertySelections is not null && objectContext.HasSelectionProperties)
+            {
+                selection = propertySelections[fallbackPropertyIndex++];
+
+                if (selection is null)
+                {
+                    continue;
+                }
+
+                targetProperty = objectContext.GetProperty(selection);
+            }
+            else if (!objectContext.TryGetProperty(properties.Name, out targetProperty, out selection))
+            {
+                continue;
+            }
+
+            var propertyValueSnapshot = properties.Value;
+            var propertyValueKind = propertyValueSnapshot.ValueKind;
+
+            if (propertyValueKind.IsScalarValue())
+            {
+                if (propertyValueKind is JsonValueKind.String && selection.IsEnumValue)
+                {
+                    CompleteEnumValue(
+                        propertyValueSnapshot,
+                        targetProperty,
+                        Unsafe.As<FusionEnumTypeDefinition>(selection.NamedType));
+                    continue;
+                }
+
+                targetProperty.SetLeafValue(propertyValueSnapshot);
+                continue;
+            }
+
+            if (propertyValueKind is JsonValueKind.Object
+                && selection.UnwrappedKind is TypeKind.Object)
+            {
+                var namedType = selection.NamedType;
+                var childObjectType = Unsafe.As<ITypeDefinition, IObjectTypeDefinition>(ref namedType);
+
+                if (propertySelections is not null)
+                {
+                    var childSelectionSet = selection.GetSelectionSet(childObjectType)
+                        ?? throw ThrowHelper.SelectionSetMissing();
+
+                    if (!TryCompleteNewObjectValue(
+                        in propertyValueSnapshot,
+                        ref _store.Result.GetRowReference(targetProperty.Cursor),
+                        targetProperty.Cursor,
+                        depth,
+                        childSelectionSet,
+                        propertyValueSnapshot.GetPropertySelections(childSelectionSet),
+                        sourceDocumentId))
+                    {
+                        return TryCompleteNullContainer(target);
+                    }
+                }
+                else if (!TryCompleteObjectValue(
+                    propertyValueSnapshot,
+                    targetProperty,
+                    errorTrie: null,
+                    selection,
+                    childObjectType,
+                    depth,
+                    resultSelectionSet: null,
+                    preparedSelectionSet: null))
+                {
+                    return TryCompleteNullContainer(target);
+                }
+
+                continue;
+            }
+
+            if (propertyValueKind is JsonValueKind.Array
+                && selection.UnwrappedKind is TypeKind.List)
+            {
+                if (propertySelections is not null && selection.ListElementKind is TypeKind.Object)
+                {
+                    var namedType = selection.NamedType;
+
+                    if (!TryCompleteNewObjectList(
+                        in propertyValueSnapshot,
+                        ref _store.Result.GetRowReference(targetProperty.Cursor),
+                        targetProperty.Cursor,
+                        selection,
+                        Unsafe.As<ITypeDefinition, IObjectTypeDefinition>(ref namedType),
+                        selection.IsNonNullListElement,
+                        depth,
+                        sourceDocumentId))
+                    {
+                        return TryCompleteNullContainer(target);
+                    }
+
+                    continue;
+                }
+
+                if (!TryCompleteList(
+                    propertyValueSnapshot,
+                    targetProperty,
+                    errorTrie: null,
+                    selection,
+                    selection.ListElementType!,
+                    selection.ListElementKind,
+                    selection.IsNonNullListElement,
+                    depth,
+                    resultSelectionSet: null))
+                {
+                    return TryCompleteNullContainer(target);
+                }
+
+                continue;
+            }
+
+            if (!TryCompleteValue(
+                propertyValueSnapshot,
+                targetProperty,
+                errorTrie: null,
+                selection,
+                depth,
+                resultSelectionSet: null))
+            {
+                return TryCompleteNullContainer(target);
+            }
+        }
+
+        return true;
     }
 
     private static bool TryCompleteNullContainer(CompositeResultElement target)
@@ -1612,6 +2132,12 @@ TryCompleteList_MoveNext:
             return true;
         }
 
+        if (errorTrie is null
+            && resultSelectionSet is { HasSubtreeCompletionFeatures: false })
+        {
+            resultSelectionSet = null;
+        }
+
         // if the property value is yet undefined we need to initialize it
         // with the current selection set.
         if (!target.TryGetObjectContext(out var objectContext))
@@ -1620,7 +2146,28 @@ TryCompleteList_MoveNext:
                 ?? parentSelection.GetSelectionSet(objectType)
                 ?? throw new InvalidOperationException(
                     "Cannot initialize a result object without a selection set.");
+
+            if (errorTrie is null && resultSelectionSet is null)
+            {
+                return TryCompleteNewObjectValueCore(
+                    in source,
+                    ref _store.Result.GetRowReference(target.Cursor),
+                    target.Cursor,
+                    depth,
+                    objectSelectionSet,
+                    source.GetPropertySelections(objectSelectionSet),
+                    _store.Result.EnsureSourceRegistered(source._parent));
+            }
+
             target.InitializeObjectValue(objectSelectionSet, out objectContext);
+        }
+        else if (objectContext.SelectionSet is { Type.Kind: TypeKind.Interface }
+            && objectType is IObjectTypeDefinition)
+        {
+            // The object is still interface-typed from an @interfaceObject stand-in, and the
+            // source has its concrete type.
+            _store.Result.UpgradeObject(target, parentSelection.GetSelectionSet(objectType)!);
+            objectContext = target.GetObjectContext();
         }
 
         if (resultSelectionSet is { HasSourceResponseNameMappings: true })

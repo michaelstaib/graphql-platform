@@ -938,6 +938,54 @@ public sealed class DeniedSelectionFinalizationTests : PolicyExecutionTestBase
             """);
     }
 
+    [Fact]
+    public async Task Complete_Should_ReportDenialOnce_When_ListValuedScalarPrecedesTheObject()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the fourth chunk of the source document.
+        const string schema =
+            """
+            type Query {
+              padding: JSON
+              product: Product
+            }
+
+            type Product {
+              tags: JSON
+              details: Details
+            }
+
+            type Details {
+              id: ID!
+              secret: String @authenticated
+            }
+
+            scalar JSON
+            """;
+        var data =
+            $$"""
+            {
+              "padding": {{CreateJsonListSpanningChunks(3)}},
+              "product": { "tags": ["a"], "details": { "id": "1", "secret": "s" } }
+            }
+            """;
+        var executor = await CreateExecutorAsync(
+            schema,
+            new PolicyTestClient(data),
+            new InMemoryPolicyRecorder(),
+            configure: builder => builder.ModifyPolicyOptions(
+                options => options.DenyHandling = DenyHandling.Error));
+
+        // act
+        await using var result = await executor.ExecuteAsync(
+            CreateRequest("{ padding product { tags details { id secret } } }").Build(),
+            TestContext.Current.CancellationToken);
+
+        // assert
+        var error = Assert.Single(result.ExpectOperationResult().Errors);
+        Assert.Equal("product.details.secret", error.Path!.Print());
+    }
+
     private static Task<IRequestExecutor> CreateErrorExecutorAsync(
         Action<InMemoryPolicyBuilder>? policies = null)
         => CreateExecutorAsync(

@@ -31,7 +31,7 @@ public sealed partial class CompositeResultDocument
             // Rent the first chunk now to avoid branching on first append. The document always
             // starts at chunk 0 (Size1K) and ramps up as it grows.
             var chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(0));
-            chunks[0] = arena.Rent(chunkBytes);
+            chunks[0] = arena.RentDetached(chunkBytes);
             log.ChunkAllocated(2, 0);
 
             return new MetaDb
@@ -119,63 +119,11 @@ public sealed partial class CompositeResultDocument
                 | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
                 | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
 
-            // ints 2..3 must be zero (int 4 is written directly below)
-            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 8), 0, 8);
-
-            // int 4: PropertyName token
-            Unsafe.WriteUnaligned(
-                ref Unsafe.Add(ref row, 16),
-                DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
+            // ints 2..4 must be zero (TokenType.None = 0, SourceDocumentId = 0)
+            Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row, 8), 0, 12);
 
             _next = cursor + 1;
             return cursor;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal Cursor AppendEmptyPropertyWithNullValue(int parentRow, int selectionId, ElementFlags flags)
-        {
-            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
-            Debug.Assert(selectionId is >= 0 and <= DbRow.OperationReferenceIdMask);
-            Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
-
-            var next = _next;
-            var byteOffset = next.ByteOffset;
-            var chunks = _chunks;
-
-            // Fast path: both rows fit in the current chunk.
-            if (byteOffset + (DbRow.Size * 2) <= _chunkBytes
-                && (uint)next.Chunk < (uint)chunks.Length
-                && chunks[next.Chunk] is { Buffer: { } buffer } segment)
-            {
-                ref var dest = ref MemoryMarshal.GetArrayDataReference(buffer);
-                ref var row0 = ref Unsafe.Add(ref dest, segment.Offset + byteOffset);
-
-                // Row 0: PropertyName
-                Unsafe.WriteUnaligned(ref row0, parentRow);
-                Unsafe.WriteUnaligned(
-                    ref Unsafe.Add(ref row0, 4),
-                    selectionId
-                    | ((int)OperationReferenceType.Selection << DbRow.OperationReferenceTypeShift)
-                    | (((int)flags & DbRow.FlagsMask) << DbRow.FlagsShift));
-                Unsafe.InitBlockUnaligned(ref Unsafe.Add(ref row0, 8), 0, 8);
-                // int 4: PropertyName token
-                Unsafe.WriteUnaligned(
-                    ref Unsafe.Add(ref row0, 16),
-                    DbRow.PackSourceAndType(ElementTokenType.PropertyName, 0));
-
-                // Row 1: None value with parent = cursor value of Row 0 (= next.Value)
-                ref var row1 = ref Unsafe.Add(ref row0, DbRow.Size);
-                Unsafe.WriteUnaligned(ref row1, next.Value);
-                Vector128<byte>.Zero.StoreUnsafe(ref Unsafe.Add(ref row1, 4));
-
-                _next = next + 2;
-                return next;
-            }
-
-            // Slow path: crosses chunk boundary or chunk not yet rented
-            var propCursor = AppendEmptyProperty(parentRow, selectionId, flags);
-            AppendNull(propCursor.Value);
-            return propCursor;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -183,7 +131,7 @@ public sealed partial class CompositeResultDocument
         {
             Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
             Debug.Assert(selectionSetId is >= 0 and <= DbRow.OperationReferenceIdMask);
-            Debug.Assert(propertyCount is >= 0 and <= 0x0FFFFFFF); // room for (count*2)+1 in 29 bits
+            Debug.Assert(propertyCount is >= 0 and <= 0x1FFFFFFE); // room for count+1 in 29 bits
             Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
 
             var (chunk, byteOffset, cursor) = ReserveRow();
@@ -204,10 +152,10 @@ public sealed partial class CompositeResultDocument
             // int 2: sizeOrLength = property count
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, 8), propertyCount);
 
-            // int 3: numberOfRows = (count * 2) + 1   (1 property = 2 rows: name + value)
+            // int 3: numberOfRows = count + 1 (1 row per property)
             Unsafe.WriteUnaligned(
                 ref Unsafe.Add(ref row, 12),
-                ((propertyCount * 2) + 1) & 0x1FFFFFFF);
+                (propertyCount + 1) & 0x1FFFFFFF);
 
             // int 4: StartObject token (sourceDocumentId = 0)
             Unsafe.WriteUnaligned(
@@ -334,14 +282,191 @@ public sealed partial class CompositeResultDocument
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Cursor AppendArrayBlock(int parentRow, int length)
+        {
+            ref var blockStart = ref TryAppendArrayBlock(parentRow, length, out var startCursor);
+
+            return Unsafe.IsNullRef(ref blockStart)
+                ? AppendArrayBlockSpanning(parentRow, length)
+                : startCursor;
+        }
+
         /// <summary>
-        /// Appends a pre-built object row block (StartObject, one PropertyName and value row per
-        /// selection, EndObject) and stamps the per-instance parent pointers: the StartObject
-        /// row points at the caller's parent, each PropertyName row at the StartObject row, and
-        /// each value row at its PropertyName row. <paramref name="excludedRowOffsets"/> lists
-        /// the block-relative offsets of the property rows to mark
-        /// <see cref="ElementFlags.IsExcluded"/>, in ascending order; the flag is stamped while
-        /// the parent pointers are written. Returns the cursor of the StartObject row.
+        /// Appends an array row block when the current chunk has room for the block and one more
+        /// row, and returns a reference to its first row. Otherwise appends nothing and returns a
+        /// null reference.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref byte TryAppendArrayBlock(int parentRow, int length, out Cursor startCursor)
+        {
+            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(length >= 0);
+
+            var next = _next;
+            var byteOffset = next.ByteOffset;
+            var totalRows = length + 2;
+            var bytesNeeded = (long)totalRows * DbRow.Size;
+            var chunks = _chunks;
+
+            // With room for one more row the next cursor stays in this chunk.
+            if (bytesNeeded + DbRow.Size <= _chunkBytes - byteOffset
+                && (uint)next.Chunk < (uint)chunks.Length
+                && chunks[next.Chunk] is { Buffer: { } buffer } segment)
+            {
+                Debug.Assert(_chunkBytes == 1 << (10 + (int)Cursor.ChunkSizeFor(next.Chunk)));
+
+                ref var blockStart = ref Unsafe.Add(
+                    ref MemoryMarshal.GetArrayDataReference(buffer),
+                    segment.Offset + byteOffset);
+                ref var dst = ref blockStart;
+
+                var arrayCursor = next.Value;
+                var zero = Vector128<byte>.Zero;
+
+                // StartArray row
+                Unsafe.WriteUnaligned(ref dst, parentRow);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 4), 0);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), length);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 12), (length + 1) & 0x1FFFFFFF);
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref dst, 16),
+                    DbRow.PackSourceAndType(ElementTokenType.StartArray, 0));
+
+                // Element rows (unset slots with parent pointing to StartArray)
+                ref var slot = ref Unsafe.Add(ref dst, DbRow.Size);
+                ref var slotEnd = ref Unsafe.Add(ref slot, length * DbRow.Size);
+
+                for (; Unsafe.IsAddressLessThan(ref slot, ref slotEnd); slot = ref Unsafe.Add(ref slot, DbRow.Size))
+                {
+                    Unsafe.WriteUnaligned(ref slot, arrayCursor);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref slot, 4), zero);
+                }
+
+                // EndArray row
+                Unsafe.WriteUnaligned(ref slot, zero);
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref slot, 16),
+                    DbRow.PackSourceAndType(ElementTokenType.EndArray, 0));
+
+                _next = new Cursor(arrayCursor + totalRows);
+                startCursor = next;
+                return ref blockStart;
+            }
+
+            startCursor = default;
+            return ref Unsafe.NullRef<byte>();
+        }
+
+        /// <summary>
+        /// Appends an array row block across as many chunks as it needs.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal Cursor AppendArrayBlockSpanning(int parentRow, int length)
+        {
+            var cursor = AppendStartArray(parentRow, length, ElementFlags.None);
+            AppendNullRange(cursor.Value, length);
+            AppendEndArray();
+            return cursor;
+        }
+
+        /// <summary>
+        /// Appends a pre-built object row block with no excluded properties in a single pass,
+        /// stamping the per-instance parent pointers as each row is written.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Cursor AppendObjectBlock(
+            ReadOnlySpan<byte> template,
+            int parentRow,
+            int selectionCount)
+        {
+            ref var blockStart = ref TryAppendObjectBlock(
+                template,
+                parentRow,
+                selectionCount,
+                out var startCursor);
+
+            return Unsafe.IsNullRef(ref blockStart)
+                ? AppendObjectBlockSpanning(template, parentRow, excludedRowOffsets: [])
+                : startCursor;
+        }
+
+        /// <summary>
+        /// Appends a pre-built object row block with no excluded properties when the current chunk
+        /// has room for the block and one more row, and returns a reference to its first row.
+        /// Otherwise appends nothing and returns a null reference.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ref byte TryAppendObjectBlock(
+            ReadOnlySpan<byte> template,
+            int parentRow,
+            int selectionCount,
+            out Cursor startCursor)
+        {
+            Debug.Assert(parentRow is >= 0 and <= 0x1FFFFFFF);
+            Debug.Assert(template.Length == (selectionCount + 2) * DbRow.Size);
+
+            var next = _next;
+            var byteOffset = next.ByteOffset;
+            var chunks = _chunks;
+
+            // With room for one more row the next cursor stays in this chunk.
+            if (byteOffset + template.Length + DbRow.Size <= _chunkBytes
+                && (uint)next.Chunk < (uint)chunks.Length
+                && chunks[next.Chunk] is { Buffer: { } buffer } segment)
+            {
+                Debug.Assert(_chunkBytes == 1 << (10 + (int)Cursor.ChunkSizeFor(next.Chunk)));
+
+                ref var blockStart = ref Unsafe.Add(
+                    ref MemoryMarshal.GetArrayDataReference(buffer),
+                    segment.Offset + byteOffset);
+                ref var dst = ref blockStart;
+                ref var src = ref MemoryMarshal.GetReference(template);
+
+                // StartObject row: parent is caller's parent, remaining 16 bytes come from template.
+                Unsafe.WriteUnaligned(ref dst, parentRow);
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref dst, 4),
+                    Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref src, 4)));
+
+                var startValue = next.Value;
+                dst = ref Unsafe.Add(ref dst, DbRow.Size);
+                src = ref Unsafe.Add(ref src, DbRow.Size);
+                ref var dstEnd = ref Unsafe.Add(ref dst, selectionCount * DbRow.Size);
+
+                while (Unsafe.IsAddressLessThan(ref dst, ref dstEnd))
+                {
+                    Unsafe.WriteUnaligned(ref dst, startValue);
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.Add(ref dst, 4),
+                        Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref src, 4)));
+
+                    dst = ref Unsafe.Add(ref dst, DbRow.Size);
+                    src = ref Unsafe.Add(ref src, DbRow.Size);
+                }
+
+                // EndObject row
+                Unsafe.WriteUnaligned(ref dst, Vector128<byte>.Zero);
+                Unsafe.WriteUnaligned(
+                    ref Unsafe.Add(ref dst, 16),
+                    DbRow.PackSourceAndType(ElementTokenType.EndObject, 0));
+
+                _next = new Cursor(startValue + selectionCount + 2);
+                startCursor = next;
+                return ref blockStart;
+            }
+
+            startCursor = default;
+            return ref Unsafe.NullRef<byte>();
+        }
+
+        /// <summary>
+        /// Appends a pre-built object row block (StartObject, one property row per selection,
+        /// EndObject) and stamps the per-instance parent pointers: the StartObject row points at
+        /// the caller's parent and every property row points at the StartObject row.
+        /// <paramref name="excludedRowOffsets"/> lists the block-relative offsets of the property
+        /// rows to mark <see cref="ElementFlags.IsExcluded"/>, in ascending order; the flag is
+        /// stamped while the parent pointers are written. Returns the cursor of the StartObject row.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Cursor AppendObjectBlock(
@@ -357,16 +482,11 @@ public sealed partial class CompositeResultDocument
             var byteOffset = next.ByteOffset;
             var chunks = _chunks;
 
-            // Fast path: the whole block fits into the current chunk, so the packed cursor
-            // value advances by plain integer increments and no chunk carry can occur while
-            // stamping the parent pointers.
+            // Fast path: the whole block fits into the current chunk.
             if (byteOffset + template.Length <= _chunkBytes
                 && (uint)next.Chunk < (uint)chunks.Length
                 && chunks[next.Chunk] is { Buffer: { } buffer } segment)
             {
-                // The capacity guard above is only meaningful together with the rented-buffer
-                // check: after a cursor carry into an unrented chunk, _chunkBytes still holds
-                // the previous chunk's capacity and only ReserveRow refreshes it.
                 Debug.Assert(_chunkBytes == 1 << (10 + (int)Cursor.ChunkSizeFor(next.Chunk)));
 
                 ref var dest = ref Unsafe.Add(
@@ -385,50 +505,58 @@ public sealed partial class CompositeResultDocument
                 var rowCount = template.Length / DbRow.Size;
                 var startValue = next.Value;
 
-                // Excluded offsets are ascending and always odd (property rows), so the loop
-                // visits every one of them; a sentinel merge stamps the flag into the int right
-                // next to the parent pointer that was just written.
-                var excludedIndex = 0;
-                var nextExcluded = excludedRowOffsets.IsEmpty ? int.MaxValue : excludedRowOffsets[0];
-
-                for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset += 2)
+                if (excludedRowOffsets.IsEmpty)
                 {
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
-                        startValue);
-                    Unsafe.WriteUnaligned(
-                        ref Unsafe.Add(ref dest, (rowOffset + 1) * DbRow.Size),
-                        startValue + rowOffset);
+                    ref var propDest = ref Unsafe.Add(ref dest, DbRow.Size);
 
-                    if (rowOffset == nextExcluded)
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset++)
                     {
-                        ref var flagsRef = ref Unsafe.Add(
-                            ref dest,
-                            (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
-                        Unsafe.WriteUnaligned(
-                            ref flagsRef,
-                            Unsafe.ReadUnaligned<int>(ref flagsRef)
-                                | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
-                        excludedIndex++;
-                        nextExcluded = excludedIndex < excludedRowOffsets.Length ? excludedRowOffsets[excludedIndex] : int.MaxValue;
+                        Unsafe.WriteUnaligned(ref propDest, startValue);
+                        propDest = ref Unsafe.Add(ref propDest, DbRow.Size);
                     }
                 }
+                else
+                {
+                    // Excluded offsets are ascending and name property rows, so the loop visits
+                    // every one of them; a sentinel merge stamps the flag into the int right next
+                    // to the parent pointer that was just written.
+                    var excludedIndex = 0;
+                    var nextExcluded = excludedRowOffsets[0];
 
-                Debug.Assert(excludedIndex == excludedRowOffsets.Length);
+                    for (var rowOffset = 1; rowOffset < rowCount - 1; rowOffset++)
+                    {
+                        Unsafe.WriteUnaligned(
+                            ref Unsafe.Add(ref dest, rowOffset * DbRow.Size),
+                            startValue);
 
-                _next = next + rowCount;
+                        if (rowOffset == nextExcluded)
+                        {
+                            ref var flagsRef = ref Unsafe.Add(
+                                ref dest,
+                                (rowOffset * DbRow.Size) + DbRow.SelectionAndFlagsOffset);
+                            Unsafe.WriteUnaligned(
+                                ref flagsRef,
+                                Unsafe.ReadUnaligned<int>(ref flagsRef)
+                                    | ((int)ElementFlags.IsExcluded << DbRow.FlagsShift));
+                            excludedIndex++;
+                            nextExcluded = excludedIndex < excludedRowOffsets.Length
+                                ? excludedRowOffsets[excludedIndex]
+                                : int.MaxValue;
+                        }
+                    }
+
+                    Debug.Assert(excludedIndex == excludedRowOffsets.Length);
+                }
+
+                _next = byteOffset + template.Length + DbRow.Size <= _chunkBytes
+                    ? new Cursor(startValue + rowCount)
+                    : next + rowCount;
                 return next;
             }
 
             return AppendObjectBlockSpanning(template, parentRow, excludedRowOffsets);
         }
 
-        // Applies a block that does not fit into the current chunk, copying whole-row segments
-        // and rolling chunks through ReserveRow exactly like the per-row appenders. Parent
-        // pointers cannot be stamped with plain integer adds across a chunk carry, so each
-        // segment stamps with its own base cursor value; the only cross-segment reference is a
-        // value row whose PropertyName row closed the previous segment, which is stamped from
-        // that segment's last cursor value.
         private Cursor AppendObjectBlockSpanning(
             ReadOnlySpan<byte> template,
             int parentRow,
@@ -437,15 +565,8 @@ public sealed partial class CompositeResultDocument
             var totalRows = template.Length / DbRow.Size;
             var startObjectCursor = default(Cursor);
             var startObjectValue = 0;
-            var previousRowValue = 0;
             var rowIndex = 0;
 
-            // The excluded offsets are block-relative, ascending, and always odd (property
-            // rows), so the segment walks visit them in order and a single sentinel cursor
-            // spans all segments. A property row that is the last row of a segment is stamped
-            // by that segment's walk; the value row opening the next segment is even and never
-            // matches. The StartObject and EndObject rows are skipped below, and no excluded
-            // offset can name them: the largest property offset is totalRows - 3.
             var excludedIndex = 0;
             var nextExcluded = excludedRowOffsets.IsEmpty ? int.MaxValue : excludedRowOffsets[0];
 
@@ -455,7 +576,6 @@ public sealed partial class CompositeResultDocument
                 var segmentRows = Math.Min(
                     (_chunkBytes - byteOffset) / DbRow.Size,
                     totalRows - rowIndex);
-                var segmentBase = cursor.Value;
 
                 ref var dest = ref Unsafe.Add(
                     ref MemoryMarshal.GetArrayDataReference(chunk.Buffer),
@@ -471,7 +591,7 @@ public sealed partial class CompositeResultDocument
                 if (rowIndex == 0)
                 {
                     startObjectCursor = cursor;
-                    startObjectValue = segmentBase;
+                    startObjectValue = cursor.Value;
                     Unsafe.WriteUnaligned(ref dest, parentRow);
                 }
 
@@ -481,20 +601,12 @@ public sealed partial class CompositeResultDocument
 
                     if (blockRow == 0 || blockRow == totalRows - 1)
                     {
-                        // The StartObject row is stamped above; the EndObject row keeps its
-                        // template parent of zero.
                         continue;
                     }
 
-                    var parentValue = (blockRow & 1) == 1
-                        ? startObjectValue
-                        : i == 0
-                            ? previousRowValue
-                            : segmentBase + i - 1;
-
                     Unsafe.WriteUnaligned(
                         ref Unsafe.Add(ref dest, i * DbRow.Size),
-                        parentValue);
+                        startObjectValue);
 
                     if (blockRow == nextExcluded)
                     {
@@ -510,7 +622,6 @@ public sealed partial class CompositeResultDocument
                     }
                 }
 
-                previousRowValue = segmentBase + segmentRows - 1;
                 rowIndex += segmentRows;
                 _next = cursor + segmentRows;
             }
@@ -559,7 +670,7 @@ public sealed partial class CompositeResultDocument
                 // A new chunk is materialized here both on the byte-overflow roll above and after a
                 // fast path filled the previous chunk exactly, so refresh the cached capacity.
                 _chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(chunkIndex));
-                chunk = chunks[chunkIndex] = _arena.Rent(_chunkBytes);
+                chunk = chunks[chunkIndex] = _arena.RentDetached(_chunkBytes);
                 Log.ChunkAllocated(2, chunkIndex);
             }
 
@@ -599,6 +710,44 @@ public sealed partial class CompositeResultDocument
                 flags);
 
             MemoryMarshal.Write(RowSpan(cursor), in row);
+        }
+
+        // Overwrites an existing row's value payload in place while preserving its parent pointer
+        // (int 0) and slot-owned selection metadata and flags in int 1.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly void ReplaceValue(
+            Cursor cursor,
+            ElementTokenType tokenType,
+            int location = 0,
+            int sizeOrLength = 0,
+            int sourceDocumentId = 0,
+            ElementFlags flags = ElementFlags.None)
+        {
+            AssertValidCursor(cursor);
+            Debug.Assert(sourceDocumentId is >= 0 and <= DbRow.MaxSourceDocumentId);
+            Debug.Assert((int)flags is >= 0 and <= DbRow.FlagsMask);
+
+            ref var row = ref RowRef(cursor);
+
+            // int 1: preserve OperationReferenceId, OperationReferenceType, and slot flags; replace value flags.
+            ref var selectionAndFlagsRef = ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset);
+            var preservedSlot = Unsafe.ReadUnaligned<int>(ref selectionAndFlagsRef) & DbRow.PreserveSlotMask;
+            Unsafe.WriteUnaligned(
+                ref selectionAndFlagsRef,
+                preservedSlot | ((int)(flags & DbRow.ValueFlagsMask) << DbRow.FlagsShift));
+
+            // int 2: SizeOrLength (full 32 bits; preserves the sign bit / UnknownSize sentinel)
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, DbRow.SizeOffset), sizeOrLength);
+
+            // int 3: Location
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset),
+                location & 0x1FFFFFFF);
+
+            // int 4: SourceDocumentId + TokenType. int 0 (parent) is intentionally left untouched.
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset),
+                DbRow.PackSourceAndType(tokenType, sourceDocumentId));
         }
 
         // Overwrites an existing row's value payload in place, preserving only its parent pointer
@@ -651,10 +800,216 @@ public sealed partial class CompositeResultDocument
             return Unsafe.ReadUnaligned<DbRow>(ref RowRef(cursor));
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool AreLeafRowsPopulated(Cursor startCursor, ReadOnlySpan<int> rowOffsets)
+        {
+            for (var i = 0; i < rowOffsets.Length; i++)
+            {
+                ref var row = ref RowRef(startCursor + rowOffsets[i]);
+                var tokenType = DbRow.ReadTokenType(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset)));
+
+                if (tokenType is < ElementTokenType.String or > ElementTokenType.Null)
+                {
+                    return false;
+                }
+
+                var flags = DbRow.ReadFlags(
+                    Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset)));
+
+                if ((flags & ElementFlags.Invalidated) != ElementFlags.None)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool TryShareLeafEntity(
+            ref RowReader rows,
+            ref RowReader canonicalRows,
+            Cursor referenceSlot,
+            Cursor expectedTarget,
+            Cursor canonicalStart,
+            scoped ReadOnlySpan<int> otherLeafRowOffsets)
+        {
+            ref var canonicalStartRow = ref canonicalRows.GetRow(canonicalStart);
+            ref var targetStartRow = ref rows.GetRow(expectedTarget);
+
+            // The rows of both objects up to this length lie in the chunks of their first rows.
+            var availableBytes = Math.Min(
+                canonicalRows.GetRemainingBytes(canonicalStart),
+                rows.GetRemainingBytes(expectedTarget));
+
+            foreach (var offset in otherLeafRowOffsets)
+            {
+                var byteOffset = offset * DbRow.Size;
+
+                if (byteOffset + DbRow.Size <= availableBytes)
+                {
+                    if (!HasEqualValue(
+                        ref Unsafe.Add(ref canonicalStartRow, byteOffset),
+                        ref Unsafe.Add(ref targetStartRow, byteOffset)))
+                    {
+                        return false;
+                    }
+                }
+                else if (!HasEqualValue(canonicalStart, expectedTarget, offset))
+                {
+                    return false;
+                }
+            }
+
+            ref var slotRow = ref rows.GetRow(referenceSlot);
+            var sourceAndType = Unsafe.ReadUnaligned<int>(
+                ref Unsafe.Add(ref slotRow, DbRow.SourceAndTypeOffset));
+
+            if (DbRow.ReadTokenType(sourceAndType) is not ElementTokenType.Reference)
+            {
+                return false;
+            }
+
+            var currentLocation = DbRow.ReadLocationOrRows(
+                Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRow, DbRow.LocationOrRowsOffset)));
+
+            if (currentLocation != expectedTarget.Value)
+            {
+                return false;
+            }
+
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref slotRow, DbRow.SizeOffset),
+                canonicalStart.Value);
+            SetSharedFormattedBit(ref canonicalStartRow);
+            SetSharedFormattedBit(ref targetStartRow);
+
+            return true;
+        }
+
+        // Compares the rows at one offset of two objects that can continue in another chunk.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private readonly bool HasEqualValue(Cursor firstStart, Cursor secondStart, int rowOffset)
+            => HasEqualValue(ref RowRef(firstStart + rowOffset), ref RowRef(secondStart + rowOffset));
+
+        // Compares everything behind the parent, which is the first field of a row.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool HasEqualValue(ref byte firstRow, ref byte secondRow)
+            => Vector128.LoadUnsafe(ref firstRow, DbRow.SelectionAndFlagsOffset)
+                == Vector128.LoadUnsafe(ref secondRow, DbRow.SelectionAndFlagsOffset);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void SetSharedFormattedBit(ref byte startRow)
+        {
+            ref var numberOfRows = ref Unsafe.Add(ref startRow, DbRow.LocationOrRowsOffset);
+            Unsafe.WriteUnaligned(
+                ref numberOfRows,
+                Unsafe.ReadUnaligned<int>(ref numberOfRows) | DbRow.SharedFormattedBit);
+        }
+
+        /// <summary>
+        /// Stops the object that holds the property value at <paramref name="valueCursor"/> from
+        /// sharing its formatted JSON.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal readonly void ClearSharedFormattedBit(Cursor valueCursor)
+        {
+            var startCursor = GetParentCursor(valueCursor);
+            ClearSharedFormattedBit(ref RowRef(startCursor));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearSharedFormattedBit(ref byte blockStart)
+        {
+            ref var numberOfRows = ref Unsafe.Add(ref blockStart, DbRow.LocationOrRowsOffset);
+            Unsafe.WriteUnaligned(
+                ref numberOfRows,
+                Unsafe.ReadUnaligned<int>(ref numberOfRows) & ~DbRow.SharedFormattedBit);
+        }
+
+        /// <summary>
+        /// Gets a reference to the first byte of the object block at <paramref name="startCursor"/>
+        /// when all <paramref name="numberOfRows"/> rows lie in a single chunk; otherwise returns a
+        /// null reference.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly ref byte TryGetContiguousObjectBlock(Cursor startCursor, int numberOfRows)
+        {
+            var chunk = _chunks[startCursor.Chunk];
+            var byteOffset = startCursor.ByteOffset;
+
+            if (byteOffset + (numberOfRows * DbRow.Size) <= chunk.Length)
+            {
+                return ref Unsafe.Add(
+                    ref MemoryMarshal.GetArrayDataReference(chunk.Buffer),
+                    chunk.Offset + byteOffset);
+            }
+
+            return ref Unsafe.NullRef<byte>();
+        }
+
+        /// <summary>
+        /// Gets a reference to the row at <paramref name="rowOffset"/> of a contiguous row block.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ref byte GetBlockRow(ref byte blockStart, int rowOffset)
+            => ref Unsafe.Add(ref blockStart, rowOffset * DbRow.Size);
+
+        /// <summary>
+        /// Writes a reference to the object or array at <paramref name="value"/> into the value
+        /// row <paramref name="row"/>, preserving its parent pointer, selection metadata and slot
+        /// flags.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void WriteReference(ref byte row, Cursor value)
+        {
+            ref var selectionAndFlagsRef = ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset);
+            Unsafe.WriteUnaligned(
+                ref selectionAndFlagsRef,
+                Unsafe.ReadUnaligned<int>(ref selectionAndFlagsRef) & DbRow.PreserveSlotMask);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, DbRow.SizeOffset), 0);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset),
+                value.Value & 0x1FFFFFFF);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset),
+                DbRow.PackSourceAndType(ElementTokenType.Reference, 0));
+        }
+
+        /// <summary>
+        /// Writes a scalar source leaf value directly into a property row inside a contiguous
+        /// object block, preserving its parent pointer, selection metadata and slot flags.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void WriteNewObjectScalarLeaf(
+            ref byte blockStart,
+            int rowOffset,
+            ElementTokenType tokenType,
+            int location,
+            int sizeOrLength,
+            int sourceDocumentId)
+        {
+            ref var row = ref Unsafe.Add(ref blockStart, rowOffset * DbRow.Size);
+            ref var selectionAndFlagsRef = ref Unsafe.Add(ref row, DbRow.SelectionAndFlagsOffset);
+            Unsafe.WriteUnaligned(
+                ref selectionAndFlagsRef,
+                (Unsafe.ReadUnaligned<int>(ref selectionAndFlagsRef) & DbRow.PreserveSlotMask)
+                    | ((int)ElementFlags.SourceResult << DbRow.FlagsShift));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, DbRow.SizeOffset), sizeOrLength);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.LocationOrRowsOffset),
+                location & 0x1FFFFFFF);
+            Unsafe.WriteUnaligned(
+                ref Unsafe.Add(ref row, DbRow.SourceAndTypeOffset),
+                DbRow.PackSourceAndType(tokenType, sourceDocumentId));
+        }
+
         /// <summary>
         /// Gets a reference to the first row of the chunk at <paramref name="chunkIndex"/>.
         /// <paramref name="length"/> is the size of the chunk in bytes.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly ref byte GetChunk(int chunkIndex, out int length)
         {
             var chunk = _chunks[chunkIndex];
@@ -763,6 +1118,96 @@ public sealed partial class CompositeResultDocument
             }
         }
 
+        /// <summary>
+        /// Gives access to rows in any order. Successive rows of one chunk share the lookup of
+        /// that chunk.
+        /// </summary>
+        internal ref struct RowReader
+        {
+            private readonly ref readonly MetaDb _metaDb;
+            private ref byte _chunk;
+            private int _chunkIndex;
+            private int _chunkLength;
+
+            internal RowReader(ref readonly MetaDb metaDb)
+            {
+                _metaDb = ref metaDb;
+                _chunk = ref Unsafe.NullRef<byte>();
+                _chunkIndex = -1;
+                _chunkLength = 0;
+            }
+
+            /// <summary>
+            /// Gets a reference to the first byte of the row at <paramref name="cursor"/>.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetRow(Cursor cursor)
+            {
+                _metaDb.AssertValidCursor(cursor);
+
+                var chunkIndex = cursor.Chunk;
+
+                if (chunkIndex != _chunkIndex)
+                {
+                    _chunk = ref _metaDb.GetChunk(chunkIndex, out var chunkLength);
+                    _chunkIndex = chunkIndex;
+                    _chunkLength = chunkLength;
+                }
+
+                return ref Unsafe.Add(ref _chunk, cursor.ByteOffset);
+            }
+
+            /// <summary>
+            /// Moves <paramref name="cursor"/>, whose row was read last, forward by
+            /// <paramref name="rowOffset"/> rows and gets a reference to the row there.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetRow(scoped ref Cursor cursor, int rowOffset)
+            {
+                Debug.Assert(cursor.Chunk == _chunkIndex && rowOffset >= 0);
+
+                var byteOffset = cursor.ByteOffset + (rowOffset * DbRow.Size);
+
+                if (byteOffset + DbRow.Size <= _chunkLength)
+                {
+                    cursor = new Cursor(cursor.Value + rowOffset);
+                    return ref Unsafe.Add(ref _chunk, byteOffset);
+                }
+
+                cursor += rowOffset;
+                return ref GetRow(cursor);
+            }
+
+            /// <summary>
+            /// Gets a reference to the row of the value at <paramref name="cursor"/>. A reference
+            /// is followed and <paramref name="cursor"/> moves to the row it refers to.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal ref byte GetValueRow(scoped ref Cursor cursor)
+            {
+                ref var row = ref GetRow(cursor);
+
+                if (DbRow.ReadTokenType(ref row) is ElementTokenType.Reference)
+                {
+                    cursor = new Cursor(DbRow.ReadLocationOrRows(ref row));
+                    row = ref GetRow(cursor);
+                }
+
+                return ref row;
+            }
+
+            /// <summary>
+            /// Gets the number of bytes from the row at <paramref name="cursor"/>, which was read
+            /// last, to the end of its chunk.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal readonly int GetRemainingBytes(Cursor cursor)
+            {
+                Debug.Assert(cursor.Chunk == _chunkIndex);
+                return _chunkLength - cursor.ByteOffset;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly DbRow GetValue(ref Cursor cursor)
         {
@@ -833,6 +1278,15 @@ public sealed partial class CompositeResultDocument
             var parent = Unsafe.ReadUnaligned<int>(ref RowRef(cursor)) & 0x1FFFFFFF;
 
             return new Cursor(parent);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly void SetParent(Cursor cursor, Cursor parent)
+        {
+            AssertValidCursor(cursor);
+            AssertValidCursor(parent);
+
+            Unsafe.WriteUnaligned(ref RowRef(cursor), parent.Value);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -937,7 +1391,7 @@ public sealed partial class CompositeResultDocument
         /// Returns a reference to the first byte of the row the cursor points to.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private readonly ref byte RowRef(Cursor cursor)
+        internal readonly ref byte RowRef(Cursor cursor)
         {
             var chunk = _chunks[cursor.Chunk];
             ref var data = ref MemoryMarshal.GetArrayDataReference(chunk.Buffer);

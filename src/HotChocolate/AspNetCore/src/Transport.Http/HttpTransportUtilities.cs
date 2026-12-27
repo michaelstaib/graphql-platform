@@ -14,36 +14,44 @@ internal static class HttpTransportUtilities
 
     public static Encoding? GetEncoding(string? charset)
     {
-        Encoding? encoding = null;
-
-        if (charset != null)
+        if (charset is null)
         {
-            try
-            {
-                // Remove at most a single set of quotes.
-                if (charset.Length > 2 && charset[0] == '\"' && charset[^1] == '\"')
-                {
-                    encoding = Encoding.GetEncoding(charset[1..^1]);
-                }
-                else
-                {
-                    encoding = Encoding.GetEncoding(charset);
-                }
-            }
-            catch (ArgumentException e)
-            {
-                throw new InvalidOperationException("Invalid Charset", e);
-            }
-
-            Debug.Assert(encoding != null);
+            return null;
         }
 
+        if (string.Equals(charset, "utf-8", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(charset, "\"utf-8\"", StringComparison.OrdinalIgnoreCase))
+        {
+            return s_utf8;
+        }
+
+        Encoding? encoding;
+
+        try
+        {
+            // Remove at most a single set of quotes.
+            if (charset.Length > 2 && charset[0] == '\"' && charset[^1] == '\"')
+            {
+                encoding = Encoding.GetEncoding(charset[1..^1]);
+            }
+            else
+            {
+                encoding = Encoding.GetEncoding(charset);
+            }
+        }
+        catch (ArgumentException e)
+        {
+            throw new InvalidOperationException("Invalid Charset", e);
+        }
+
+        Debug.Assert(encoding != null);
         return encoding;
     }
 
     public static bool NeedsTranscoding([NotNullWhen(true)] Encoding? sourceEncoding)
         => sourceEncoding is not null
-            && !Equals(sourceEncoding.EncodingName, s_utf8.EncodingName);
+            && !ReferenceEquals(sourceEncoding, s_utf8)
+            && sourceEncoding.CodePage != 65001;
 
     public static Stream GetTranscodingStream(Stream contentStream, Encoding sourceEncoding)
         => Encoding.CreateTranscodingStream(

@@ -1,5 +1,6 @@
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
+using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Policies;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,6 +15,7 @@ public abstract class SourceSchemaClientTestBase : FusionTestBase
         private readonly ServiceProvider _services;
         private readonly IRequestExecutor _executor;
         private readonly OperationPlan _operationPlan;
+        private readonly string _operationText;
         private readonly List<OperationPlanContext> _rentedContexts = [];
         private readonly List<CancellationTokenSource> _ctsList = [];
         private readonly List<(ObjectPool<PooledRequestContext> Pool, PooledRequestContext Context)>
@@ -22,45 +24,45 @@ public abstract class SourceSchemaClientTestBase : FusionTestBase
         private SourceSchemaClientTestFixture(
             ServiceProvider services,
             IRequestExecutor executor,
-            OperationPlan operationPlan)
+            OperationPlan operationPlan,
+            string operationText)
         {
             _services = services;
             _executor = executor;
             _operationPlan = operationPlan;
+            _operationText = operationText;
         }
 
         public ExecutionNode RootNode => _operationPlan.RootNodes[0];
 
-        public static async Task<SourceSchemaClientTestFixture> CreateAsync()
+        public static async Task<SourceSchemaClientTestFixture> CreateAsync(
+            bool collectTelemetry = false,
+            string sourceSchema = "type Query { field: String! }",
+            string operationText = "query { field }",
+            FusionExecutionDiagnosticEventListener? listener = null)
         {
             var serviceCollection = new ServiceCollection();
             serviceCollection.AddHttpClient();
-            var services = serviceCollection
+            var builder = serviceCollection
                 .AddGraphQLGateway()
-                .AddInMemoryConfiguration(
-                    ComposeSchemaDocument(
-                        """
-                        type Query {
-                          field: String!
-                        }
-                        """))
-                .Services
-                .BuildServiceProvider();
+                .AddInMemoryConfiguration(ComposeSchemaDocument(sourceSchema))
+                .ModifyRequestOptions(o => o.CollectOperationPlanTelemetry = collectTelemetry);
+
+            if (listener is not null)
+            {
+                builder.AddDiagnosticEventListener(_ => listener);
+            }
+
+            var services = builder.Services.BuildServiceProvider();
 
             var executor = await services.GetRequestExecutorAsync();
             var schema = (Fusion.Types.FusionSchemaDefinition)executor.Schema;
-            var operationPlan = PlanOperation(
-                schema,
-                """
-                query {
-                  field
-                }
-                """);
+            var operationPlan = PlanOperation(schema, operationText);
 
-            return new SourceSchemaClientTestFixture(services, executor, operationPlan);
+            return new SourceSchemaClientTestFixture(services, executor, operationPlan, operationText);
         }
 
-        public OperationPlanContext CreateContext()
+        public OperationPlanContext CreateContext(int requestIndex = 0)
         {
             var contextPool = _executor.Schema.Services.GetRequiredService<OperationPlanContextPool>();
             var context = contextPool.Rent();
@@ -69,14 +71,14 @@ public abstract class SourceSchemaClientTestBase : FusionTestBase
                 _executor.Schema.Services.GetRequiredService<ObjectPool<PooledRequestContext>>();
             var requestContext = requestContextPool.Get();
             var request = OperationRequestBuilder.New()
-                .SetDocument("{ field }")
+                .SetDocument(_operationText)
                 .Build();
 
             requestContext.Initialize(
                 _executor.Schema,
                 _executor.Version,
                 request,
-                requestIndex: 0,
+                requestIndex,
                 requestServices: _services,
                 requestAborted: CancellationToken.None);
 

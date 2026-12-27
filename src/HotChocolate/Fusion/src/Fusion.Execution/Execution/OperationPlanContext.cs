@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
@@ -9,6 +10,7 @@ using HotChocolate.Features;
 using HotChocolate.Fusion.Diagnostics;
 using HotChocolate.Fusion.Execution.ApolloFederation;
 using HotChocolate.Fusion.Execution.Clients;
+using HotChocolate.Fusion.Execution.Clients.AliasBatching;
 using HotChocolate.Fusion.Execution.Nodes;
 using HotChocolate.Fusion.Execution.Nodes.Serialization;
 using HotChocolate.Fusion.Execution.Results;
@@ -156,6 +158,11 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
     /// Gets the error handler of the schema this context executes against.
     /// </summary>
     internal IErrorHandler ErrorHandler => _errorHandler;
+
+    /// <summary>
+    /// Gets whether at least one node or operation definition of the plan failed or was skipped.
+    /// </summary>
+    internal bool HasSkippedNodes => _executionState.HasSkippedNodes;
 
     internal bool IsNodeSkipped(int nodeId)
         => _executionState.IsNodeSkipped(nodeId);
@@ -325,9 +332,23 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         => RequestContext.Schema.Features.GetRequired<NodeFallbackLookup>()
             .TryGetNodeLookupSchemaForType(typeName, out schemaName);
 
-    internal void TrackVariableValueSets(ExecutionNode node, ImmutableArray<VariableValues> variableValueSets)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void TrackVariableValueSets(
+        ExecutionNode node,
+        ImmutableArray<VariableValues> variableValueSets)
     {
-        if (!CollectTelemetry || variableValueSets.IsEmpty)
+        if (_collectTelemetry)
+        {
+            StoreVariableValueSets(node, variableValueSets);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void StoreVariableValueSets(
+        ExecutionNode node,
+        ImmutableArray<VariableValues> variableValueSets)
+    {
+        if (variableValueSets.IsEmpty)
         {
             return;
         }
@@ -365,13 +386,18 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         return variableValueSets.IsDefault ? [] : variableValueSets;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void TrackTransport(ExecutionNode node, Uri? uri, string? contentType)
     {
-        if (!CollectTelemetry)
+        if (_collectTelemetry)
         {
-            return;
+            StoreTransport(node, uri, contentType);
         }
+    }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void StoreTransport(ExecutionNode node, Uri? uri, string? contentType)
+    {
         _transportUris[node.Id] = uri;
         _transportContentTypes[node.Id] = contentType;
     }
@@ -386,18 +412,58 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         return (_transportUris[node.Id], _transportContentTypes[node.Id]);
     }
 
-    internal void CompleteNode(ExecutionNodeResult result)
-        => _executionState.EnqueueForCompletion(result);
+    /// <summary>
+    /// Creates the result of a node from the dependents it selected, the definitions it skipped
+    /// and, when telemetry is collected, its telemetry.
+    /// </summary>
+    /// <param name="node">The node that completed.</param>
+    /// <param name="status">The status of the node.</param>
+    /// <param name="activity">The activity that was current when the node started.</param>
+    /// <param name="start">
+    /// The timestamp at which the node started. It is ignored when telemetry is not collected.
+    /// </param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ExecutionNodeResult CreateNodeResult(
+        ExecutionNode node,
+        ExecutionStatus status,
+        Activity? activity,
+        long start)
+    {
+        var nodeId = node.Id;
 
-    internal void EnqueuePendingMerge(PendingMerge merge)
-        => _executionState.EnqueueMerge(merge);
+        return new ExecutionNodeResult(
+            nodeId,
+            status,
+            _nodesToComplete[nodeId] is null ? default : GetDependentsToExecute(node),
+            _skippedDefinitions[nodeId] is null ? default : GetSkippedDefinitions(node),
+            _collectTelemetry ? CreateNodeTelemetry(node, activity, start) : null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ExecutionNodeTelemetry CreateNodeTelemetry(
+        ExecutionNode node,
+        Activity? activity,
+        long start)
+        => new()
+        {
+            Activity = activity,
+            Duration = Stopwatch.GetElapsedTime(start),
+            VariableValueSets = GetVariableValueSets(node),
+            TransportDetails = GetTransportDetails(node)
+        };
+
+    internal void CompleteNode(in ExecutionNodeResult result)
+        => _executionState.EnqueueForCompletion(in result);
+
+    internal void EnqueuePendingMerge(in PendingMerge merge)
+        => _executionState.EnqueueMerge(in merge);
 
     /// <summary>
     /// Enqueues a pending merge without signaling the executor.
     /// The node must report its completion afterwards, which signals the executor.
     /// </summary>
-    internal void EnqueuePendingMergeBeforeCompletion(PendingMerge merge)
-        => _executionState.EnqueueMergeBeforeCompletion(merge);
+    internal void EnqueuePendingMergeBeforeCompletion(in PendingMerge merge)
+        => _executionState.EnqueueMergeBeforeCompletion(in merge);
 
     internal ImmutableArray<VariableValues> CreateVariableValueSets(
         SelectionPath selectionSet,
@@ -894,6 +960,50 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
         }
     }
 
+    internal void AddPartialResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        CompactPath path,
+        CompactPathSegment additionalPaths,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultNoErrors(sourcePath, document, path, additionalPaths, resultSelectionSet);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal bool AddPartialResultsNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        IDisposable documentOwner,
+        ReadOnlySpan<AliasBatchMergeItem> items,
+        ResultSelectionSet resultSelectionSet,
+        ref int next)
+    {
+        var canExecutionContinue =
+            _resultStore.AddPartialResultsNoErrors(
+                sourcePath,
+                document,
+                documentOwner,
+                items,
+                resultSelectionSet,
+                ref next);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+
+        return canExecutionContinue;
+    }
+
+    internal void ReturnPathSegments(ReadOnlySpan<AliasBatchMergeItem> items)
+        => _resultStore.ReturnPathSegments(items);
+
     internal void AddPartialResults(SourceResultDocument result, ResultSelectionSet resultSelectionSet)
     {
         var canExecutionContinue = _resultStore.AddPartialResults(result, resultSelectionSet);
@@ -918,6 +1028,25 @@ public sealed partial class OperationPlanContext : IFeatureProvider, IAsyncDispo
                 representation,
                 resultSelectionSet,
                 containsErrors);
+
+        if (!canExecutionContinue)
+        {
+            ExecutionState.CancelProcessing();
+        }
+    }
+
+    internal void AddRepresentationResultNoErrors(
+        SelectionPath sourcePath,
+        SourceResultDocument document,
+        RepresentationValue representation,
+        ResultSelectionSet resultSelectionSet)
+    {
+        var canExecutionContinue =
+            _resultStore.AddRepresentationResultNoErrors(
+                sourcePath,
+                document,
+                representation,
+                resultSelectionSet);
 
         if (!canExecutionContinue)
         {

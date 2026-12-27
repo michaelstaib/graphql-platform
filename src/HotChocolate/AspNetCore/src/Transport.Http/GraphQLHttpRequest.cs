@@ -223,6 +223,12 @@ public sealed class GraphQLHttpRequest
     /// <see cref="HttpClient.Timeout"/> of its start.
     /// </summary>
     internal bool HasDeadline { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the hooks and the <see cref="State"/> of this request stay unchanged
+    /// while it is sent.
+    /// </summary>
+    internal bool HasFinalCallbacks { get; set; }
 #endif
 
     /// <summary>

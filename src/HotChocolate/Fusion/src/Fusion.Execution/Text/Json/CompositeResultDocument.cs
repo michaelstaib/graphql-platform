@@ -1,18 +1,19 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Text;
+using System.Runtime.Intrinsics;
 using HotChocolate.Buffers;
 using HotChocolate.Execution;
 using HotChocolate.Fusion.Execution.Nodes;
+using HotChocolate.Fusion.Types;
 using HotChocolate.Text.Json;
+using HotChocolate.Types;
 
 namespace HotChocolate.Fusion.Text.Json;
 
 public sealed partial class CompositeResultDocument : IDisposable
 {
     private const int InitialSourceCapacity = 32;
-    private static readonly Encoding s_utf8Encoding = Encoding.UTF8;
     private SourceResultDocument[] _sources = [];
     private int _sourceCount;
     private readonly Operation _operation;
@@ -25,6 +26,8 @@ public sealed partial class CompositeResultDocument : IDisposable
     private NullMarkerState _nullMarkerState;
     private int _layoutVersion;
     private int _shapeVersion;
+    private int _valueVersion;
+    private bool _hasSharedFormattedObjects;
     private int _disposed;
 
     internal CompositeResultDocument(
@@ -81,6 +84,29 @@ public sealed partial class CompositeResultDocument : IDisposable
     /// </summary>
     internal int ShapeVersion => _shapeVersion;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int EnsureSourceRegistered(SourceResultDocument source)
+    {
+        var id = source.Id;
+
+        if (id == -1)
+        {
+            Debug.Assert(
+                !IsSourceRegistered(source),
+                "The source document is marked as unbound but is already registered.");
+            RegisterSource(source);
+            id = source.Id;
+        }
+
+        return id;
+    }
+
+    /// <summary>
+    /// Gets a version that changes whenever a value that was set is replaced or an object is
+    /// invalidated. While it is unchanged, every value that was set stays the same.
+    /// </summary>
+    internal int ValueVersion => _valueVersion;
+
     /// <summary>
     /// Stops this document from renting path segment arrays from the request scoped pool.
     /// Paths created afterwards are allocated.
@@ -119,19 +145,7 @@ public sealed partial class CompositeResultDocument : IDisposable
             return null;
         }
 
-        // If the cursor points at a value, step back to the PropertyName row.
         var row = _metaDb.Get(cursor);
-
-        if (row.TokenType is not ElementTokenType.PropertyName)
-        {
-            cursor = cursor.AddRows(-1);
-            row = _metaDb.Get(cursor);
-
-            if (row.TokenType is not ElementTokenType.PropertyName)
-            {
-                return null;
-            }
-        }
 
         if (row.OperationReferenceType is not OperationReferenceType.Selection)
         {
@@ -225,13 +239,12 @@ public sealed partial class CompositeResultDocument : IDisposable
         for (var i = written - 1; i >= 0; i--)
         {
             var cursor = chain[i];
-            var tokenType = rows[i].TokenType;
+            var row = rows[i];
+            var tokenType = row.TokenType;
 
-            if (tokenType == ElementTokenType.PropertyName)
+            if (row.OperationReferenceType is OperationReferenceType.Selection)
             {
-                Debug.Assert(rows[i].OperationReferenceType is OperationReferenceType.Selection);
-                path.AppendField(rows[i].OperationReferenceId);
-                i--; // skip over the actual value
+                path.AppendField(row.OperationReferenceId);
             }
             else if (written - 1 > i)
             {
@@ -265,14 +278,6 @@ public sealed partial class CompositeResultDocument : IDisposable
 
         var parent = _metaDb.GetParentCursor(current);
         var parentRow = _metaDb.Get(parent);
-
-        // if the parent element is a property name then we must get the parent of that,
-        // as property name and value represent the same element.
-        if (parentRow.TokenType is ElementTokenType.PropertyName)
-        {
-            parent = new Cursor(parentRow.Parent);
-            parentRow = _metaDb.Get(parent);
-        }
 
         // if we have not yet reached the root and the element type of the parent is an object or an array
         // then we need to get still the parent of this row as we want to get the logical parent
@@ -392,9 +397,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        // The flag sits on the property row (one before value)
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsInternal) == ElementFlags.IsInternal;
     }
 
@@ -402,18 +405,23 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsExcluded) == ElementFlags.IsExcluded;
+    }
+
+    internal bool IsSourceValue(Cursor current)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+        var row = _metaDb.GetValue(ref current);
+        return (row.Flags & ElementFlags.SourceResult) == ElementFlags.SourceResult;
     }
 
     internal bool IsEnumValueProperty(Cursor current)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
-        // The flag sits on the property row (one before value)
-        var propertyCursor = current.AddRows(-1);
-        var flags = _metaDb.GetFlags(propertyCursor);
+        var flags = _metaDb.GetFlags(current);
         return (flags & ElementFlags.IsEnumValue) == ElementFlags.IsEnumValue;
     }
 
@@ -437,6 +445,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         if (row.TokenType is ElementTokenType.StartObject)
         {
             _metaDb.SetFlags(current, row.Flags | ElementFlags.Invalidated);
+            _valueVersion++;
             return;
         }
 
@@ -498,14 +507,14 @@ public sealed partial class CompositeResultDocument : IDisposable
         var selections = selectionSet.Selections;
 
         var startObjectCursor = template.ConditionalSelections.IsEmpty
-            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [])
+            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, selections.Length)
             : AppendConditionalObjectBlock(parent, template, selections);
 
         objectContext = new CompositeObjectContext(
             this,
             startObjectCursor,
             selectionSet,
-            (selections.Length * 2) + 1);
+            selections.Length + 1);
 
         return new CompositeResultElement(this, startObjectCursor);
     }
@@ -532,8 +541,8 @@ public sealed partial class CompositeResultDocument : IDisposable
             {
                 if (IsExcluded(selections[index]))
                 {
-                    // The property row of selection index i is row (i * 2) + 1 of the object block.
-                    excludedRowOffsets[excludedCount++] = (index * 2) + 1;
+                    // The property row of selection index i is row i + 1 of the object block.
+                    excludedRowOffsets[excludedCount++] = index + 1;
                 }
             }
         }
@@ -543,8 +552,8 @@ public sealed partial class CompositeResultDocument : IDisposable
             {
                 if (IsExcludedWide(selections[index]))
                 {
-                    // The property row of selection index i is row (i * 2) + 1 of the object block.
-                    excludedRowOffsets[excludedCount++] = (index * 2) + 1;
+                    // The property row of selection index i is row i + 1 of the object block.
+                    excludedRowOffsets[excludedCount++] = index + 1;
                 }
             }
         }
@@ -567,44 +576,243 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Upgrades an interface-typed element produced by an <c>@interfaceObject</c> stand-in to its
-    /// recovered concrete type. A new object is created with the concrete selection set, the
-    /// interface-declared fields already completed on the old object are carried over by response
-    /// name, and <paramref name="element"/> is re-pointed at the concrete object so the covering
-    /// lookup can complete the identity-dependent fields.
+    /// recovered concrete type, which <paramref name="concreteSelectionSet"/> describes. Completed
+    /// values that the concrete type accepts are kept by response name.
     /// </summary>
     internal void UpgradeObject(CompositeResultElement element, SelectionSet concreteSelectionSet)
     {
-        var newObject = CreateObject(element.Cursor, concreteSelectionSet);
-
-        foreach (var property in element.EnumerateObject())
-        {
-            var selection = property.Selection;
-
-            // __typename is synthesized from the concrete selection set; the interface-named
-            // placeholder on the opaque object must never overwrite it.
-            if (selection is null || selection.Field.IsIntrospectionField)
-            {
-                continue;
-            }
-
-            if (newObject.TryGetProperty(selection.Utf8ResponseName, out var slot))
-            {
-                AssignCompositeValue(slot, property.Value);
-            }
-        }
+        var newObject = CarryObject(
+            _metaDb.GetLocationCursor(element.Cursor),
+            element.AssertSelectionSet(),
+            element.Cursor,
+            concreteSelectionSet);
 
         AssignCompositeValue(element, newObject);
     }
 
+    /// <summary>
+    /// Creates an object for <paramref name="selectionSet"/> below <paramref name="parent"/> that
+    /// holds the values of the object at <paramref name="source"/> by response name.
+    /// </summary>
+    private CompositeResultElement CarryObject(
+        Cursor source,
+        SelectionSet sourceSelectionSet,
+        Cursor parent,
+        SelectionSet selectionSet)
+    {
+        var target = CreateObject(parent, selectionSet);
+
+        foreach (var sourceSelection in sourceSelectionSet.Selections)
+        {
+            // __typename is synthesized from the new selection set; the interface-named
+            // placeholder on an opaque object must never overwrite it.
+            if (sourceSelection.Field.IsIntrospectionField
+                || !selectionSet.TryGetSelection(
+                    sourceSelection.Utf8ResponseName,
+                    out var selection))
+            {
+                continue;
+            }
+
+            CarryValue(
+                source + GetValueRowOffset(sourceSelectionSet, sourceSelection),
+                target.Cursor + GetValueRowOffset(selectionSet, selection),
+                selection);
+        }
+
+        return target;
+    }
+
+    /// <summary>
+    /// Assigns the value of the slot at <paramref name="source"/> to the slot at
+    /// <paramref name="target"/>, which belongs to <paramref name="selection"/>. The slot stays
+    /// undefined when the value is undefined or an object that the field type does not accept.
+    /// </summary>
+    private void CarryValue(Cursor source, Cursor target, Selection selection)
+    {
+        var row = _metaDb.Get(source);
+        var location = row.Location;
+        var sizeOrLength = row.SizeOrLength;
+
+        if (row.TokenType is ElementTokenType.Reference)
+        {
+            var value = new Cursor(location);
+
+            // The carried object does not share its formatted JSON with another object.
+            sizeOrLength = 0;
+
+            if (selection.IsLeaf)
+            {
+                // A list of leaf values has no selection sets, so its rows are used as they are.
+                _metaDb.SetParent(value, target);
+            }
+            else if (TryCarryObjectOrList(value, target, selection, out var carried))
+            {
+                location = carried.Value;
+            }
+            else
+            {
+                return;
+            }
+        }
+
+        _metaDb.ReplaceValue(
+            cursor: target,
+            tokenType: row.TokenType,
+            location: location,
+            sizeOrLength: sizeOrLength,
+            sourceDocumentId: row.SourceDocumentId,
+            flags: row.Flags);
+    }
+
+    private bool TryCarryObjectOrList(
+        Cursor source,
+        Cursor parent,
+        Selection selection,
+        out Cursor carried)
+    {
+        var row = _metaDb.Get(source);
+
+        if (row.TokenType is ElementTokenType.StartArray)
+        {
+            var length = row.SizeOrLength;
+            var array = CreateArray(parent, length);
+
+            // The first element is at +1 after StartArray.
+            for (var i = 1; i <= length; i++)
+            {
+                CarryValue(source + i, array.Cursor + i, selection);
+            }
+
+            carried = array.Cursor;
+            return true;
+        }
+
+        var sourceSelectionSet = _operation.GetSelectionSetById(row.OperationReferenceId);
+        var type = sourceSelectionSet.Type;
+
+        // The concrete type can narrow the field to an object type or to another interface.
+        if (type is not FusionObjectTypeDefinition objectType)
+        {
+            // An object that is still interface-typed takes the type of the field.
+            type = (IComplexTypeDefinition)selection.NamedType;
+        }
+        else if (!selection.NamedType.IsPossibleType(objectType))
+        {
+            carried = default;
+            return false;
+        }
+
+        var selectionSet = selection.GetSelectionSet(type)!;
+        carried = CarryObject(source, sourceSelectionSet, parent, selectionSet).Cursor;
+        return true;
+    }
+
     internal CompositeResultElement CreateArray(Cursor parent, int length)
     {
-        var cursor = WriteStartArray(parent, length);
-
-        _metaDb.AppendNullRange(cursor.Value, length);
-
-        WriteEndArray();
-
+        var cursor = _metaDb.AppendArrayBlock(parent.Value, length);
         return new CompositeResultElement(this, cursor);
+    }
+
+    /// <summary>
+    /// Gets a reference to the first byte of the row at <paramref name="cursor"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte GetRowReference(Cursor cursor) => ref _metaDb.RowRef(cursor);
+
+    /// <summary>
+    /// Creates an object for <paramref name="selectionSet"/>, assigns it to the undefined slot
+    /// at <paramref name="target"/>, whose row is <paramref name="targetRow"/>, and returns a
+    /// reference to its contiguous row block, or a null reference when the rows span several
+    /// chunks.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte InitializeNewObjectBlock(
+        ref byte targetRow,
+        Cursor target,
+        SelectionSet selectionSet,
+        out Cursor startCursor,
+        out int numberOfRows)
+    {
+        Debug.Assert(
+            _metaDb.GetElementTokenType(target) is ElementTokenType.None,
+            "Only an undefined slot can be initialized.");
+        Debug.Assert(
+            Unsafe.AreSame(ref targetRow, ref _metaDb.RowRef(target)),
+            "The row is not the row of the target.");
+
+        var template = selectionSet.ObjectTemplate;
+        Debug.Assert(template.Rows.Length > 0, "The selection set is in an invalid state.");
+
+        var selectionCount = selectionSet.Selections.Length;
+        numberOfRows = selectionCount + 1;
+        startCursor = default;
+
+        ref var blockStart = ref template.ConditionalSelections.IsEmpty
+            ? ref _metaDb.TryAppendObjectBlock(
+                template.Rows,
+                target.Value,
+                selectionCount,
+                out startCursor)
+            : ref Unsafe.NullRef<byte>();
+
+        if (Unsafe.IsNullRef(ref blockStart))
+        {
+            startCursor = AppendObjectBlockSlow(target, selectionSet);
+            blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows);
+        }
+
+        _shapeVersion++;
+        MetaDb.WriteReference(ref targetRow, startCursor);
+
+        return ref blockStart;
+    }
+
+    /// <summary>
+    /// Creates an array of <paramref name="length"/> undefined elements, assigns it to the
+    /// undefined slot at <paramref name="target"/>, whose row is <paramref name="targetRow"/>, and
+    /// returns a reference to its contiguous row block, or a null reference when the current chunk
+    /// has no room for the block and one more row.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref byte InitializeNewArrayBlock(
+        ref byte targetRow,
+        Cursor target,
+        int length,
+        out Cursor startCursor)
+    {
+        Debug.Assert(
+            _metaDb.GetElementTokenType(target) is ElementTokenType.None,
+            "Only an undefined slot can be initialized.");
+        Debug.Assert(
+            Unsafe.AreSame(ref targetRow, ref _metaDb.RowRef(target)),
+            "The row is not the row of the target.");
+
+        ref var blockStart = ref _metaDb.TryAppendArrayBlock(target.Value, length, out startCursor);
+
+        if (Unsafe.IsNullRef(ref blockStart))
+        {
+            startCursor = _metaDb.AppendArrayBlockSpanning(target.Value, length);
+        }
+
+        _shapeVersion++;
+        MetaDb.WriteReference(ref targetRow, startCursor);
+
+        return ref blockStart;
+    }
+
+    /// <summary>
+    /// Appends the rows of an object that has conditional selections or does not fit into the
+    /// current chunk together with one more row, and returns the cursor of its first row.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Cursor AppendObjectBlockSlow(Cursor parent, SelectionSet selectionSet)
+    {
+        var template = selectionSet.ObjectTemplate;
+
+        return template.ConditionalSelections.IsEmpty
+            ? _metaDb.AppendObjectBlock(template.Rows, parent.Value, excludedRowOffsets: [])
+            : AppendConditionalObjectBlock(parent, template, selectionSet.Selections);
     }
 
     /// <summary>
@@ -624,7 +832,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var obj = CreateObject(target, selectionSet, out objectContext);
         _shapeVersion++;
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: ElementTokenType.Reference,
             location: obj.Cursor.Value);
@@ -646,7 +854,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         var array = CreateArray(target, length);
         _shapeVersion++;
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: ElementTokenType.Reference,
             location: array.Cursor.Value);
@@ -659,7 +867,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     {
         TrackValueReplacement(target.Cursor);
         _shapeVersion++;
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: ElementTokenType.Reference,
             location: value.Cursor.Value);
@@ -692,7 +900,7 @@ public sealed partial class CompositeResultDocument : IDisposable
         if (tokenType is ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _shapeVersion++;
-            _metaDb.ReplacePreserveParent(
+            _metaDb.ReplaceValue(
                 cursor: target.Cursor,
                 tokenType: tokenType,
                 location: sourceCursor.Chunk,
@@ -702,7 +910,7 @@ public sealed partial class CompositeResultDocument : IDisposable
             return;
         }
 
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: tokenType,
             location: sourceRow.Location,
@@ -715,7 +923,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     internal void AssignNullValue(CompositeResultElement target)
     {
         TrackValueReplacement(target.Cursor);
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target.Cursor,
             tokenType: ElementTokenType.Null);
     }
@@ -755,8 +963,7 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Assigns the leaf value row <paramref name="source"/> to the slot at <paramref name="target"/>
-    /// without copying the value data. The row must be one that
-    /// <see cref="GetLeafValueState(Cursor, out DbRow)"/> classified as assignable.
+    /// without copying the value data. The source must hold an assignable leaf value.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void AssignLeafValue(Cursor target, in DbRow source)
@@ -764,13 +971,97 @@ public sealed partial class CompositeResultDocument : IDisposable
         Debug.Assert(IsAssignableLeafValue(source), "The source row must hold an assignable leaf value.");
 
         TrackValueReplacement(target);
-        _metaDb.ReplacePreserveParent(
+        _metaDb.ReplaceValue(
             cursor: target,
             tokenType: source.TokenType,
             location: source.Location,
             sizeOrLength: source.SizeOrLength,
             sourceDocumentId: source.SourceDocumentId,
             flags: source.Flags);
+    }
+
+    /// <summary>
+    /// Assigns the leaf values <paramref name="fieldValues"/> to the slots at
+    /// <paramref name="fieldRowOffsets"/> of the object at <paramref name="startCursor"/>, each as
+    /// <see cref="AssignLeafValue"/> does. The slots lie within the first
+    /// <paramref name="requiredRows"/> rows of the object. <paramref name="rows"/> must read the
+    /// rows of this document.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AssignLeafValues(
+        ref MetaDb.RowReader rows,
+        Cursor startCursor,
+        scoped ReadOnlySpan<int> fieldRowOffsets,
+        scoped ReadOnlySpan<LeafValuePayload> fieldValues,
+        int requiredRows)
+    {
+        ref var blockStart = ref rows.GetRow(startCursor);
+
+        if (requiredRows * DbRow.Size > rows.GetRemainingBytes(startCursor))
+        {
+            AssignLeafValuesAcrossChunks(startCursor, fieldRowOffsets, fieldValues);
+            return;
+        }
+
+        for (var j = 0; j < fieldRowOffsets.Length; j++)
+        {
+            ref var dstRow = ref Unsafe.Add(ref blockStart, fieldRowOffsets[j] * DbRow.Size);
+            fieldValues[j].WriteTo(this, ref blockStart, ref dstRow);
+        }
+    }
+
+    // Assigns the values of an object whose rows continue in the next chunk.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AssignLeafValuesAcrossChunks(
+        Cursor startCursor,
+        ReadOnlySpan<int> fieldRowOffsets,
+        ReadOnlySpan<LeafValuePayload> fieldValues)
+    {
+        var rows = CreateRowReader();
+        ref var blockStart = ref rows.GetRow(startCursor);
+
+        for (var j = 0; j < fieldRowOffsets.Length; j++)
+        {
+            ref var dstRow = ref rows.GetRow(startCursor + fieldRowOffsets[j]);
+            fieldValues[j].WriteTo(this, ref blockStart, ref dstRow);
+        }
+    }
+
+    /// <summary>
+    /// The value of an assignable leaf, without its parent, selection or slot flags.
+    /// </summary>
+    internal readonly struct LeafValuePayload
+    {
+        private readonly Vector128<byte> _value;
+
+        private static Vector128<byte> SlotMask
+            => Vector128.Create(DbRow.PreserveSlotMask, 0, 0, 0).AsByte();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal LeafValuePayload(in DbRow source)
+        {
+            Debug.Assert(IsAssignableLeafValue(source));
+            Debug.Assert(!source.HasComplexChildren);
+            ref var row = ref Unsafe.As<DbRow, byte>(ref Unsafe.AsRef(in source));
+            _value = Vector128.LoadUnsafe(ref row, DbRow.SelectionAndFlagsOffset) & ~SlotMask;
+        }
+
+        /// <summary>
+        /// Replaces the value of the slot at <paramref name="row"/> in the object whose first row
+        /// is <paramref name="blockStart"/>, as
+        /// <see cref="CompositeResultDocument.AssignLeafValue"/> does.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void WriteTo(CompositeResultDocument document, ref byte blockStart, ref byte row)
+        {
+            if (document.TrackValueReplacement(DbRow.ReadTokenType(ref row)))
+            {
+                MetaDb.ClearSharedFormattedBit(ref blockStart);
+            }
+
+            var slot = Vector128.LoadUnsafe(ref row, DbRow.SelectionAndFlagsOffset) & SlotMask;
+            (slot | _value).StoreUnsafe(ref row, DbRow.SelectionAndFlagsOffset);
+        }
     }
 
     /// <summary>
@@ -782,17 +1073,20 @@ public sealed partial class CompositeResultDocument : IDisposable
 
     /// <summary>
     /// Classifies the slot at <paramref name="cursor"/> for
-    /// <see cref="TryAssignLeafValue(Cursor, Cursor)"/> and gets its row.
+    /// <see cref="TryAssignLeafValue(Cursor, Cursor)"/> and gets its value if assignable.
     /// </summary>
-    internal LeafValueState GetLeafValueState(Cursor cursor, out DbRow row)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal LeafValueState GetLeafValueState(Cursor cursor, out LeafValuePayload value)
     {
-        row = _metaDb.Get(cursor);
+        var row = _metaDb.Get(cursor);
 
         if (IsAssignableLeafValue(row))
         {
+            value = new LeafValuePayload(in row);
             return LeafValueState.Assignable;
         }
 
+        value = default;
         return row.TokenType is ElementTokenType.Null
             or ElementTokenType.None
             or ElementTokenType.StartObject
@@ -899,7 +1193,7 @@ public sealed partial class CompositeResultDocument : IDisposable
     internal static int GetValueRowOffset(SelectionSet selectionSet, Selection selection)
     {
         Debug.Assert(selection.Id > selectionSet.Id);
-        return ((selection.Id - selectionSet.Id - 1) * 2) + 2;
+        return selection.Id - selectionSet.Id;
     }
 
     private void RegisterSource(SourceResultDocument source)
@@ -945,12 +1239,35 @@ public sealed partial class CompositeResultDocument : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TrackValueReplacement(Cursor target)
     {
-        if (_metaDb.GetElementTokenType(target, resolveReferences: false)
+        var replacedTokenType = _metaDb.GetElementTokenType(target, resolveReferences: false);
+
+        if (TrackValueReplacement(replacedTokenType))
+        {
+            _metaDb.ClearSharedFormattedBit(target);
+        }
+    }
+
+    // Counts the replacement of a value. Returns true when the caller must stop the object of
+    // the value from sharing its formatted JSON.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TrackValueReplacement(ElementTokenType replacedTokenType)
+    {
+        // An object that shares its formatted JSON has no empty slot.
+        if (replacedTokenType is ElementTokenType.None)
+        {
+            return false;
+        }
+
+        _valueVersion++;
+
+        if (replacedTokenType
             is ElementTokenType.Reference or ElementTokenType.StartObject or ElementTokenType.StartArray)
         {
             _layoutVersion++;
             _shapeVersion++;
         }
+
+        return _hasSharedFormattedObjects;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

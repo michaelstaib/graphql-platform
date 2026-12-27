@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -13,16 +12,23 @@ internal sealed class ExecutionState
     private const byte NodeStateNone = 0;
     private const byte NodeStateBacklog = 1;
     private const byte NodeStateSkipped = 2;
+    private const int InitialQueueCapacity = 8;
 
     private readonly List<ExecutionNode> _stack = [];
     private readonly List<ExecutionNode> _ready = [];
-    private readonly List<int> _trackedNodeStateSlots = [];
-    private readonly List<int> _trackedDependencySlots = [];
-    private readonly ConcurrentQueue<ExecutionNodeResult> _completedResults = new();
-    private readonly ConcurrentQueue<PendingMerge> _pendingMerges = new();
-    private Dictionary<int, Exception?>? _mergeFailures;
+    private readonly Lock _resultLock = new();
+    private readonly Lock _mergeLock = new();
+    private ExecutionNodeResult[] _completedResults = new ExecutionNodeResult[InitialQueueCapacity];
+    private ExecutionNodeResult[] _drainingResults = new ExecutionNodeResult[InitialQueueCapacity];
+    private int _completedResultCount;
+    private PendingMerge[] _pendingMerges = new PendingMerge[InitialQueueCapacity];
+    private PendingMerge[] _drainingMerges = new PendingMerge[InitialQueueCapacity];
+    private int _pendingMergeCount;
+    private HashSet<int>? _mergeFailures;
     private ExceptionDispatchInfo? _failure;
     private ulong[] _failedOrSkippedBitset = [];
+    private bool _hasSkippedNodes;
+    private bool _isReadyOrdered;
 
     private bool _collectTelemetry;
     private bool _processingCompletedEarly;
@@ -82,6 +88,11 @@ internal sealed class ExecutionState
         }
     }
 
+    /// <summary>
+    /// Gets whether at least one node or operation definition of the plan failed or was skipped.
+    /// </summary>
+    public bool HasSkippedNodes => _hasSkippedNodes;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsNodeSkipped(int nodeId)
     {
@@ -90,14 +101,22 @@ internal sealed class ExecutionState
             && (_failedOrSkippedBitset[index] & (1UL << (nodeId & 63))) != 0;
     }
 
+    /// <summary>
+    /// Resets the state of every node and fills the backlog with the nodes of
+    /// <paramref name="plan"/>. Must be called before a node of the plan is started or completed.
+    /// </summary>
     public void FillBacklog(IOperationPlan plan)
     {
         _ready.Clear();
         _backlogCount = 0;
-        ClearFailedOrSkippedBitset();
 
-        ResetNodeStates();
-        ResetRemainingDependencies();
+        if (_hasSkippedNodes)
+        {
+            _failedOrSkippedBitset.AsSpan().Clear();
+            _hasSkippedNodes = false;
+        }
+
+        ResetNodeSlots(plan.MaxNodeId + 1);
 
         switch (plan.Operation.Definition.Operation)
         {
@@ -148,16 +167,8 @@ internal sealed class ExecutionState
         _stack.Clear();
         _ready.Clear();
         _backlogCount = 0;
-        ClearFailedOrSkippedBitset();
 
-        ResetNodeStates();
-        ResetRemainingDependencies();
-
-        while (_completedResults.TryDequeue(out _))
-        {
-            // do nothing, just clear the queue
-        }
-
+        ClearCompletedResults();
         ClearPendingMerges();
         _mergeFailures?.Clear();
         _failure = null;
@@ -179,27 +190,50 @@ internal sealed class ExecutionState
     {
         Interlocked.Increment(ref _activeNodes);
 
-        if (node.Id < _remainingDependencies.Length)
+        var nodeId = node.Id;
+
+        if (nodeId < _remainingDependencies.Length)
         {
-            _remainingDependencies[node.Id] = -1;
+            _remainingDependencies[nodeId] = -1;
         }
 
-        RemoveFromBacklog(node.Id, NodeStateNone);
+        RemoveFromBacklog(nodeId, NodeStateNone);
         node.BeginExecute(context, cancellationToken);
     }
 
-    public void EnqueueForCompletion(ExecutionNodeResult result)
+    public void EnqueueForCompletion(in ExecutionNodeResult result)
     {
-        _completedResults.Enqueue(result);
+        lock (_resultLock)
+        {
+            var count = _completedResultCount;
+
+            if (count == _completedResults.Length)
+            {
+                Array.Resize(ref _completedResults, count * 2);
+            }
+
+            _completedResults[count] = result;
+            _completedResultCount = count + 1;
+        }
+
         Signal.Set();
     }
 
-    public bool TryDequeueCompletedResult(out ExecutionNodeResult result)
-        => _completedResults.TryDequeue(out result);
-
-    public void EnqueueMerge(PendingMerge merge)
+    public void EnqueueMerge(in PendingMerge merge)
     {
-        _pendingMerges.Enqueue(merge);
+        lock (_mergeLock)
+        {
+            var count = _pendingMergeCount;
+
+            if (count == _pendingMerges.Length)
+            {
+                Array.Resize(ref _pendingMerges, count * 2);
+            }
+
+            _pendingMerges[count] = merge;
+            _pendingMergeCount = count + 1;
+        }
+
         Signal.Set();
     }
 
@@ -207,25 +241,227 @@ internal sealed class ExecutionState
     /// Enqueues a merge without signaling the executor.
     /// The node must report its completion afterwards, which signals the executor.
     /// </summary>
-    public void EnqueueMergeBeforeCompletion(PendingMerge merge)
-        => _pendingMerges.Enqueue(merge);
+    public void EnqueueMergeBeforeCompletion(in PendingMerge merge)
+    {
+        lock (_mergeLock)
+        {
+            var count = _pendingMergeCount;
+
+            if (count == _pendingMerges.Length)
+            {
+                Array.Resize(ref _pendingMerges, count * 2);
+            }
+
+            _pendingMerges[count] = merge;
+            _pendingMergeCount = count + 1;
+        }
+    }
+
+    public bool TryDequeueCompletedResult(out ExecutionNodeResult result)
+    {
+        lock (_resultLock)
+        {
+            if (_completedResultCount == 0)
+            {
+                result = default;
+                return false;
+            }
+
+            result = _completedResults[0];
+            _completedResultCount--;
+
+            if (_completedResultCount > 0)
+            {
+                Array.Copy(_completedResults, 1, _completedResults, 0, _completedResultCount);
+            }
+
+            _completedResults[_completedResultCount] = default;
+            return true;
+        }
+    }
 
     public bool TryDequeuePendingMerge(out PendingMerge merge)
-        => _pendingMerges.TryDequeue(out merge);
+    {
+        lock (_mergeLock)
+        {
+            if (_pendingMergeCount == 0)
+            {
+                merge = default;
+                return false;
+            }
 
-    public void ApplyMerge(OperationPlanContext context, PendingMerge merge)
+            merge = _pendingMerges[0];
+            _pendingMergeCount--;
+
+            if (_pendingMergeCount > 0)
+            {
+                Array.Copy(_pendingMerges, 1, _pendingMerges, 0, _pendingMergeCount);
+            }
+
+            _pendingMerges[_pendingMergeCount] = default;
+            return true;
+        }
+    }
+
+    public void DrainPendingMerges(OperationPlanContext context)
+    {
+        while (Volatile.Read(ref _pendingMergeCount) != 0)
+        {
+            PendingMerge[] batch;
+            int count;
+
+            lock (_mergeLock)
+            {
+                count = _pendingMergeCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _pendingMerges;
+                _pendingMerges = _drainingMerges;
+                _drainingMerges = batch;
+                _pendingMergeCount = 0;
+            }
+
+            var next = 0;
+
+            try
+            {
+                while (next < count)
+                {
+                    ApplyMerge(context, in batch[next++]);
+                }
+            }
+            finally
+            {
+                // Merges are left only when an exception ended the loop. They are never applied.
+                while (next < count)
+                {
+                    batch[next++].DisposeUnmerged();
+                }
+
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void DrainCompletedResults(OperationPlanContext context, IOperationPlan plan)
+    {
+        while (Volatile.Read(ref _completedResultCount) != 0)
+        {
+            ExecutionNodeResult[] batch;
+            int count;
+
+            lock (_resultLock)
+            {
+                count = _completedResultCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _completedResults;
+                _completedResults = _drainingResults;
+                _drainingResults = batch;
+                _completedResultCount = 0;
+            }
+
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    DrainPendingMerges(context);
+                    ref var result = ref batch[i];
+
+                    if (_mergeFailures?.Remove(result.Id) is true)
+                    {
+                        result = result with { Status = ExecutionStatus.Failed };
+                    }
+
+                    var node = plan.GetNodeById(result.Id);
+                    CompleteNode(plan, node, in result);
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void DrainCompletedResultsWithoutMerges(IOperationPlan plan)
+    {
+        while (Volatile.Read(ref _completedResultCount) != 0)
+        {
+            ExecutionNodeResult[] batch;
+            int count;
+
+            lock (_resultLock)
+            {
+                count = _completedResultCount;
+
+                if (count == 0)
+                {
+                    return;
+                }
+
+                batch = _completedResults;
+                _completedResults = _drainingResults;
+                _drainingResults = batch;
+                _completedResultCount = 0;
+            }
+
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    ref readonly var result = ref batch[i];
+                    var node = plan.GetNodeById(result.Id);
+                    CompleteNode(plan, node, in result);
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
+        }
+    }
+
+    public void ApplyMerge(OperationPlanContext context, in PendingMerge merge)
+    {
+        var next = 0;
+        var pathsReturned = false;
+
+        try
+        {
+            do
+            {
+                pathsReturned = ApplyMerge(context, in merge, ref next);
+            }
+            while (merge.HasItemsLeft(next));
+        }
+        finally
+        {
+            merge.ReleaseItems(context, pathsReturned);
+        }
+    }
+
+    private bool ApplyMerge(OperationPlanContext context, in PendingMerge merge, ref int next)
     {
         try
         {
-            merge.Apply(context);
+            return merge.Apply(context, ref next);
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
-            MarkMergeFailed(merge.Node.Id, exception: null);
+            MarkMergeFailed(merge.Node.Id);
         }
         catch (Exception exception)
         {
-            MarkMergeFailed(merge.Node.Id, exception);
+            MarkMergeFailed(merge.Node.Id);
 
             try
             {
@@ -242,6 +478,8 @@ internal sealed class ExecutionState
                 CancelProcessing();
             }
         }
+
+        return false;
     }
 
     /// <summary>
@@ -249,24 +487,10 @@ internal sealed class ExecutionState
     /// </summary>
     public void ThrowIfFailed() => _failure?.Throw();
 
-    public ExecutionNodeResult ApplyPendingMergeFailure(ExecutionNodeResult result)
-    {
-        if (_mergeFailures is not null
-            && _mergeFailures.Remove(result.Id, out var exception))
-        {
-            return result with
-            {
-                Status = ExecutionStatus.Failed,
-                Exception = exception
-            };
-        }
-
-        return result;
-    }
-
     public void CancelProcessing()
     {
         _processingCompletedEarly = true;
+        Signal.TryResetToIdle();
 
         if (!_cts.IsCancellationRequested)
         {
@@ -277,27 +501,27 @@ internal sealed class ExecutionState
     public void CompleteNode(
         IOperationPlan plan,
         ExecutionNode node,
-        ExecutionNodeResult result)
+        in ExecutionNodeResult result)
     {
         Interlocked.Decrement(ref _activeNodes);
 
-        if (_collectTelemetry)
+        if (result.Telemetry is { } telemetry)
         {
             Traces.TryAdd(
                 result.Id,
                 new ExecutionNodeTrace
                 {
                     Id = result.Id,
-                    SpanId = result.Activity?.SpanId.ToHexString(),
+                    SpanId = telemetry.Activity?.SpanId.ToHexString(),
                     Status = result.Status,
-                    Duration = result.Duration,
-                    VariableSets = result.VariableValueSets,
-                    Transport = result.TransportDetails.Uri is not null
-                        && result.TransportDetails.ContentType is not null
+                    Duration = telemetry.Duration,
+                    VariableSets = telemetry.VariableValueSets,
+                    Transport = telemetry.TransportDetails.Uri is not null
+                        && telemetry.TransportDetails.ContentType is not null
                             ? new ExecutionNodeTransportTrace
                             {
-                                Uri = result.TransportDetails.Uri,
-                                ContentType = result.TransportDetails.ContentType
+                                Uri = telemetry.TransportDetails.Uri,
+                                ContentType = telemetry.TransportDetails.ContentType
                             }
                             : null
                 });
@@ -359,7 +583,7 @@ internal sealed class ExecutionState
                 if (remainingDependencies == 1)
                 {
                     _remainingDependencies[executionNode.Id] = 0;
-                    _ready.Add(executionNode);
+                    AddReady(executionNode);
                 }
                 else if (remainingDependencies > 1)
                 {
@@ -381,6 +605,13 @@ internal sealed class ExecutionState
 
         while (_stack.TryPop(out var current))
         {
+            // A node is pushed once per path that skips it, but its dependents count it once.
+            if (current.Id < _nodeStates.Length
+                && _nodeStates[current.Id] == NodeStateSkipped)
+            {
+                continue;
+            }
+
             MarkNodeAsSkipped(current.Id);
 
             // When a batch node is skipped without executing, every operation
@@ -473,7 +704,7 @@ internal sealed class ExecutionState
                         }
                         else
                         {
-                            _ready.Add(dependentNode);
+                            AddReady(dependentNode);
                         }
                     }
                     else if (remaining > 1)
@@ -532,101 +763,73 @@ internal sealed class ExecutionState
             return false;
         }
 
-        var isSorted = true;
-        var previousId = int.MinValue;
-        var readyCount = _ready.Count;
-
-        foreach (var node in _ready)
+        if (!_isReadyOrdered)
         {
-            if (node.Id < _remainingDependencies.Length
-                && _remainingDependencies[node.Id] == 0)
-            {
-                if (node.Id < previousId)
-                {
-                    isSorted = false;
-                }
-
-                previousId = node.Id;
-            }
+            OrderReadyNodes();
         }
 
-        if (isSorted)
-        {
-            var enqueuedAny = false;
+        var startedAny = false;
 
-            for (var i = 0; i < readyCount; i++)
-            {
-                var node = _ready[i];
-
-                if (node.Id < _remainingDependencies.Length
-                    && _remainingDependencies[node.Id] == 0)
-                {
-                    StartNode(context, node, cancellationToken);
-                    enqueuedAny = true;
-                }
-            }
-
-            _ready.Clear();
-            return enqueuedAny;
-        }
-
-        _stack.Clear();
-
-        for (var i = 0; i < readyCount; i++)
+        for (var i = 0; i < _ready.Count; i++)
         {
             var node = _ready[i];
 
-            if (node.Id < _remainingDependencies.Length
-                && _remainingDependencies[node.Id] == 0)
+            // The count is negative when the node was started or skipped after it became ready.
+            if (_remainingDependencies[node.Id] == 0)
             {
-                _stack.Push(node);
+                StartNode(context, node, cancellationToken);
+                startedAny = true;
             }
         }
 
         _ready.Clear();
-
-        if (_stack.Count == 0)
-        {
-            return false;
-        }
-
-        if (_stack.Count > 1)
-        {
-            _stack.Sort(static (a, b) => a.Id.CompareTo(b.Id));
-        }
-
-        foreach (var node in _stack)
-        {
-            StartNode(context, node, cancellationToken);
-        }
-
-        return true;
+        return startedAny;
     }
 
-    private void EnsureDependencyCapacity(int minCapacity)
+    /// <summary>
+    /// Removes the ready nodes that can no longer start and brings the others into ascending order
+    /// of their IDs.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void OrderReadyNodes()
     {
-        if (_remainingDependencies.Length >= minCapacity)
+        var count = 0;
+        var isOrdered = true;
+
+        for (var i = 0; i < _ready.Count; i++)
         {
-            return;
+            var node = _ready[i];
+
+            if (_remainingDependencies[node.Id] != 0)
+            {
+                continue;
+            }
+
+            if (count > 0 && _ready[count - 1].Id > node.Id)
+            {
+                isOrdered = false;
+            }
+
+            _ready[count++] = node;
         }
 
-        var newCapacity = _remainingDependencies.Length == 0 ? 8 : _remainingDependencies.Length;
+        _ready.RemoveRange(count, _ready.Count - count);
 
-        while (newCapacity < minCapacity)
+        if (!isOrdered)
         {
-            newCapacity *= 2;
+            _ready.Sort(static (a, b) => a.Id.CompareTo(b.Id));
         }
+    }
 
-        var dependencies = ArrayPool<int>.Shared.Rent(newCapacity);
-        dependencies.AsSpan().Fill(-1);
-
-        if (_remainingDependencies.Length > 0)
-        {
-            Array.Copy(_remainingDependencies, dependencies, _remainingDependencies.Length);
-            ArrayPool<int>.Shared.Return(_remainingDependencies);
-        }
-
-        _remainingDependencies = dependencies;
+    /// <summary>
+    /// Adds a node whose dependencies are resolved and records whether the ready nodes are still
+    /// in ascending order of their IDs.
+    /// </summary>
+    private void AddReady(ExecutionNode node)
+    {
+        var count = _ready.Count;
+        _isReadyOrdered = count == 0 || (_isReadyOrdered && _ready[count - 1].Id < node.Id);
+        _ready.Add(node);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -655,46 +858,71 @@ internal sealed class ExecutionState
     {
         var nodeId = node.Id;
 
-        if (nodeId >= _nodeStates.Length)
-        {
-            EnsureNodeStateCapacity(nodeId + 1);
-        }
-
         if (_nodeStates[nodeId] == NodeStateBacklog)
         {
             return;
-        }
-
-        if (_nodeStates[nodeId] == NodeStateNone)
-        {
-            _trackedNodeStateSlots.Add(nodeId);
         }
 
         _nodeStates[nodeId] = NodeStateBacklog;
         _backlogCount++;
 
         var remainingDependencies = node.Dependencies.Length + node.OptionalDependencies.Length;
-        EnsureDependencyCapacity(nodeId + 1);
         _remainingDependencies[nodeId] = remainingDependencies;
-        _trackedDependencySlots.Add(nodeId);
 
         if (remainingDependencies == 0)
         {
-            _ready.Add(node);
+            AddReady(node);
         }
     }
 
-    private void MarkMergeFailed(int nodeId, Exception? exception)
+    private void MarkMergeFailed(int nodeId)
     {
         _mergeFailures ??= [];
-        _mergeFailures[nodeId] = exception;
+        _mergeFailures.Add(nodeId);
+    }
+
+    private void ClearCompletedResults()
+    {
+        lock (_resultLock)
+        {
+            if (_completedResultCount > 0)
+            {
+                _completedResults.AsSpan(0, _completedResultCount).Clear();
+                _completedResultCount = 0;
+            }
+        }
     }
 
     private void ClearPendingMerges()
     {
-        while (_pendingMerges.TryDequeue(out var merge))
+        PendingMerge[]? batch = null;
+        var count = 0;
+
+        lock (_mergeLock)
         {
-            merge.DisposeUnmerged();
+            if (_pendingMergeCount > 0)
+            {
+                count = _pendingMergeCount;
+                batch = _pendingMerges;
+                _pendingMerges = _drainingMerges;
+                _drainingMerges = batch;
+                _pendingMergeCount = 0;
+            }
+        }
+
+        if (batch is not null)
+        {
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    batch[i].DisposeUnmerged();
+                }
+            }
+            finally
+            {
+                batch.AsSpan(0, count).Clear();
+            }
         }
     }
 
@@ -710,60 +938,32 @@ internal sealed class ExecutionState
         return true;
     }
 
-    private void ResetNodeStates()
+    private void ResetNodeSlots(int slotCount)
     {
-        if (_trackedNodeStateSlots.Count == 0)
+        if (_nodeStates.Length < slotCount)
         {
-            return;
+            RentLarger(ref _nodeStates, slotCount);
         }
 
-        foreach (var slot in _trackedNodeStateSlots)
+        if (_remainingDependencies.Length < slotCount)
         {
-            _nodeStates[slot] = NodeStateNone;
+            RentLarger(ref _remainingDependencies, slotCount);
         }
 
-        _trackedNodeStateSlots.Clear();
+        _nodeStates.AsSpan(0, slotCount).Fill(NodeStateNone);
+        _remainingDependencies.AsSpan(0, slotCount).Fill(-1);
     }
 
-    private void ResetRemainingDependencies()
+    private static void RentLarger<T>(ref T[] slots, int slotCount)
     {
-        if (_trackedDependencySlots.Count == 0)
+        var larger = ArrayPool<T>.Shared.Rent(slotCount);
+
+        if (slots.Length > 0)
         {
-            return;
+            ArrayPool<T>.Shared.Return(slots);
         }
 
-        foreach (var slot in _trackedDependencySlots)
-        {
-            _remainingDependencies[slot] = -1;
-        }
-
-        _trackedDependencySlots.Clear();
-    }
-
-    private void EnsureNodeStateCapacity(int minCapacity)
-    {
-        if (_nodeStates.Length >= minCapacity)
-        {
-            return;
-        }
-
-        var newCapacity = _nodeStates.Length == 0 ? 8 : _nodeStates.Length;
-
-        while (newCapacity < minCapacity)
-        {
-            newCapacity *= 2;
-        }
-
-        var nodeStates = ArrayPool<byte>.Shared.Rent(newCapacity);
-        nodeStates.AsSpan().Clear();
-
-        if (_nodeStates.Length > 0)
-        {
-            Array.Copy(_nodeStates, nodeStates, _nodeStates.Length);
-            ArrayPool<byte>.Shared.Return(_nodeStates);
-        }
-
-        _nodeStates = nodeStates;
+        slots = larger;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -777,6 +977,7 @@ internal sealed class ExecutionState
         }
 
         _failedOrSkippedBitset[index] |= 1UL << (nodeId & 63);
+        _hasSkippedNodes = true;
     }
 
     private void EnsureFailedOrSkippedCapacity(int minWordCount)
@@ -798,13 +999,5 @@ internal sealed class ExecutionState
         }
 
         _failedOrSkippedBitset = newBitset;
-    }
-
-    private void ClearFailedOrSkippedBitset()
-    {
-        if (_failedOrSkippedBitset.Length > 0)
-        {
-            _failedOrSkippedBitset.AsSpan().Clear();
-        }
     }
 }

@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace HotChocolate.Fusion.Transport.Http;
 
@@ -11,14 +12,14 @@ namespace HotChocolate.Fusion.Transport.Http;
 internal struct JsonRootEndScanner
 {
     private const int BlockSize = 64;
+    private const int SmallBlockSize = 16;
     private const ulong OddBits = 0xAAAAAAAAAAAAAAAA;
+    private const uint OddBits16 = 0xAAAAu;
 
     private int _depth;
     private bool _inString;
     private bool _escaped;
     private bool _completed;
-
-    private static ReadOnlySpan<byte> StructuralBytes => "\"{}[]"u8;
 
     private static ReadOnlySpan<byte> WhitespaceBytes => " \t\r\n"u8;
 
@@ -37,13 +38,28 @@ internal struct JsonRootEndScanner
 
         var i = 0;
 
-        if (Vector128.IsHardwareAccelerated && span.Length >= BlockSize)
+        if (Vector128.IsHardwareAccelerated)
         {
-            var end = ScanBlocks(span, out i);
-
-            if (_completed)
+            if (span.Length >= BlockSize)
             {
-                return end;
+                var end = Vector256.IsHardwareAccelerated
+                    ? ScanBlocks256(span, out i)
+                    : ScanBlocks128(span, out i);
+
+                if (_completed)
+                {
+                    return end;
+                }
+            }
+
+            if (span.Length - i >= SmallBlockSize)
+            {
+                var end = ScanBlocks16(span, i, out i);
+
+                if (_completed)
+                {
+                    return end;
+                }
             }
         }
 
@@ -56,12 +72,7 @@ internal struct JsonRootEndScanner
     public static bool IsWhitespace(ReadOnlySpan<byte> span)
         => span.IndexOfAnyExcept(WhitespaceBytes) < 0;
 
-    /// <summary>
-    /// Scans the blocks of <see cref="BlockSize"/> bytes that <paramref name="span"/> holds in full,
-    /// with the result of <see cref="Scan"/>. <paramref name="scanned"/> is the number of bytes
-    /// that were scanned when the scan has not completed.
-    /// </summary>
-    private int ScanBlocks(ReadOnlySpan<byte> span, out int scanned)
+    private int ScanBlocks128(ReadOnlySpan<byte> span, out int scanned)
     {
         ref var start = ref MemoryMarshal.GetReference(span);
         var lastBlock = span.Length - BlockSize;
@@ -70,48 +81,99 @@ internal struct JsonRootEndScanner
         var nextIsEscaped = _escaped ? 1UL : 0UL;
         var i = 0;
 
+        var vQuote = Vector128.Create((byte)'"');
+        var vBackslash = Vector128.Create((byte)'\\');
+        var vLower = Vector128.Create((byte)0x20);
+        var vOpen = Vector128.Create((byte)'{');
+        var vClose = Vector128.Create((byte)'}');
+
         for (; i <= lastBlock; i += BlockSize)
         {
             ref var block = ref Unsafe.Add(ref start, i);
-            var quotes = Mask(ref block, (byte)'"');
-            var backslashes = Mask(ref block, (byte)'\\');
+            var v0 = Vector128.LoadUnsafe(ref block);
+            var v1 = Vector128.LoadUnsafe(ref block, 16);
+            var v2 = Vector128.LoadUnsafe(ref block, 32);
+            var v3 = Vector128.LoadUnsafe(ref block, 48);
 
-            if ((quotes | (backslashes >> (BlockSize - 1)) | ~inString) == 0)
+            var anyBackslash = Vector128.Equals(v0, vBackslash)
+                | Vector128.Equals(v1, vBackslash)
+                | Vector128.Equals(v2, vBackslash)
+                | Vector128.Equals(v3, vBackslash);
+
+            var quotes = CombineMasks128(
+                Vector128.Equals(v0, vQuote),
+                Vector128.Equals(v1, vQuote),
+                Vector128.Equals(v2, vQuote),
+                Vector128.Equals(v3, vQuote));
+
+            if (anyBackslash == Vector128<byte>.Zero)
             {
-                // The block lies inside a string and does not escape the first byte of the next block,
-                // like the blocks after it that neither have a quote nor end with a backslash.
-                nextIsEscaped = 0;
-
-                while (i + BlockSize <= lastBlock && IsStringContent(ref Unsafe.Add(ref start, i + BlockSize)))
+                if ((quotes | ~inString) == 0)
                 {
-                    i += BlockSize;
+                    nextIsEscaped = 0;
+
+                    while (i + BlockSize <= lastBlock
+                        && IsStringContent128(ref Unsafe.Add(ref start, i + BlockSize), vQuote))
+                    {
+                        i += BlockSize;
+                    }
+
+                    continue;
                 }
 
-                continue;
-            }
-
-            if (backslashes == 0)
-            {
                 quotes &= ~nextIsEscaped;
                 nextIsEscaped = 0;
             }
             else
             {
+                var backslashes = CombineMasks128(
+                    Vector128.Equals(v0, vBackslash),
+                    Vector128.Equals(v1, vBackslash),
+                    Vector128.Equals(v2, vBackslash),
+                    Vector128.Equals(v3, vBackslash));
+
+                if ((quotes | (backslashes >> 63) | ~inString) == 0)
+                {
+                    nextIsEscaped = 0;
+                    continue;
+                }
+
                 var potentialEscape = backslashes & ~nextIsEscaped;
                 var escapeAndTerminalCode = (((potentialEscape << 1) | OddBits) - potentialEscape) ^ OddBits;
                 quotes &= ~(escapeAndTerminalCode ^ (backslashes | nextIsEscaped));
                 nextIsEscaped = (escapeAndTerminalCode & backslashes) >> 63;
             }
 
-            // A bit of inStringBits is set for an opening quote and the bytes of its string.
             var inStringBits = PrefixXor(quotes) ^ inString;
             inString = (ulong)((long)inStringBits >> 63);
+            var notInString = ~inStringBits;
 
-            var opens = BracketMask(ref block, (byte)'{') & ~inStringBits;
-            var closes = BracketMask(ref block, (byte)'}') & ~inStringBits;
+            v0 |= vLower;
+            v1 |= vLower;
+            v2 |= vLower;
+            v3 |= vLower;
+
+            var opens = CombineMasks128(
+                Vector128.Equals(v0, vOpen),
+                Vector128.Equals(v1, vOpen),
+                Vector128.Equals(v2, vOpen),
+                Vector128.Equals(v3, vOpen)) & notInString;
+
+            var closes = CombineMasks128(
+                Vector128.Equals(v0, vClose),
+                Vector128.Equals(v1, vClose),
+                Vector128.Equals(v2, vClose),
+                Vector128.Equals(v3, vClose)) & notInString;
+
+            if (closes == 0)
+            {
+                depth += BitOperations.PopCount(opens);
+                continue;
+            }
+
             var closeCount = BitOperations.PopCount(closes);
 
-            if (depth > closeCount || closeCount == 0)
+            if (depth > closeCount)
             {
                 depth += BitOperations.PopCount(opens) - closeCount;
                 continue;
@@ -147,184 +209,324 @@ internal struct JsonRootEndScanner
         return -1;
     }
 
-    private int ScanScalar(ReadOnlySpan<byte> span, int i)
+    private int ScanBlocks256(ReadOnlySpan<byte> span, out int scanned)
     {
-        while (i < span.Length)
+        ref var start = ref MemoryMarshal.GetReference(span);
+        var lastBlock = span.Length - BlockSize;
+        var depth = _depth;
+        var inString = _inString ? ulong.MaxValue : 0UL;
+        var nextIsEscaped = _escaped ? 1UL : 0UL;
+        var i = 0;
+
+        var vQuote = Vector256.Create((byte)'"');
+        var vBackslash = Vector256.Create((byte)'\\');
+        var vLower = Vector256.Create((byte)0x20);
+        var vOpen = Vector256.Create((byte)'{');
+        var vClose = Vector256.Create((byte)'}');
+
+        for (; i <= lastBlock; i += BlockSize)
         {
-            if (_inString)
+            ref var block = ref Unsafe.Add(ref start, i);
+            var v0 = Vector256.LoadUnsafe(ref block);
+            var v1 = Vector256.LoadUnsafe(ref block, 32);
+
+            var anyBackslash = Vector256.Equals(v0, vBackslash) | Vector256.Equals(v1, vBackslash);
+            var quotes = CombineMasks256(
+                Vector256.Equals(v0, vQuote),
+                Vector256.Equals(v1, vQuote));
+
+            if (anyBackslash == Vector256<byte>.Zero)
             {
-                if (_escaped)
+                if ((quotes | ~inString) == 0)
                 {
-                    _escaped = false;
-                    i++;
+                    nextIsEscaped = 0;
+
+                    while (i + BlockSize <= lastBlock
+                        && IsStringContent256(ref Unsafe.Add(ref start, i + BlockSize), vQuote))
+                    {
+                        i += BlockSize;
+                    }
+
                     continue;
                 }
 
-                var next = span[i..].IndexOfAny((byte)'"', (byte)'\\');
+                quotes &= ~nextIsEscaped;
+                nextIsEscaped = 0;
+            }
+            else
+            {
+                var backslashes = CombineMasks256(
+                    Vector256.Equals(v0, vBackslash),
+                    Vector256.Equals(v1, vBackslash));
 
-                if (next < 0)
+                if ((quotes | (backslashes >> 63) | ~inString) == 0)
                 {
-                    return -1;
-                }
-
-                i += next;
-
-                if (span[i] == (byte)'\\')
-                {
-                    _escaped = true;
-                    i++;
+                    nextIsEscaped = 0;
                     continue;
                 }
 
-                _inString = false;
-                i++;
+                var potentialEscape = backslashes & ~nextIsEscaped;
+                var escapeAndTerminalCode = (((potentialEscape << 1) | OddBits) - potentialEscape) ^ OddBits;
+                quotes &= ~(escapeAndTerminalCode ^ (backslashes | nextIsEscaped));
+                nextIsEscaped = (escapeAndTerminalCode & backslashes) >> 63;
+            }
+
+            var inStringBits = PrefixXor(quotes) ^ inString;
+            inString = (ulong)((long)inStringBits >> 63);
+            var notInString = ~inStringBits;
+
+            v0 |= vLower;
+            v1 |= vLower;
+
+            var opens = CombineMasks256(
+                Vector256.Equals(v0, vOpen),
+                Vector256.Equals(v1, vOpen)) & notInString;
+
+            var closes = CombineMasks256(
+                Vector256.Equals(v0, vClose),
+                Vector256.Equals(v1, vClose)) & notInString;
+
+            if (closes == 0)
+            {
+                depth += BitOperations.PopCount(opens);
                 continue;
             }
 
-            var structural = span[i..].IndexOfAny(StructuralBytes);
+            var closeCount = BitOperations.PopCount(closes);
 
-            if (structural < 0)
+            if (depth > closeCount)
             {
-                return -1;
+                depth += BitOperations.PopCount(opens) - closeCount;
+                continue;
             }
 
-            i += structural;
+            var structural = opens | closes;
 
-            switch (span[i])
+            while (structural != 0)
             {
-                case (byte)'"':
-                    _inString = true;
-                    break;
+                var index = BitOperations.TrailingZeroCount(structural);
 
-                case (byte)'{':
-                case (byte)'[':
-                    _depth++;
-                    break;
+                if ((closes & (1UL << index)) == 0)
+                {
+                    depth++;
+                }
+                else if (--depth <= 0)
+                {
+                    _depth = depth;
+                    _completed = true;
+                    scanned = i;
+                    return depth == 0 ? i + index + 1 : -1;
+                }
 
-                default:
-                    _depth--;
-
-                    if (_depth == 0)
-                    {
-                        _completed = true;
-                        return i + 1;
-                    }
-
-                    if (_depth < 0)
-                    {
-                        _completed = true;
-                        return -1;
-                    }
-
-                    break;
+                structural &= structural - 1;
             }
-
-            i++;
         }
 
+        _depth = depth;
+        _inString = inString != 0;
+        _escaped = nextIsEscaped != 0;
+        scanned = i;
         return -1;
     }
 
-    /// <summary>
-    /// Gets a bit for every byte of the block at <paramref name="block"/> that is <paramref name="value"/>.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong Mask(ref byte block, byte value)
+    private int ScanBlocks16(ReadOnlySpan<byte> span, int i, out int scanned)
     {
-        if (Vector256.IsHardwareAccelerated)
-        {
-            var search = Vector256.Create(value);
-            var m0 = Vector256.Equals(Vector256.LoadUnsafe(ref block), search).ExtractMostSignificantBits();
-            var m1 = Vector256.Equals(Vector256.LoadUnsafe(ref block, 32), search).ExtractMostSignificantBits();
+        ref var start = ref MemoryMarshal.GetReference(span);
+        var lastBlock = span.Length - SmallBlockSize;
+        var depth = _depth;
+        var inString = _inString ? 0xFFFFu : 0u;
+        var nextIsEscaped = _escaped ? 1u : 0u;
 
-            return m0 | ((ulong)m1 << 32);
-        }
-        else
-        {
-            var search = Vector128.Create(value);
-            var m0 = Vector128.Equals(Vector128.LoadUnsafe(ref block), search).ExtractMostSignificantBits();
-            var m1 = Vector128.Equals(Vector128.LoadUnsafe(ref block, 16), search).ExtractMostSignificantBits();
-            var m2 = Vector128.Equals(Vector128.LoadUnsafe(ref block, 32), search).ExtractMostSignificantBits();
-            var m3 = Vector128.Equals(Vector128.LoadUnsafe(ref block, 48), search).ExtractMostSignificantBits();
+        var vQuote = Vector128.Create((byte)'"');
+        var vBackslash = Vector128.Create((byte)'\\');
+        var vLower = Vector128.Create((byte)0x20);
+        var vOpen = Vector128.Create((byte)'{');
+        var vClose = Vector128.Create((byte)'}');
 
-            return m0 | ((ulong)m1 << 16) | ((ulong)m2 << 32) | ((ulong)m3 << 48);
+        for (; i <= lastBlock; i += SmallBlockSize)
+        {
+            var v = Vector128.LoadUnsafe(ref Unsafe.Add(ref start, i));
+            var quotes = Vector128.Equals(v, vQuote).ExtractMostSignificantBits();
+            var backslashes = Vector128.Equals(v, vBackslash).ExtractMostSignificantBits();
+
+            if (backslashes == 0)
+            {
+                quotes &= ~nextIsEscaped;
+                nextIsEscaped = 0;
+            }
+            else
+            {
+                var potentialEscape = backslashes & ~nextIsEscaped;
+                var escapeAndTerminalCode = (((potentialEscape << 1) | OddBits16) - potentialEscape) ^ OddBits16;
+                quotes &= ~(escapeAndTerminalCode ^ (backslashes | nextIsEscaped)) & 0xFFFFu;
+                nextIsEscaped = (escapeAndTerminalCode & backslashes) >> 15;
+            }
+
+            var inStringBits = (PrefixXor16(quotes) ^ inString) & 0xFFFFu;
+            inString = (inStringBits & 0x8000u) != 0 ? 0xFFFFu : 0u;
+            var notInString = ~inStringBits;
+
+            var lowered = v | vLower;
+            var opens = Vector128.Equals(lowered, vOpen).ExtractMostSignificantBits() & notInString;
+            var closes = Vector128.Equals(lowered, vClose).ExtractMostSignificantBits() & notInString;
+
+            if (closes == 0)
+            {
+                depth += BitOperations.PopCount(opens);
+                continue;
+            }
+
+            var closeCount = BitOperations.PopCount(closes);
+
+            if (depth > closeCount)
+            {
+                depth += BitOperations.PopCount(opens) - closeCount;
+                continue;
+            }
+
+            var structural = opens | closes;
+
+            while (structural != 0)
+            {
+                var index = BitOperations.TrailingZeroCount(structural);
+
+                if ((closes & (1u << index)) == 0)
+                {
+                    depth++;
+                }
+                else if (--depth <= 0)
+                {
+                    _depth = depth;
+                    _completed = true;
+                    scanned = i;
+                    return depth == 0 ? i + index + 1 : -1;
+                }
+
+                structural &= structural - 1;
+            }
         }
+
+        _depth = depth;
+        _inString = inString != 0;
+        _escaped = nextIsEscaped != 0;
+        scanned = i;
+        return -1;
     }
 
-    /// <summary>
-    /// Gets a bit for every byte of the block at <paramref name="block"/> that is the curly bracket
-    /// <paramref name="curlyBracket"/> or the square bracket of the same direction.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong BracketMask(ref byte block, byte curlyBracket)
+    private int ScanScalar(ReadOnlySpan<byte> span, int i)
     {
-        // '{' and '[' as well as '}' and ']' only differ in bit 0x20.
-        if (Vector256.IsHardwareAccelerated)
-        {
-            var search = Vector256.Create(curlyBracket);
-            var lowerCase = Vector256.Create((byte)0x20);
-            var v0 = Vector256.LoadUnsafe(ref block) | lowerCase;
-            var v1 = Vector256.LoadUnsafe(ref block, 32) | lowerCase;
-            var m0 = Vector256.Equals(v0, search).ExtractMostSignificantBits();
-            var m1 = Vector256.Equals(v1, search).ExtractMostSignificantBits();
+        ref var start = ref MemoryMarshal.GetReference(span);
+        var length = span.Length;
+        var depth = _depth;
+        var inString = _inString;
+        var escaped = _escaped;
 
-            return m0 | ((ulong)m1 << 32);
-        }
-        else
+        for (; i < length; i++)
         {
-            var search = Vector128.Create(curlyBracket);
-            var lowerCase = Vector128.Create((byte)0x20);
-            var v0 = Vector128.LoadUnsafe(ref block) | lowerCase;
-            var v1 = Vector128.LoadUnsafe(ref block, 16) | lowerCase;
-            var v2 = Vector128.LoadUnsafe(ref block, 32) | lowerCase;
-            var v3 = Vector128.LoadUnsafe(ref block, 48) | lowerCase;
-            var m0 = Vector128.Equals(v0, search).ExtractMostSignificantBits();
-            var m1 = Vector128.Equals(v1, search).ExtractMostSignificantBits();
-            var m2 = Vector128.Equals(v2, search).ExtractMostSignificantBits();
-            var m3 = Vector128.Equals(v3, search).ExtractMostSignificantBits();
+            var b = Unsafe.Add(ref start, i);
 
-            return m0 | ((ulong)m1 << 16) | ((ulong)m2 << 32) | ((ulong)m3 << 48);
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (b == (byte)'\\')
+                {
+                    escaped = true;
+                }
+                else if (b == (byte)'"')
+                {
+                    inString = false;
+                }
+            }
+            else if (b == (byte)'"')
+            {
+                inString = true;
+            }
+            else if ((b | 0x20) == (byte)'{')
+            {
+                depth++;
+            }
+            else if ((b | 0x20) == (byte)'}')
+            {
+                if (--depth <= 0)
+                {
+                    _depth = depth;
+                    _inString = false;
+                    _escaped = false;
+                    _completed = true;
+                    return depth == 0 ? i + 1 : -1;
+                }
+            }
         }
+
+        _depth = depth;
+        _inString = inString;
+        _escaped = escaped;
+        return -1;
     }
 
-    /// <summary>
-    /// Returns <c>true</c> when the block at <paramref name="block"/> neither has a quote nor ends
-    /// with a backslash.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsStringContent(ref byte block)
+    private static ulong CombineMasks128(
+        Vector128<byte> m0,
+        Vector128<byte> m1,
+        Vector128<byte> m2,
+        Vector128<byte> m3)
+    {
+        var lo = m0.ExtractMostSignificantBits() | (m1.ExtractMostSignificantBits() << 16);
+        var hi = m2.ExtractMostSignificantBits() | (m3.ExtractMostSignificantBits() << 16);
+        return lo | ((ulong)hi << 32);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong CombineMasks256(Vector256<byte> m0, Vector256<byte> m1)
+        => m0.ExtractMostSignificantBits() | ((ulong)m1.ExtractMostSignificantBits() << 32);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsStringContent128(ref byte block, Vector128<byte> quote)
     {
         if (Unsafe.Add(ref block, BlockSize - 1) == (byte)'\\')
         {
             return false;
         }
 
-        if (Vector256.IsHardwareAccelerated)
-        {
-            var quote = Vector256.Create((byte)'"');
-            var v0 = Vector256.LoadUnsafe(ref block);
-            var v1 = Vector256.LoadUnsafe(ref block, 32);
+        var v0 = Vector128.LoadUnsafe(ref block);
+        var v1 = Vector128.LoadUnsafe(ref block, 16);
+        var v2 = Vector128.LoadUnsafe(ref block, 32);
+        var v3 = Vector128.LoadUnsafe(ref block, 48);
 
-            return (Vector256.Equals(v0, quote) | Vector256.Equals(v1, quote)) == Vector256<byte>.Zero;
-        }
-        else
-        {
-            var quote = Vector128.Create((byte)'"');
-            var v0 = Vector128.LoadUnsafe(ref block);
-            var v1 = Vector128.LoadUnsafe(ref block, 16);
-            var v2 = Vector128.LoadUnsafe(ref block, 32);
-            var v3 = Vector128.LoadUnsafe(ref block, 48);
+        return (Vector128.Equals(v0, quote)
+            | Vector128.Equals(v1, quote)
+            | Vector128.Equals(v2, quote)
+            | Vector128.Equals(v3, quote)) == Vector128<byte>.Zero;
+    }
 
-            return (Vector128.Equals(v0, quote)
-                | Vector128.Equals(v1, quote)
-                | Vector128.Equals(v2, quote)
-                | Vector128.Equals(v3, quote)) == Vector128<byte>.Zero;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsStringContent256(ref byte block, Vector256<byte> quote)
+    {
+        if (Unsafe.Add(ref block, BlockSize - 1) == (byte)'\\')
+        {
+            return false;
         }
+
+        var v0 = Vector256.LoadUnsafe(ref block);
+        var v1 = Vector256.LoadUnsafe(ref block, 32);
+
+        return (Vector256.Equals(v0, quote) | Vector256.Equals(v1, quote)) == Vector256<byte>.Zero;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong PrefixXor(ulong bits)
     {
+        if (Pclmulqdq.IsSupported)
+        {
+            return Pclmulqdq.CarrylessMultiply(
+                Vector128.CreateScalarUnsafe(bits),
+                Vector128.Create(ulong.MaxValue, 0UL),
+                0x00).ToScalar();
+        }
+
         bits ^= bits << 1;
         bits ^= bits << 2;
         bits ^= bits << 4;
@@ -332,5 +534,15 @@ internal struct JsonRootEndScanner
         bits ^= bits << 16;
         bits ^= bits << 32;
         return bits;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint PrefixXor16(uint bits)
+    {
+        bits ^= bits << 1;
+        bits ^= bits << 2;
+        bits ^= bits << 4;
+        bits ^= bits << 8;
+        return bits & 0xFFFFu;
     }
 }

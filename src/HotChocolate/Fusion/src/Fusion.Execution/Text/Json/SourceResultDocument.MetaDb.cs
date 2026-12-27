@@ -68,7 +68,7 @@ public sealed partial class SourceResultDocument
 
             // Rent the first chunk now to avoid branching on first append. The document always
             // starts at chunk 0 (Size1K) and ramps up as it grows.
-            var first = chunks[0] = arena.Rent(1 << (10 + (int)Cursor.ChunkSizeFor(0)));
+            var first = chunks[0] = arena.RentDetached(1 << (10 + (int)Cursor.ChunkSizeFor(0)));
             log.ChunkAllocated(1, 0);
 
             return new MetaDb
@@ -126,7 +126,7 @@ public sealed partial class SourceResultDocument
             if (chunk.Buffer is null)
             {
                 var chunkBytes = 1 << (10 + (int)Cursor.ChunkSizeFor(chunkIndex));
-                chunk = _chunks[chunkIndex] = _arena.Rent(chunkBytes);
+                chunk = _chunks[chunkIndex] = _arena.RentDetached(chunkBytes);
                 Log.ChunkAllocated(1, chunkIndex);
             }
 
@@ -271,6 +271,36 @@ public sealed partial class SourceResultDocument
             }
 
             /// <summary>
+            /// The slot of the next row when <see cref="FreeRows"/> is not zero.
+            /// </summary>
+            public readonly ref byte NextRow => ref _slot;
+
+            /// <summary>
+            /// The number of rows that the current chunk still takes.
+            /// </summary>
+            public readonly int FreeRows => _freeRows;
+
+            /// <summary>
+            /// The cursor value of <see cref="NextRow"/>.
+            /// </summary>
+            public readonly uint NextRowCursor => _cursor;
+
+            /// <summary>
+            /// Takes the next <paramref name="rows"/> rows, which are already written and lie in
+            /// the current chunk.
+            /// </summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Advance(scoped ref MetaDb metaDb, int rows)
+            {
+                Debug.Assert(rows <= _freeRows, "The rows must lie in the current chunk.");
+
+                _slot = ref Unsafe.Add(ref _slot, rows * DbRow.Size);
+                _freeRows -= rows;
+                _cursor += (uint)rows;
+                TrackEnd(ref metaDb);
+            }
+
+            /// <summary>
             /// Takes the next row without writing it and returns its cursor. The row must be
             /// written with <see cref="MetaDb.Replace"/> before it is read.
             /// </summary>
@@ -312,6 +342,90 @@ public sealed partial class SourceResultDocument
                 _freeRows--;
                 _cursor++;
                 TrackEnd(ref metaDb);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void CloseContainer(
+                scoped ref MetaDb metaDb,
+                JsonTokenType startTokenType,
+                JsonTokenType endTokenType,
+                Cursor startCursor,
+                int startLocation,
+                int endLocation,
+                int sizeOrLength,
+                bool hasComplexChildren,
+                int shapeNode)
+            {
+                if (_freeRows != 0 && ((startCursor.Value ^ _cursor) >> Cursor.ChunkShift) == 0)
+                {
+                    var rows = (int)(_cursor - startCursor.Value) + 1;
+                    Unsafe.WriteUnaligned(
+                        ref Unsafe.Subtract(ref _slot, (rows - 1) * DbRow.Size),
+                        new DbRow(startTokenType, startLocation, sizeOrLength, rows, hasComplexChildren));
+
+                    var endSize = endTokenType is JsonTokenType.EndObject ? Math.Max(shapeNode, 0) : sizeOrLength;
+                    var endHasComplex = endTokenType is JsonTokenType.EndObject && shapeNode >= 0;
+                    Unsafe.WriteUnaligned(
+                        ref _slot,
+                        new DbRow(endTokenType, endLocation, endSize, rows, endHasComplex));
+                    _slot = ref Unsafe.Add(ref _slot, DbRow.Size);
+                    _freeRows--;
+                    _cursor++;
+                    TrackEnd(ref metaDb);
+                    return;
+                }
+
+                CloseContainerAcrossChunks(
+                    ref metaDb,
+                    startTokenType,
+                    endTokenType,
+                    startCursor,
+                    startLocation,
+                    endLocation,
+                    sizeOrLength,
+                    hasComplexChildren,
+                    shapeNode);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private void CloseContainerAcrossChunks(
+                scoped ref MetaDb metaDb,
+                JsonTokenType startTokenType,
+                JsonTokenType endTokenType,
+                Cursor startCursor,
+                int startLocation,
+                int endLocation,
+                int sizeOrLength,
+                bool hasComplexChildren,
+                int shapeNode)
+            {
+                var endCursor = NextCursor;
+                var rows = startCursor.Chunk == endCursor.Chunk
+                    ? endCursor.Row - startCursor.Row + 1
+                    : endCursor.Index - startCursor.Index + 1;
+
+                metaDb.Replace(
+                    startCursor,
+                    startTokenType,
+                    startLocation,
+                    sizeOrLength,
+                    rows,
+                    hasComplexChildren);
+
+                if (endTokenType is JsonTokenType.EndObject)
+                {
+                    Append(
+                        ref metaDb,
+                        endTokenType,
+                        endLocation,
+                        Math.Max(shapeNode, 0),
+                        rows,
+                        hasComplexChildren: shapeNode >= 0);
+                }
+                else
+                {
+                    Append(ref metaDb, endTokenType, endLocation, sizeOrLength, rows, hasComplexChildren: false);
+                }
             }
 
             /// <summary>

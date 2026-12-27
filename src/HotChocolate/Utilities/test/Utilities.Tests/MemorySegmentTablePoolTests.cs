@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace HotChocolate.Buffers;
 
 [Collection(MemorySegmentTablePoolCollection.Name)]
@@ -153,6 +155,183 @@ public sealed class MemorySegmentTablePoolTests
             MemorySegmentTablePool.Return(recycled);
         }
     }
+
+    [Fact]
+    public void ReturnBatch_Should_ClearAndRecycleTables_When_AllTablesShareOneBucket()
+    {
+        // arrange
+        var tableA = MemorySegmentTablePool.Rent(32);
+        var tableB = MemorySegmentTablePool.Rent(32);
+        var tableC = MemorySegmentTablePool.Rent(32);
+        tableA[0] = new MemorySegment(new byte[8], 0, 8);
+        tableB[0] = new MemorySegment(new byte[8], 0, 8);
+        tableC[0] = new MemorySegment(new byte[8], 0, 8);
+
+        // act
+        MemorySegmentTablePool.ReturnBatch([tableA, tableB, tableC]);
+        var recycledC = MemorySegmentTablePool.Rent(32);
+        var recycledB = MemorySegmentTablePool.Rent(32);
+        var recycledA = MemorySegmentTablePool.Rent(32);
+
+        try
+        {
+            // assert
+            AssertClearedAndSame(tableC, recycledC);
+            AssertClearedAndSame(tableB, recycledB);
+            AssertClearedAndSame(tableA, recycledA);
+        }
+        finally
+        {
+            MemorySegmentTablePool.ReturnBatch([recycledC, recycledB, recycledA]);
+        }
+    }
+
+    [Fact]
+    public void ReturnBatch_Should_ClearAndRecycleTables_When_BatchExceedsInlineCapacity()
+    {
+        // arrange
+        var tables = new MemorySegment[20][];
+
+        for (var i = 0; i < tables.Length; i++)
+        {
+            tables[i] = MemorySegmentTablePool.Rent(i % 2 == 0 ? 16 : 64);
+            tables[i][0] = new MemorySegment(new byte[8], 0, 8);
+        }
+
+        // act
+        MemorySegmentTablePool.ReturnBatch(tables);
+        var recycled = new MemorySegment[20][];
+
+        for (var i = 0; i < recycled.Length; i++)
+        {
+            recycled[i] = MemorySegmentTablePool.Rent(i % 2 == 0 ? 16 : 64);
+        }
+
+        try
+        {
+            // assert
+            Assert.All(recycled, static table => Assert.Null(table[0].Buffer));
+        }
+        finally
+        {
+            MemorySegmentTablePool.ReturnBatch(recycled);
+        }
+    }
+
+    [Fact]
+    public void Return_Should_KeepEveryTable_When_CountExceedsInitialSlots()
+    {
+        // arrange
+        var tables = RentTables(length: 32, count: 200);
+
+        // act
+        foreach (var table in tables)
+        {
+            MemorySegmentTablePool.Return(table);
+        }
+
+        var recycled = RentTables(length: 32, count: 200);
+
+        // assert
+        Assert.True(AreSameTables(tables, recycled));
+    }
+
+    [Fact]
+    public void ReturnBatch_Should_KeepEveryTable_When_BatchExceedsInitialSlots()
+    {
+        // arrange
+        var tables = RentTables(length: 128, count: 1000);
+
+        // act
+        MemorySegmentTablePool.ReturnBatch(tables);
+        var recycled = RentTables(length: 128, count: 1000);
+
+        // assert
+        Assert.True(AreSameTables(tables, recycled));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Return_Should_DropTable_When_BucketIsAtCapacity(bool batch)
+    {
+        // arrange
+        // a bucket retains 4096 tables, so renting one more leaves it empty.
+        var tables = RentTables(length: 64, count: 4097);
+
+        // act
+        if (batch)
+        {
+            MemorySegmentTablePool.ReturnBatch(tables);
+        }
+        else
+        {
+            foreach (var table in tables)
+            {
+                MemorySegmentTablePool.Return(table);
+            }
+        }
+
+        var recycled = RentTables(length: 64, count: 4097);
+
+        // assert
+        Assert.True(AreSameTables(tables.Take(4096), recycled.Take(4096)));
+        Assert.NotSame(tables[4096], recycled[4096]);
+    }
+
+    [Fact]
+    public void Rent_Should_PreserveExclusiveOwnership_When_BucketGrowsConcurrently()
+    {
+        // arrange
+        var active = new ConcurrentDictionary<MemorySegment[], byte>(
+            ReferenceEqualityComparer.Instance);
+        var conflicts = 0;
+
+        // act
+        Parallel.For(0, 8, _ =>
+        {
+            for (var iteration = 0; iteration < 25; iteration++)
+            {
+                var tables = RentTables(length: 16, count: 400);
+
+                foreach (var table in tables)
+                {
+                    if (!active.TryAdd(table, 0))
+                    {
+                        Interlocked.Increment(ref conflicts);
+                    }
+                }
+
+                foreach (var table in tables)
+                {
+                    active.TryRemove(table, out var __);
+                    MemorySegmentTablePool.Return(table);
+                }
+            }
+        });
+
+        // assert
+        Assert.Equal(0, conflicts);
+        Assert.Empty(active);
+    }
+
+    private static MemorySegment[][] RentTables(int length, int count)
+    {
+        var tables = new MemorySegment[count][];
+
+        for (var i = 0; i < count; i++)
+        {
+            tables[i] = MemorySegmentTablePool.Rent(length);
+        }
+
+        return tables;
+    }
+
+    private static bool AreSameTables(
+        IEnumerable<MemorySegment[]> expected,
+        IEnumerable<MemorySegment[]> actual)
+        => new HashSet<MemorySegment[]>(expected, ReferenceEqualityComparer.Instance)
+            .SetEquals(actual);
 
     private static void AssertClearedAndSame(MemorySegment[] expected, MemorySegment[] actual)
     {

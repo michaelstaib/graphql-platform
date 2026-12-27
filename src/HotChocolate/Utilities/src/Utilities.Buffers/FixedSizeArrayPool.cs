@@ -4,6 +4,10 @@ using static HotChocolate.Buffers.Properties.BuffersResources;
 
 namespace HotChocolate.Buffers;
 
+/// <summary>
+/// Pools arrays of one size. On .NET 10 and later, arrays of less than 85,000 bytes are allocated on
+/// the pinned object heap.
+/// </summary>
 internal sealed class FixedSizeArrayPool : IDisposable
 {
     private readonly int _poolId;
@@ -34,25 +38,41 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
     public byte[] Rent()
     {
+        var array = RentWithoutEvents(out var source);
+
+        if (Log.IsEnabled())
+        {
+            ReportRental(array.GetHashCode(), source);
+        }
+
+        return array;
+    }
+
+    /// <summary>
+    /// Rents an array like <see cref="Rent"/> but raises no event. The caller reports the rental
+    /// with <see cref="ReportRental"/>.
+    /// </summary>
+    public byte[] RentWithoutEvents(out ArraySource source)
+        => _bucket.Rent(out source) ?? _bucket.Allocate();
+
+    /// <summary>
+    /// Raises the events of a rental that was made with <see cref="RentWithoutEvents"/>. The
+    /// <paramref name="bufferId"/> is the hash code of the rented array.
+    /// </summary>
+    public void ReportRental(int bufferId, ArraySource source)
+    {
         var log = Log;
-        var buffer = _bucket.Rent();
 
-        if (buffer == null)
+        if (source == ArraySource.Allocated)
         {
-            buffer = new byte[_arraySize];
-
-            if (log.IsEnabled())
-            {
-                log.PoolExhausted(_poolId, _numberOfArrays);
-            }
+            log.BufferAllocated(bufferId, _arraySize, _poolId);
+        }
+        else if (source == ArraySource.PoolExhausted)
+        {
+            log.PoolExhausted(_poolId, _numberOfArrays);
         }
 
-        if (log.IsEnabled())
-        {
-            log.BufferRented(buffer.GetHashCode(), buffer.Length, _poolId, _bucket.InUse);
-        }
-
-        return buffer;
+        log.BufferRented(bufferId, _arraySize, _poolId, _bucket.InUse);
     }
 
     public void Return(byte[] array)
@@ -100,6 +120,27 @@ internal sealed class FixedSizeArrayPool : IDisposable
     internal void Trim() => _bucket.Trim();
 
     public void Dispose() => _bucket.Dispose();
+
+    /// <summary>
+    /// Specifies where a rented array comes from.
+    /// </summary>
+    public enum ArraySource
+    {
+        /// <summary>
+        /// The array was in the pool.
+        /// </summary>
+        Pooled,
+
+        /// <summary>
+        /// The array was allocated for an empty slot of the pool.
+        /// </summary>
+        Allocated,
+
+        /// <summary>
+        /// The array was allocated because the pool has no slot left.
+        /// </summary>
+        PoolExhausted
+    }
 
     private sealed class Bucket : IDisposable
     {
@@ -149,7 +190,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
                 // only pre-allocate up to the stable level.
                 for (var i = 0; i < stableLevel; i++)
                 {
-                    _pages[i >> PageShift]![i & PageMask] = new byte[_bufferLength];
+                    _pages[i >> PageShift]![i & PageMask] = Allocate();
                 }
             }
 
@@ -164,18 +205,35 @@ internal sealed class FixedSizeArrayPool : IDisposable
 
         internal int Capacity => _capacity;
 
-        internal byte[]? Rent()
+        // allocates an array that is not part of the pool yet.
+        internal byte[] Allocate()
+        {
+#if NET10_0_OR_GREATER
+            // arrays of at least this size are allocated on the large object heap.
+            const int largeObjectSize = 85_000;
+
+            if (_bufferLength < largeObjectSize)
+            {
+                return GC.AllocateArray<byte>(_bufferLength, pinned: true);
+            }
+#endif
+
+            return new byte[_bufferLength];
+        }
+
+        // returns null when the pool has no slot left.
+        internal byte[]? Rent(out ArraySource source)
         {
             Interlocked.Increment(ref _inUse);
 
             byte[]? buffer = null;
+            source = ArraySource.PoolExhausted;
 
             // While holding the lock, grab whatever is at the next available index and
             // update the index.  We do as little work as possible while holding the spin
             // lock to minimize contention with other threads. The try/finally is
             // necessary to properly handle thread aborts on platforms which have them.
             var lockTaken = false;
-            var allocateBuffer = false;
 
             try
             {
@@ -207,7 +265,7 @@ internal sealed class FixedSizeArrayPool : IDisposable
                     buffer = page[offset];
                     page[offset] = null;
                     _index++;
-                    allocateBuffer = buffer == null;
+                    source = buffer is null ? ArraySource.Allocated : ArraySource.Pooled;
                 }
             }
             finally
@@ -221,15 +279,9 @@ internal sealed class FixedSizeArrayPool : IDisposable
             // While we were holding the lock, we grabbed whatever was at the next available index, if
             // there was one. If we tried and if we got back null, that means we hadn't yet allocated
             // for that slot, in which case we should do so now.
-            if (allocateBuffer)
+            if (source == ArraySource.Allocated)
             {
-                buffer = new byte[_bufferLength];
-
-                var log = Log;
-                if (log.IsEnabled())
-                {
-                    log.BufferAllocated(buffer.GetHashCode(), _bufferLength, _poolId);
-                }
+                buffer = Allocate();
             }
 
             return buffer;

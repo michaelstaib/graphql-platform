@@ -400,6 +400,31 @@ public sealed class ConcurrencyGateMiddlewareTests
         Assert.Empty(result.ExpectOperationResult().Errors);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    public async Task Gate_Should_AddNoStep_When_Disabled(int? maxConcurrentExecutions)
+    {
+        // arrange
+        await using var services = new ServiceCollection()
+            .AddSingleton(new ExecutionConcurrencyGate(maxConcurrentExecutions))
+            .BuildServiceProvider();
+        var factoryContext = new RequestMiddlewareFactoryContext
+        {
+            Schema = SchemaBuilder.New()
+                .AddQueryType(d => d.Name("Query").Field("foo").Resolve("bar"))
+                .Create(),
+            Services = services
+        };
+        RequestDelegate next = _ => default;
+
+        // act
+        var pipeline = CommonMiddleware.ConcurrencyGate.Middleware(factoryContext, next);
+
+        // assert
+        Assert.Same(next, pipeline);
+    }
+
     [Fact]
     public async Task Subscription_Event_Should_Wait_For_Slot_When_Query_Is_In_Flight()
     {

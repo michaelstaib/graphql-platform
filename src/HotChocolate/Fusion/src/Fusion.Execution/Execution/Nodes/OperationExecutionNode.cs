@@ -193,7 +193,31 @@ public sealed class OperationExecutionNode : ExecutionNode
 
         try
         {
-            if (results.Buffer is { } buffer)
+            if (results.AliasBatchItems is { } aliasBatchItems)
+            {
+                pendingMerge = PendingMerge.SharedDocumentBatch(
+                    this,
+                    schemaName,
+                    _source,
+                    _resultSelectionSet,
+                    variables,
+                    results.SingleDocument!,
+                    aliasBatchItems,
+                    results.Count);
+                hasPendingMerge = true;
+            }
+            else if (results.SingleDocument is { } singleDocument)
+            {
+                pendingMerge = PendingMerge.SingleDocument(
+                    this,
+                    schemaName,
+                    _source,
+                    _resultSelectionSet,
+                    variables,
+                    singleDocument);
+                hasPendingMerge = true;
+            }
+            else if (results.Buffer is { } buffer)
             {
                 pendingMerge = PendingMerge.Multiple(
                     this,

@@ -26,7 +26,6 @@ internal sealed class ResponseBodyBuffer : PipeWriter, IDisposable
     private int _position;
     private int _copyIndex;
     private int _copyOffset;
-    private long _copiedBytes;
     private bool _completed;
     private bool _cancelNextFlush;
     private Exception? _completionException;
@@ -120,12 +119,13 @@ internal sealed class ResponseBodyBuffer : PipeWriter, IDisposable
         _completed = true;
         SealCurrent();
 
+        // a body that needs several steps requests the full step size for its tail as well
+        var sizeHint = (int)Math.Min(_chunkBytes, MaxCopySize);
         var copied = 0;
 
         while (_copyIndex < _chunkCount && copied < MaxCopyPerCall)
         {
-            var remaining = _chunkBytes - _copiedBytes;
-            var target = destination.GetSpan((int)Math.Min(remaining, MaxCopySize));
+            var target = destination.GetSpan(sizeHint);
             var written = 0;
 
             while (written < target.Length && _copyIndex < _chunkCount)
@@ -147,7 +147,6 @@ internal sealed class ResponseBodyBuffer : PipeWriter, IDisposable
 
             destination.Advance(written);
             copied += written;
-            _copiedBytes += written;
         }
 
         return _copyIndex < _chunkCount;
@@ -180,7 +179,6 @@ internal sealed class ResponseBodyBuffer : PipeWriter, IDisposable
         _chunkBytes = 0;
         _copyIndex = 0;
         _copyOffset = 0;
-        _copiedBytes = 0;
         _completed = false;
         _cancelNextFlush = false;
         _completionException = null;

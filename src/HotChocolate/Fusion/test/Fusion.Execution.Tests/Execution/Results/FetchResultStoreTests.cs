@@ -14,6 +14,7 @@ using HotChocolate.Fusion.Language;
 using HotChocolate.Fusion.Text.Json;
 using HotChocolate.Fusion.Types;
 using HotChocolate.Language;
+using HotChocolate.Text.Json;
 using FusionNameNode = HotChocolate.Fusion.Language.NameNode;
 using IntValueNode = HotChocolate.Language.IntValueNode;
 using StringValueNode = HotChocolate.Language.StringValueNode;
@@ -43,6 +44,23 @@ public sealed class FetchResultStoreTests : FusionTestBase
         """);
 
     private static readonly Operation s_snapshotOperation = PlanOperation(s_snapshotSchema, "{ noop }").Operation;
+
+    private static readonly FusionSchemaDefinition s_objectFieldSchema = ComposeSchema(
+        """
+        # name: test
+        type Query {
+          foos: [Foo]
+        }
+
+        type Foo {
+          id: ID!
+          bar: Bar
+        }
+
+        type Bar {
+          id: ID!
+        }
+        """);
 
     [Theory]
     [InlineData("ABC", ErrorHandlingMode.Propagate)]
@@ -760,6 +778,66 @@ public sealed class FetchResultStoreTests : FusionTestBase
         // assert
         Assert.Equal(expected, RenderData(store));
         Assert.Null(store.Errors);
+    }
+
+    [Fact]
+    public void FinalizeInaccessibleRuntimeTypes_Should_KeepParent_When_InternalValueFollowsListValuedScalar()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the fourth chunk of the source document.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              product: Product
+              owner: Owner
+            }
+
+            type Product {
+              tags: JSON
+              owner: Owner!
+            }
+
+            interface Owner {
+              name: String
+            }
+
+            type Person implements Owner @inaccessible {
+              name: String
+            }
+
+            type Company implements Owner {
+              name: String
+            }
+
+            scalar JSON
+            """);
+        const string owner = """{"__typename":"Person","name":"secret"}""";
+        var product = $$"""{"tags":["a"],"owner":{{owner}}}""";
+        var padding = CreateJsonListSpanningChunks(3);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              product { tags owner @fusion__requirement { __typename name } }
+              owner { __typename name }
+            }
+            """,
+            $$$"""{"data":{"padding":{{{padding}}},"product":{{{product}}},"owner":{{{owner}}}}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        store.FinalizePocketedErrors();
+
+        // assert
+        RenderData(store).MatchInlineSnapshot(
+            """
+            {"product":{"tags":["a"]},"owner":null}
+            """);
     }
 
     [Fact]
@@ -3770,6 +3848,103 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void CreateVariableValueSets_Should_DeduplicateThreeScalarAndNullableNullRequirements_When_UsingDirectPath()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            type Item {
+              id: ID!
+              weight: Int
+              fragile: Boolean
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { id weight fragile } }",
+            """
+            {"data":{"items":[
+              {"id":"1","weight":10,"fragile":true},
+              {"id":"1","weight":10,"fragile":true},
+              {"id":"2","weight":null,"fragile":false},
+              {"id":"2","weight":null,"fragile":false}
+            ]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("items"),
+            [],
+            [
+                Requirement("__fusion_1_id", "id", new NonNullTypeNode(new NamedTypeNode("ID"))),
+                Requirement("__fusion_2_weight", "weight", new NamedTypeNode("Int")),
+                Requirement("__fusion_3_fragile", "fragile", new NamedTypeNode("Boolean"))
+            ]);
+
+        // assert
+        RenderVariableValueSets(store, result).MatchInlineSnapshot(
+            """
+            Path: items[0]
+            Additional paths: [items[1]]
+            Variables: {"__fusion_1_id":"1","__fusion_2_weight":10,"__fusion_3_fragile":true}
+            Path: items[2]
+            Additional paths: [items[3]]
+            Variables: {"__fusion_1_id":"2","__fusion_2_weight":null,"__fusion_3_fragile":false}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_FallbackToJsonWriter_When_RequirementKeyExceedsDirectPrefixBuffer()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            type Item {
+              id: ID!
+            }
+            """);
+
+        var longKey = "__fusion_" + new string('k', 64);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { id } }",
+            """{"data":{"items":[{"id":"1"},{"id":"1"},{"id":"2"}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("items"),
+            [],
+            [
+                Requirement(longKey, "id", new NonNullTypeNode(new NamedTypeNode("ID")))
+            ]);
+
+        // assert
+        Assert.Equal(2, result.Length);
+        Assert.Equal(1, result[0].AdditionalPaths.Length);
+        Assert.Equal($$"""{"{{longKey}}":"1"}""", Normalize(result[0].Values));
+        Assert.Equal($$"""{"{{longKey}}":"2"}""", Normalize(result[1].Values));
+    }
+
+    [Fact]
     public void CreateVariableValueSets_Should_CopyObjectScalarValue_When_RequirementPathResolvesObjectValuedScalar()
     {
         // arrange
@@ -3814,6 +3989,152 @@ public sealed class FetchResultStoreTests : FusionTestBase
         Normalize(entry.Values).MatchInlineSnapshot(
             """
             {"__fusion_1_size":{"width":1,"height":2}}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CopyListScalarValue_When_RequirementPathResolvesListValuedScalar()
+    {
+        // arrange
+        // The multi-segment path routes through the type-aware mapper, whose
+        // leaf value is a JSON list of the 'JSON' scalar.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              meta: Meta
+            }
+
+            type Meta {
+              size: JSON
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id meta { size } } }",
+            """{"data":{"foos":[{"id":"1","meta":{"size":["a",["b"],{"c":null},null]}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_size", "meta.size", new NamedTypeNode("JSON"))]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_size":["a",["b"],{"c":null},null]}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CopyListScalarElements_When_RequirementIsListValuedScalarList()
+    {
+        // arrange
+        // The null belongs to the value of a 'JSON' scalar, so the element type
+        // 'JSON!' of the requirement does not apply to it.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              dimensions: [JSON!]
+            }
+
+            scalar JSON
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id dimensions } }",
+            """{"data":{"foos":[{"id":"1","dimensions":[["a"],["b",null]]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement(
+                    "__fusion_1_dims",
+                    "dimensions",
+                    new ListTypeNode(new NonNullTypeNode(new NamedTypeNode("JSON"))))
+            ]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_dims":[["a"],["b",null]]}
+            """);
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_NotCopyNextElement_When_ListValuedScalarIsInLaterSourceChunk()
+    {
+        // arrange
+        // The padding moves the list '["a"]' into the third chunk of the source document.
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              dimensions: [JSON!]
+            }
+
+            scalar JSON
+            """);
+        var padding = CreateJsonListSpanningChunks(2);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { id dimensions } }",
+            $$$"""{"data":{"padding":{{{padding}}},"foos":[{"id":"1","dimensions":[["a"],"b"]}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [
+                Requirement(
+                    "__fusion_1_dims",
+                    "dimensions",
+                    new ListTypeNode(new NonNullTypeNode(new NamedTypeNode("JSON"))))
+            ]);
+
+        // assert
+        var entry = Assert.Single(result);
+        Normalize(entry.Values).MatchInlineSnapshot(
+            """
+            {"__fusion_1_dims":[["a"],"b"]}
             """);
     }
 
@@ -4492,6 +4813,118 @@ public sealed class FetchResultStoreTests : FusionTestBase
             """);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void CreateVariableValueSets_Should_FindRepeatedKey_When_HashesOfNineKeysCollide(
+        int requirementCount)
+    {
+        // arrange
+        var ids = CreateCollidingIds(9);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStoreWithIds([.. ids, ids[8]], resultArena, sourceArena);
+        OperationRequirement[] requirements =
+        [
+            Requirement("__fusion_1_id", "id", new NamedTypeNode("ID")),
+            Requirement("__fusion_2_name", "name", new NamedTypeNode("String")),
+            Requirement("__fusion_3_size", "size", new NamedTypeNode("Int")),
+            Requirement("__fusion_4_color", "color", new NamedTypeNode("String"))
+        ];
+
+        // act
+        // the second call starts with the tables that the first one has filled
+        store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            requirements.AsSpan(0, requirementCount));
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            requirements.AsSpan(0, requirementCount));
+
+        // assert
+        Assert.Equal(
+            Enumerable.Range(0, 9).Select(i => i == 8 ? "foos[8] <- foos[9]" : $"foos[{i}] <- "),
+            RenderTargets(store, result));
+    }
+
+    [Fact]
+    public void CreateVariableValueSets_Should_CreateOneSetPerKey_When_HashesOfTwentyRepeatedKeysCollide()
+    {
+        // arrange
+        var ids = CreateCollidingIds(20);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateStoreWithIds([.. ids, .. ids], resultArena, sourceArena);
+
+        // act
+        var result = store.CreateVariableValueSets(
+            SelectionPath.Root.AppendField("foos"),
+            [],
+            [Requirement("__fusion_1_id", "id", new NamedTypeNode("ID"))]);
+
+        // assert
+        Assert.Equal(
+            Enumerable.Range(0, 20).Select(i => $"foos[{i}] <- foos[{i + 20}]"),
+            RenderTargets(store, result));
+    }
+
+    [Theory]
+    [InlineData(9, "other", "other")]
+    [InlineData(8, "5,other,5", "5")]
+    public void CreateVariableValueSets_Should_ReuseProducer_When_OtherProducersCollide(
+        int collidingProducers,
+        string furtherProducers,
+        string reusedKey)
+    {
+        // arrange
+        // the first "5" finds no room behind the colliding keys, the second one makes the table grow
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+              bars: [Foo]
+            }
+
+            type Foo {
+              key: String
+              name: String
+            }
+            """);
+        var foos = new[] { "missing", reusedKey }
+            .Select(key => $$"""{"key":"{{key}}","name":"foo"}""");
+        var bars = CreateCollidingIds(collidingProducers)
+            .Concat(furtherProducers.Split(','))
+            .Select(key => $$"""{"key":"{{key}}","name":"bar"}""");
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ foos { key name } bars { key name } }",
+            $$$"""{"data":{"foos":[{{{string.Join(",", foos)}}}],"bars":[{{{string.Join(",", bars)}}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var remaining = store.CreateVariableValueSets(
+            [SelectionPath.Root.AppendField("foos")],
+            [],
+            [Requirement("__fusion_1_key", "key", new NamedTypeNode("String"))],
+            new EntityReuseCandidateList([SelectionPath.Root.AppendField("bars")], ["name"], ["key"], []),
+            out var reusedCount);
+
+        // assert
+        Assert.Equal(1, reusedCount);
+        Assert.Equal("foos[0] <- ", Assert.Single(RenderTargets(store, remaining)));
+    }
+
     [Fact]
     public void AddPartialResult_Should_CompleteTargetsFromRoot_When_LayoutChangedAfterCollection()
     {
@@ -4776,6 +5209,245 @@ public sealed class FetchResultStoreTests : FusionTestBase
     }
 
     [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ObjectsShareSelectionSet()
+    {
+        // arrange
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            """
+            {"data":{"foos":[
+              {"id":"1","bar":{"id":"b1"}},
+              {"id":"2","bar":{"id":"b2"}},
+              {"id":"3","bar":null},
+              null,
+              {"id":"5","bar":{"id":"b5"}},
+              {"id":"6","bar":{"id":"b6"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        RenderResultPaths(store, [bars]).MatchInlineSnapshot(
+            """
+            [foos[0].bar, foos[1].bar, foos[4].bar, foos[5].bar]
+            """);
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ThrowInvalidOperationException_When_ObjectFieldHoldsScalar()
+    {
+        // arrange
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            """
+            {"data":{"foos":[
+              {"id":"1","bar":{"id":"b1"}},
+              {"id":"2","bar":{"id":"b2"}},
+              {"id":"3","bar":"bad"}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => store.GetResultPaths(SelectionPath.Parse("$.foos.bar")));
+
+        // assert
+        Assert.Equal(
+            "Expected the value at result path 'foos[2].bar' for selection path '$.foos.bar' to be "
+                + "an object or list, but found 'String'.",
+            exception.Message);
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_SelectionSetChangesBetweenObjects()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              items: [Item]
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            type A implements Item {
+              id: ID!
+              inner: Inner
+            }
+
+            type B implements Item {
+              id: ID!
+              inner: Inner
+            }
+
+            type C implements Item {
+              id: ID!
+            }
+
+            type Inner {
+              id: ID!
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ items { __typename id ... on A { inner { id } } ... on B { inner { id } } } }",
+            """
+            {"data":{"items":[
+              {"__typename":"A","id":"1","inner":{"id":"i1"}},
+              {"__typename":"A","id":"2","inner":{"id":"i2"}},
+              {"__typename":"A","id":"3","inner":{"id":"i3"}},
+              {"__typename":"B","id":"4","inner":{"id":"i4"}},
+              {"__typename":"B","id":"5","inner":{"id":"i5"}},
+              {"__typename":"C","id":"6"},
+              {"__typename":"A","id":"7","inner":{"id":"i7"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var inners = store.GetResultPaths(SelectionPath.Parse("$.items.inner"));
+
+        // assert
+        RenderResultPaths(store, [inners]).MatchInlineSnapshot(
+            """
+            [items[0].inner, items[1].inner, items[2].inner, items[3].inner, items[4].inner, items[6].inner]
+            """);
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(34)]
+    [InlineData(35)]
+    [InlineData(36)]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ObjectsReachChunkBorder(int count)
+    {
+        // arrange
+        // Every further foo moves the objects by one row, so the end of the first chunk of the
+        // result falls on every row of a foo in one of the cases.
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            CreateFoosWithBars(count),
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}].bar")) + "]",
+            RenderResultPaths(store, [bars]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryObjectField_When_ValuesOutgrowTheirBuffer()
+    {
+        // arrange
+        // The buffer of the collected values has room for 64 of them at first.
+        const int count = 300;
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id bar { id } } }",
+            CreateFoosWithBars(count),
+            resultArena,
+            sourceArena);
+
+        // act
+        var bars = store.GetResultPaths(SelectionPath.Parse("$.foos.bar"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}].bar")) + "]",
+            RenderResultPaths(store, [bars]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnEveryListElement_When_ListContinuesInNextChunk()
+    {
+        // arrange
+        // The first chunk of the result has 51 rows, fewer than the list.
+        const int count = 60;
+        var foos = string.Join(",", Enumerable.Range(0, count).Select(i => $$$"""{"id":"{{{i}}}"}"""));
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            s_objectFieldSchema,
+            "{ foos { id } }",
+            $$$"""{"data":{"foos":[{{{foos}}}]}}""",
+            resultArena,
+            sourceArena);
+
+        // act
+        var paths = store.GetResultPaths(SelectionPath.Parse("$.foos"));
+
+        // assert
+        Assert.Equal(
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => $"foos[{i}]")) + "]",
+            RenderResultPaths(store, [paths]));
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnElementsOfInnerLists_When_FieldIsListOfLists()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              rows: [[Foo]]
+            }
+
+            type Foo {
+              id: ID!
+            }
+            """);
+
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ rows { id } }",
+            """
+            {"data":{"rows":[[{"id":"1"},null,{"id":"2"}],null,[],[{"id":"3"}]]}}
+            """,
+            resultArena,
+            sourceArena);
+
+        // act
+        var paths = store.GetResultPaths(SelectionPath.Parse("$.rows"));
+
+        // assert
+        RenderResultPaths(store, [paths]).MatchInlineSnapshot(
+            """
+            [rows[0][0], rows[0][2], rows[3][0]]
+            """);
+    }
+
+    [Fact]
     public void GetResultPaths_Should_SkipObjectsBelowNulledParent_When_LookupErrorPropagatedNull()
     {
         // arrange
@@ -4915,6 +5587,723 @@ public sealed class FetchResultStoreTests : FusionTestBase
         RenderData(store).MatchInlineSnapshot(
             """
             {"foos":[{"id":"1","bar":null},{"id":"2","bar":{"id":"b2","name":"Two","qux":{"id":"q2"}}}]}
+            """);
+    }
+
+    [Fact]
+    public void GetResultPaths_Should_ReturnCarriedObjects_When_InterfaceObjectsWereUpgraded()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        var stats = SelectionPath.Root.AppendField("trendingMedia").AppendField("stats");
+        var document = fixture.Store.Result;
+        var layoutVersion = document.LayoutVersion;
+        var shapeVersion = document.ShapeVersion;
+        var before = fixture.Store.GetResultPaths(stats);
+        fixture.UpgradeMedia();
+
+        // act
+        var after = fixture.Store.GetResultPaths(stats);
+
+        // assert
+        // paths to the replaced slots have the same names but other selection IDs
+        var media = document.Data.GetProperty("trendingMedia");
+        CompactPath[] current =
+        [
+            media[0].GetProperty("stats").CompactPath,
+            media[1].GetProperty("stats").CompactPath
+        ];
+        Assert.NotEqual(layoutVersion, document.LayoutVersion);
+        Assert.NotEqual(shapeVersion, document.ShapeVersion);
+        Assert.Equal(current, after.ToArray());
+        RenderResultPaths(fixture.Store, [before, after]).MatchInlineSnapshot(
+            """
+            [trendingMedia[0].stats, trendingMedia[1].stats]
+            [trendingMedia[0].stats, trendingMedia[1].stats]
+            """);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResult_Should_CompleteCarriedObjects_When_InterfaceObjectsWereUpgraded(
+        bool lookupStartsBeforeUpgrade)
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        ImmutableArray<VariableValues> lookups;
+
+        if (lookupStartsBeforeUpgrade)
+        {
+            lookups = fixture.CreateLookups("c");
+            fixture.UpgradeMedia();
+        }
+        else
+        {
+            fixture.UpgradeMedia();
+            lookups = fixture.CreateLookups("c");
+        }
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":10}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // assert
+        Assert.Null(fixture.Store.Errors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": {
+                    "views": 1,
+                    "rating": 10
+                  }
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddPartialResult_Should_NullCarriedObject_When_NonNullFieldBelowItIsNull(
+        bool lookupStartsBeforeUpgrade)
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        ImmutableArray<VariableValues> lookups;
+
+        if (lookupStartsBeforeUpgrade)
+        {
+            lookups = fixture.CreateLookups("c");
+            fixture.UpgradeMedia();
+        }
+        else
+        {
+            fixture.UpgradeMedia();
+            lookups = fixture.CreateLookups("c");
+        }
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":null}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // assert
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_KeepNulledObject_When_InterfaceObjectIsUpgradedAfterwards()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture();
+        fixture.AddLookupResults(
+            "c",
+            fixture.CreateLookups("c"),
+            """{"data":{"statsById":{"rating":null}}}""",
+            """{"data":{"statsById":{"rating":20}}}""");
+
+        // act
+        fixture.UpgradeMedia();
+
+        // assert
+        var media = fixture.Store.Result.Data.GetProperty("trendingMedia");
+        var stats = media[0].GetProperty("stats");
+        Assert.Equal(JsonValueKind.Null, stats.ValueKind);
+        Assert.True(stats.IsNullOrInvalidated);
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 20
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_CompleteRepeatedTargets_When_InterfaceObjectsWereUpgraded()
+    {
+        // arrange
+        // both media have the same stats, so one lookup has two targets
+        using var fixture = new InterfaceObjectStoreFixture(secondStatsId: "s1");
+        var lookups = fixture.CreateLookups("c");
+        fixture.UpgradeMedia();
+
+        // act
+        fixture.AddLookupResults(
+            "c",
+            lookups,
+            """{"data":{"statsById":{"rating":10}}}""");
+
+        // assert
+        Assert.Equal(1, Assert.Single(lookups).AdditionalPaths.Length);
+        Assert.Null(fixture.Store.Errors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": {
+                    "views": 1,
+                    "rating": 10
+                  }
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2,
+                    "rating": 10
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_ApplyPocketedError_When_UpgradeMakesFieldReachable()
+    {
+        // arrange
+        using var fixture = new InterfaceObjectStoreFixture(
+            "{ trendingMedia { __typename stats { views } ... on Book { stats { rating } } } }");
+        var media = fixture.Store.Result.Data.GetProperty("trendingMedia");
+        var ratingPath = media[0].GetProperty("stats").Path.Append("rating");
+        Assert.False(fixture.Store.TryGetResult(ratingPath, out _));
+        fixture.Store.PocketError(ratingPath, ErrorBuilder.New().SetMessage("boom").Build());
+
+        // act
+        fixture.UpgradeMedia();
+
+        // assert
+        var error = Assert.Single(fixture.Store.Errors!);
+        Assert.Equal("boom", error.Message);
+        Assert.Equal("trendingMedia[0].stats.rating", error.Path?.Print());
+        Assert.False(fixture.Store.HasPocketedErrors);
+        RenderResponseData(fixture.Store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "__typename": "Book",
+                  "stats": null
+                },
+                {
+                  "__typename": "Movie",
+                  "stats": {
+                    "views": 2
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_UpgradeCarriedObjects_When_LookupBringsTheirConcreteTypes()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              title: String
+              related: Media @implement
+              recommendations: [Media] @implement
+            }
+
+            type Movie implements Media @key(fields: "id") {
+              id: ID!
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Media
+              recommendations: [Media]
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              trendingMedia {
+                related { id }
+                recommendations { id }
+                ... on Book {
+                  related { ... on Book { title } }
+                  recommendations { ... on Book { title } }
+                }
+              }
+            }
+            """,
+            """
+            {"data":{"trendingMedia":[{
+              "id":"m1",
+              "related":{"id":"m2"},
+              "recommendations":[{"id":"m3"},{"id":"m4"}]}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia")[0];
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            media.CompactPath,
+            """
+            {"data":{"mediaById":{
+              "__typename":"Book",
+              "related":{"__typename":"Book","title":"Two"},
+              "recommendations":[{"__typename":"Book","title":"Three"},{"__typename":"Movie"}]}}}
+            """);
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                """
+                {
+                  __typename
+                  related { __typename title }
+                  recommendations { __typename title }
+                }
+                """),
+            schema);
+
+        // act
+        var canContinue = store.AddPartialResult(
+            SelectionPath.Root.AppendField("mediaById"),
+            lookup,
+            lookupSelections,
+            lookup.HasErrors);
+
+        // assert
+        Assert.True(canContinue);
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "m2",
+                    "title": "Two"
+                  },
+                  "recommendations": [
+                    {
+                      "id": "m3",
+                      "title": "Three"
+                    },
+                    {
+                      "id": "m4"
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_UpgradeCarriedObjects_When_ConcreteTypeNarrowsTheInterface()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+              itemById(id: ID!): Item @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            interface Titled implements Item {
+              id: ID!
+              title: String
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              related: Titled @implement
+              recommendations: [Titled] @implement
+            }
+
+            type Novel implements Titled & Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Item
+              recommendations: [Item]
+            }
+
+            type Item @interfaceObject @key(fields: "id") {
+              id: ID!
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            """
+            {
+              trendingMedia {
+                related { id }
+                recommendations { id }
+                ... on Book {
+                  related { title }
+                  recommendations { title }
+                }
+              }
+            }
+            """,
+            """
+            {"data":{"trendingMedia":[{
+              "id":"m1",
+              "related":{"id":"i1"},
+              "recommendations":[{"id":"i2"}]}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia")[0];
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            media.CompactPath,
+            """
+            {"data":{"mediaById":{
+              "__typename":"Book",
+              "related":{"__typename":"Novel","title":"One"},
+              "recommendations":[{"__typename":"Novel","title":"Two"}]}}}
+            """);
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                """
+                {
+                  __typename
+                  related { __typename title }
+                  recommendations { __typename title }
+                }
+                """),
+            schema);
+
+        // act
+        var canContinue = store.AddPartialResult(
+            SelectionPath.Root.AppendField("mediaById"),
+            lookup,
+            lookupSelections,
+            lookup.HasErrors);
+
+        // assert
+        Assert.True(canContinue);
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "i1",
+                    "title": "One"
+                  },
+                  "recommendations": [
+                    {
+                      "id": "i2",
+                      "title": "Two"
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void AddPartialResult_Should_NotCarryObject_When_ConcreteTypeDoesNotAcceptItsType()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+              itemById(id: ID!): Item @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            interface Item {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+              related: Novel @implement
+            }
+
+            type Novel implements Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+
+            type Photo implements Item @key(fields: "id") {
+              id: ID!
+              title: String
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              related: Item
+            }
+
+            type Item @interfaceObject @key(fields: "id") {
+              id: ID!
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ trendingMedia { related { id } ... on Book { related { title } } } }",
+            """
+            {"data":{"trendingMedia":[
+              {"id":"m1","related":{"id":"p1"}},
+              {"id":"m2","related":{"id":"n2"}}]}}
+            """,
+            resultArena,
+            sourceArena);
+        var media = store.Result.Data.GetProperty("trendingMedia");
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet(
+                "{ __typename related { __typename id title } }"),
+            schema);
+
+        // the related items get their concrete types before the media do
+        (CompactPath Path, string Payload)[] lookups =
+        [
+            (
+                media[0].GetProperty("related").CompactPath,
+                """{"data":{"entity":{"__typename":"Photo"}}}"""
+            ),
+            (
+                media[1].GetProperty("related").CompactPath,
+                """{"data":{"entity":{"__typename":"Novel"}}}"""
+            ),
+            (
+                media[0].CompactPath,
+                """
+                {"data":{"entity":{
+                  "__typename":"Book",
+                  "related":{"__typename":"Novel","id":"n1","title":"One"}}}}
+                """
+            ),
+            (
+                media[1].CompactPath,
+                """
+                {"data":{"entity":{
+                  "__typename":"Book",
+                  "related":{"__typename":"Novel","title":"Two"}}}}
+                """
+            )
+        ];
+
+        // act
+        foreach (var (path, payload) in lookups)
+        {
+            var result = CreateSourceSchemaResult(sourceArena, path, payload);
+            Assert.True(
+                store.AddPartialResult(
+                    SelectionPath.Root.AppendField("entity"),
+                    result,
+                    lookupSelections,
+                    result.HasErrors));
+        }
+
+        // assert
+        Assert.Null(store.Errors);
+        Assert.Equal("Novel", media[0].GetProperty("related").AssertSelectionSet().Type.Name);
+        Assert.Equal("Novel", media[1].GetProperty("related").AssertSelectionSet().Type.Name);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                {
+                  "related": {
+                    "id": "n1",
+                    "title": "One"
+                  }
+                },
+                {
+                  "related": {
+                    "id": "n2",
+                    "title": "Two"
+                  }
+                }
+              ]
+            }
+            """);
+    }
+
+    [Fact]
+    public void FinalizeInaccessibleRuntimeTypes_Should_PropagateNull_When_CarriedMemberIsInaccessible()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: a
+            type Query {
+              mediaById(id: ID!): Media @lookup
+            }
+
+            interface Media {
+              id: ID!
+            }
+
+            type Book implements Media @key(fields: "id") {
+              id: ID!
+            }
+            """,
+            """
+            # name: b
+            type Query {
+              trendingMedia: [Media]
+              mediaByKey(id: ID!): Media @lookup @internal
+            }
+
+            type Media @interfaceObject @key(fields: "id") {
+              id: ID!
+              result: SearchResult!
+            }
+
+            union SearchResult = Public | Hidden
+
+            type Public {
+              name: String
+            }
+
+            type Hidden @inaccessible {
+              name: String
+            }
+            """);
+        using var resultArena = new MemoryArena();
+        using var sourceArena = new MemoryArena();
+        using var store = CreateLiveStore(
+            schema,
+            "{ trendingMedia { __typename result { __typename } } }",
+            """{"data":{"trendingMedia":[{"id":"m1","result":{"__typename":"Hidden"}}]}}""",
+            resultArena,
+            sourceArena);
+        var lookup = CreateSourceSchemaResult(
+            sourceArena,
+            store.Result.Data.GetProperty("trendingMedia")[0].CompactPath,
+            """{"data":{"mediaById":{"__typename":"Book"}}}""");
+        var lookupSelections = ResultSelectionSet.Create(
+            Utf8GraphQLParser.Syntax.ParseSelectionSet("{ __typename }"),
+            schema);
+        Assert.True(
+            store.AddPartialResult(
+                SelectionPath.Root.AppendField("mediaById"),
+                lookup,
+                lookupSelections,
+                lookup.HasErrors));
+
+        // act
+        store.FinalizePocketedErrors();
+
+        // assert
+        Assert.Null(store.Errors);
+        RenderResponseData(store).MatchInlineSnapshot(
+            """
+            {
+              "trendingMedia": [
+                null
+              ]
+            }
             """);
     }
 
@@ -5282,6 +6671,157 @@ public sealed class FetchResultStoreTests : FusionTestBase
         }
 
         public FetchResultStore Store { get; }
+
+        public void Dispose()
+        {
+            Store.Dispose();
+            _resultArena.Dispose();
+            _sourceArena.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A store that holds two media of an <c>@interfaceObject</c> stand-in with their stats. The
+    /// lookup on schema <c>a</c> brings the concrete types and the one on <c>c</c> the ratings.
+    /// </summary>
+    private sealed class InterfaceObjectStoreFixture : IDisposable
+    {
+        private readonly MemoryArena _resultArena = new();
+        private readonly MemoryArena _sourceArena = new();
+        private readonly Dictionary<string, OperationExecutionNode> _nodes;
+
+        public InterfaceObjectStoreFixture(
+            string operationText = "{ trendingMedia { __typename stats { views rating } } }",
+            string secondStatsId = "s2")
+        {
+            var schema = ComposeSchema(
+                """
+                # name: a
+                type Query {
+                  mediaById(id: ID!): Media @lookup
+                }
+
+                interface Media {
+                  id: ID!
+                }
+
+                type Book implements Media @key(fields: "id") {
+                  id: ID!
+                }
+
+                type Movie implements Media @key(fields: "id") {
+                  id: ID!
+                }
+                """,
+                """
+                # name: b
+                type Query {
+                  trendingMedia: [Media]
+                  mediaByKey(id: ID!): Media @lookup @internal
+                }
+
+                type Media @interfaceObject @key(fields: "id") {
+                  id: ID!
+                  stats: Stats
+                }
+
+                type Stats @key(fields: "id") {
+                  id: ID!
+                  views: Int!
+                }
+                """,
+                """
+                # name: c
+                type Query {
+                  statsById(id: ID!): Stats @lookup @internal
+                }
+
+                type Stats @key(fields: "id") {
+                  id: ID!
+                  rating: Int!
+                }
+                """);
+            var plan = PlanOperation(schema, operationText);
+
+            // an operation can fetch from a schema again, the first fetch has the lowest ID
+            _nodes = plan.AllNodes
+                .OfType<OperationExecutionNode>()
+                .OrderBy(node => node.Id)
+                .DistinctBy(node => node.SchemaName)
+                .ToDictionary(node => node.SchemaName!);
+
+            Store = new FetchResultStore();
+            Store.Initialize(
+                _resultArena,
+                schema,
+                DefaultErrorHandler.Default,
+                plan.Operation,
+                ErrorHandlingMode.Propagate,
+                includeFlags: default,
+                deferFlags: default,
+                pathSegmentLocalPoolCapacity: 16);
+
+            var media = CreateSourceSchemaResult(
+                _sourceArena,
+                CompactPath.Root,
+                $$$"""
+                {"data":{"trendingMedia":[
+                  {"id":"m1","stats":{"id":"s1","views":1}},
+                  {"id":"m2","stats":{"id":"{{{secondStatsId}}}","views":2}}]}}
+                """);
+            Assert.True(
+                Store.AddPartialResult(
+                    SelectionPath.Root,
+                    media,
+                    _nodes["b"].ResultSelectionSet,
+                    media.HasErrors));
+        }
+
+        public FetchResultStore Store { get; }
+
+        /// <summary>
+        /// Merges the concrete types, which upgrades the first media to a book and the second to
+        /// a movie.
+        /// </summary>
+        public void UpgradeMedia()
+            => AddLookupResults(
+                "a",
+                CreateLookups("a"),
+                """{"data":{"mediaById":{"__typename":"Book"}}}""",
+                """{"data":{"mediaById":{"__typename":"Movie"}}}""");
+
+        public ImmutableArray<VariableValues> CreateLookups(string schemaName)
+        {
+            var node = _nodes[schemaName];
+            return Store.CreateVariableValueSets(node.Target, [], node.Requirements);
+        }
+
+        /// <summary>
+        /// Merges one payload per lookup and asserts that the execution can continue after each.
+        /// </summary>
+        public void AddLookupResults(
+            string schemaName,
+            ImmutableArray<VariableValues> lookups,
+            params string[] payloads)
+        {
+            Assert.Equal(payloads.Length, lookups.Length);
+            var node = _nodes[schemaName];
+
+            for (var i = 0; i < lookups.Length; i++)
+            {
+                var payload = Encoding.UTF8.GetBytes(payloads[i]);
+                var result = new SourceSchemaResult(
+                    lookups[i].Path,
+                    SourceResultDocument.Parse(_sourceArena, payload, payload.Length),
+                    additionalPaths: lookups[i].AdditionalPaths);
+                Assert.True(
+                    Store.AddPartialResult(
+                        node.Source,
+                        result,
+                        node.ResultSelectionSet,
+                        result.HasErrors));
+            }
+        }
 
         public void Dispose()
         {
@@ -5714,6 +7254,72 @@ public sealed class FetchResultStoreTests : FusionTestBase
         return $"path=[{path}]; additional=[{additionalPaths}]; values={Normalize(entry.Values)}";
     }
 
+    /// <summary>
+    /// Creates up to 32 IDs of the same length whose variable values have the same hash.
+    /// </summary>
+    private static string[] CreateCollidingIds(int count)
+    {
+        var ids = new string[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            // "Aa" and "BB" have the same hash
+            var parts = Enumerable.Range(0, 5).Select(bit => ((i >> bit) & 1) == 0 ? "Aa" : "BB");
+            ids[i] = string.Concat(parts);
+        }
+
+        return ids;
+    }
+
+    private static FetchResultStore CreateStoreWithIds(
+        string[] ids,
+        MemoryArena resultArena,
+        MemoryArena sourceArena)
+    {
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              foos: [Foo]
+            }
+
+            type Foo {
+              id: ID!
+              name: String
+              size: Int
+              color: String
+            }
+            """);
+        var foos = ids.Select(id => $$"""{"id":"{{id}}","name":"a","size":1,"color":"b"}""");
+
+        return CreateLiveStore(
+            schema,
+            "{ foos { id name size color } }",
+            $$$"""{"data":{"foos":[{{{string.Join(",", foos)}}}]}}""",
+            resultArena,
+            sourceArena);
+    }
+
+    /// <summary>
+    /// Renders the target of every variable value set, followed by its additional targets.
+    /// </summary>
+    private static IEnumerable<string> RenderTargets(
+        FetchResultStore store,
+        IEnumerable<VariableValues> entries)
+    {
+        var operation = store.Result.Data.Operation;
+
+        foreach (var entry in entries)
+        {
+            var additionalPaths = entry.AdditionalPaths
+                .AsSpan()
+                .ToArray()
+                .Select(path => path.ToPath(operation).Print());
+
+            yield return $"{entry.Path.ToPath(operation).Print()} <- {string.Join(", ", additionalPaths)}";
+        }
+    }
+
     private static string RenderVariableValueSets(
         FetchResultStore store,
         IEnumerable<VariableValues> entries)
@@ -5746,6 +7352,14 @@ public sealed class FetchResultStoreTests : FusionTestBase
         return output.ToString().TrimEnd();
     }
 
+    private static string CreateFoosWithBars(int count)
+    {
+        var foos = string.Join(
+            ",",
+            Enumerable.Range(0, count).Select(i => $$$"""{"id":"{{{i}}}","bar":{"id":"b{{{i}}}"}}"""));
+        return $$$"""{"data":{"foos":[{{{foos}}}]}}""";
+    }
+
     private static string RenderResultPaths(
         FetchResultStore store,
         IEnumerable<ImmutableArray<CompactPath>> collected)
@@ -5768,6 +7382,19 @@ public sealed class FetchResultStoreTests : FusionTestBase
         using var buffer = new PooledArrayWriter();
         store.Result.Data.WriteTo(buffer);
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Writes the data as a minimized response and indents that JSON for the snapshot.
+    /// </summary>
+    private static string RenderResponseData(FetchResultStore store)
+    {
+        using var buffer = new PooledArrayWriter();
+        store.Result.WriteDataTo(new JsonWriter(buffer, new JsonWriterOptions()));
+        using var data = JsonDocument.Parse(buffer.WrittenMemory);
+        return JsonSerializer.Serialize(
+            data.RootElement,
+            new JsonSerializerOptions { WriteIndented = true });
     }
 
     private static void PadSourceWriterTo(FetchResultStore store, int position)

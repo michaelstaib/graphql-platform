@@ -187,6 +187,296 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
     }
 
     [Fact]
+    public void GetProperty_Should_ReturnCarriedObjectAndList_When_TargetWasUpgraded()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+        var first = document.Data.GetProperty("first");
+
+        // act
+        var dimension = first.GetProperty("dimension");
+        var reviews = first.GetProperty("reviews");
+
+        // assert
+        Assert.Equal(JsonValueKind.Object, dimension.ValueKind);
+        Assert.Equal(JsonValueKind.Array, reviews.ValueKind);
+        Assert.Equal("first.dimension.width", dimension.GetProperty("width").Path.ToString());
+        Assert.Equal("first.reviews[0].body", reviews[0].GetProperty("body").Path.ToString());
+        Assert.Equal(reviews.Cursor, reviews[0].Parent.Cursor);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WriteDataTo_Should_WriteCarriedValues_When_TargetWasUpgraded(bool hasNullMarkers)
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+
+        if (hasNullMarkers)
+        {
+            document.Data.GetProperty("second").SetNullMarker();
+        }
+
+        // act
+        var json = WriteData(document, indented: false);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {"first":{"dimension":{"width":3},"reviews":[{"body":"Great"}]},"second":null}
+            """);
+    }
+
+    [Fact]
+    public void UpgradeObject_Should_KeepNullMarker_When_CarriedObjectIsMarked()
+    {
+        // arrange
+        using var document = CreateCompletedDocument(dimensionFields: "width");
+        var first = document.Data.GetProperty("first");
+        first.GetProperty("dimension").SetNullMarker();
+
+        // act
+        UpgradeFirst(document);
+
+        // assert
+        Assert.True(first.GetProperty("dimension").IsNullMarker);
+        WriteData(document, indented: false).MatchInlineSnapshot(
+            """
+            {"first":{"dimension":null,"reviews":[{"body":"Great"}]},"second":null}
+            """);
+    }
+
+    [Fact]
+    public void UpgradeObject_Should_ReuseListRows_When_CarriedListHoldsLeafValues()
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            type Query {
+              product: Product
+            }
+
+            type Product {
+              tags: [String!]
+            }
+            """);
+        var plan = PlanOperation(
+            schema,
+            "{ first: product { tags } second: product { tags } }");
+        var operation = plan.Operation;
+        using var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            operation,
+            includeFlags: 0);
+        var payload = """{"tag":"new"}"""u8.ToArray();
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+        var first = document.Data.GetProperty("first");
+        first.SetObjectValue(operation.GetSelectionSet(first.AssertSelection()));
+        var tags = first.GetProperty("tags");
+        tags.SetArrayValue(1);
+        tags[0].SetLeafValue(source.Root.GetProperty("tag"));
+        var item = tags[0].Cursor;
+
+        // act
+        UpgradeFirst(document);
+
+        // assert
+        var carriedTags = first.GetProperty("tags");
+        Assert.NotEqual(tags.Cursor, carriedTags.Cursor);
+        Assert.Equal(item, carriedTags[0].Cursor);
+        Assert.Equal(carriedTags.Cursor, carriedTags[0].Parent.Cursor);
+        WriteData(document, indented: true).MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "tags": [
+                  "new"
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Fact]
+    public void WriteDataTo_Should_WriteCarriedValues_When_OutputIsIndented()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width");
+
+        // act
+        var json = WriteData(document, indented: true);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "dimension": {
+                  "width": 3
+                },
+                "reviews": [
+                  {
+                    "body": "Great"
+                  }
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Fact]
+    public void WriteDataTo_Should_WritePendingField_When_UpgradeSelectsMoreOfCarriedObject()
+    {
+        // arrange
+        using var document = CreateUpgradedDocument(dimensionFields: "width height");
+
+        // act
+        var json = WriteData(document, indented: true);
+
+        // assert
+        json.MatchInlineSnapshot(
+            """
+            {
+              "first": {
+                "dimension": {
+                  "width": 3,
+                  "height": null
+                },
+                "reviews": [
+                  {
+                    "body": "Great"
+                  }
+                ]
+              },
+              "second": null
+            }
+            """);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    public void WriteDataTo_Should_WriteLaterValues_When_ReplacedObjectSharedFormattedJson(
+        int upgradedIndex,
+        bool upgradesParent)
+    {
+        // arrange
+        // the details of all products share the formatted JSON of the first one
+        var schema = ComposeSchema(
+            """
+            type Query {
+              products: [Product]
+            }
+
+            type Product {
+              detail: Detail
+            }
+
+            type Detail {
+              name: String
+              code: Int
+            }
+            """);
+        var plan = PlanOperation(
+            schema,
+            "{ products { detail { name code } } other: products { detail { name code } } }");
+        var operation = plan.Operation;
+        using var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            operation,
+            includeFlags: 0);
+        var payload = """{"name":"a","code":1,"first":10,"second":20}"""u8.ToArray();
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+        var products = document.Data.GetProperty("products");
+        products.SetArrayValue(4);
+
+        for (var i = 0; i < 4; i++)
+        {
+            products[i].SetObjectValue(operation.GetSelectionSet(products.AssertSelection()));
+            var detail = products[i].GetProperty("detail");
+            detail.SetObjectValue(operation.GetSelectionSet(detail.AssertSelection()));
+            detail.GetProperty("name").SetLeafValue(source.Root.GetProperty("name"));
+            detail.GetProperty("code").SetLeafValue(source.Root.GetProperty("code"));
+
+            if (i > 0)
+            {
+                ShareFormattedJson(document, products[0].GetProperty("detail"), detail);
+            }
+        }
+
+        var productSelectionSet = operation.GetSelectionSet(
+            document.Data.GetProperty("other").AssertSelection());
+        Assert.True(productSelectionSet.TryGetSelection("detail", out var detailSelection));
+
+        // act
+        if (upgradesParent)
+        {
+            document.UpgradeObject(products[upgradedIndex], productSelectionSet);
+        }
+        else
+        {
+            document.UpgradeObject(
+                products[upgradedIndex].GetProperty("detail"),
+                operation.GetSelectionSet(detailSelection));
+        }
+
+        products[0].GetProperty("detail").GetProperty("code")
+            .SetLeafValue(source.Root.GetProperty("first"));
+        products[1].GetProperty("detail").GetProperty("code")
+            .SetLeafValue(source.Root.GetProperty("second"));
+
+        // assert
+        var upgraded = products[upgradedIndex].GetProperty("detail");
+        Assert.Equal(0, document._metaDb.Get(upgraded.Cursor).SizeOrLength);
+        using var response = JsonDocument.Parse(WriteData(document, indented: false));
+        JsonSerializer.Serialize(
+            response.RootElement,
+            new JsonSerializerOptions { WriteIndented = true }).MatchInlineSnapshot(
+            """
+            {
+              "products": [
+                {
+                  "detail": {
+                    "name": "a",
+                    "code": 10
+                  }
+                },
+                {
+                  "detail": {
+                    "name": "a",
+                    "code": 20
+                  }
+                },
+                {
+                  "detail": {
+                    "name": "a",
+                    "code": 1
+                  }
+                },
+                {
+                  "detail": {
+                    "name": "a",
+                    "code": 1
+                  }
+                }
+              ],
+              "other": null
+            }
+            """);
+    }
+
+    [Fact]
     public void Add_SourceResult_Leaf_Value()
     {
         // arrange
@@ -231,6 +521,60 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         // assert
         Assert.Equal(JsonValueKind.Number, productBySlug.GetProperty("id").ValueKind);
         Assert.Equal(JsonValueKind.String, productBySlug.GetProperty("name").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("{ item { json name } }", 300, 2)]
+    [InlineData("{ item { json name } }", 700, 3)]
+    [InlineData("{ item { name json } }", 300, 2)]
+    [InlineData("{ item { name json } }", 700, 3)]
+    public void TryGetProperty_Should_ReturnFalse_When_LeafValueIsAnObject(
+        string operation,
+        int leadingNumbers,
+        int sourceChunk)
+    {
+        // arrange
+        var schema = ComposeSchema(
+            """
+            # name: test
+            type Query {
+              item: Item
+            }
+
+            type Item {
+              json: JSON
+              name: String
+            }
+
+            scalar JSON
+            """);
+        var plan = PlanOperation(schema, operation);
+        var numbers = string.Join(",", Enumerable.Range(0, leadingNumbers));
+        var payload = Encoding.UTF8.GetBytes(
+            $$$"""{"numbers":[{{{numbers}}}],"json":{"name":"a"}}""");
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+        var sourceValue = source.Root.GetProperty("json");
+
+        var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            plan.Operation,
+            0);
+        var item = document.Data.GetProperty("item");
+        item.SetObjectValue(plan.Operation.GetSelectionSet(item.AssertSelection()));
+        var json = item.GetProperty("json");
+        json.SetLeafValue(sourceValue);
+
+        // act
+        var foundByString = json.TryGetProperty("name", out _);
+        var foundByUtf8Name = json.TryGetProperty("name"u8, out _);
+
+        // assert
+        Assert.Equal(sourceChunk, sourceValue._cursor.Chunk);
+        Assert.False(foundByString);
+        Assert.False(foundByUtf8Name);
     }
 
     [Fact]
@@ -661,13 +1005,13 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         {
             element.SetObjectValue(nodesSelectionSet);
             var name = element.GetProperty("name");
-            var propertyRow = compositeResult._metaDb.Get(name.Cursor - 1);
+            var propertyRow = compositeResult._metaDb.Get(name.Cursor);
             Assert.Equal(name.AssertSelection().Id, propertyRow.OperationReferenceId);
 
             name.SetLeafValue(sourceResult.Root.GetProperty("name" + ++i));
 
             var valueRow = compositeResult._metaDb.Get(name.Cursor);
-            Assert.Equal(0, valueRow.OperationReferenceId);
+            Assert.Equal(name.AssertSelection().Id, valueRow.OperationReferenceId);
             Assert.Equal(ElementTokenType.String, valueRow.TokenType);
         }
 
@@ -921,11 +1265,10 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
             childSelectionSet.Id,
             propertyCount: 1,
             flags: CompositeResultDocument.ElementFlags.None);
-        var childProperty = metaDb.AppendEmptyPropertyWithNullValue(
+        var childValue = metaDb.AppendEmptyProperty(
             objectStart.Value,
             childSelection.Id,
             flags: CompositeResultDocument.ElementFlags.None);
-        var childValue = childProperty + 1;
         metaDb.AppendEndObject();
 
         var arrayBoundaryChunk = metaDb.NextCursor.Chunk;
@@ -948,16 +1291,14 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         metaDb.Append(ElementTokenType.False, parentRow: arrayStart.Value);
         metaDb.AppendEndArray();
 
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             childValue,
             ElementTokenType.Reference,
-            location: arrayStart.Value,
-            parentRow: childProperty.Value);
-        metaDb.Replace(
+            location: arrayStart.Value);
+        metaDb.ReplaceValue(
             rootValue.Cursor,
             ElementTokenType.Reference,
-            location: objectStart.Value,
-            parentRow: (rootValue.Cursor - 1).Value);
+            location: objectStart.Value);
 
         using var buffer = new PooledArrayWriter();
         var writer = new JsonWriter(
@@ -972,6 +1313,7 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
     [Fact]
     public void WriteDataTo_Should_SkipInternalAndExcludedProperties_When_SkippedPairCrossesChunkBoundary()
     {
+        // arrange
         const int propertyCount = 30;
         var schema = CreateCompositeSchema();
         var plan = PlanOperation(
@@ -990,7 +1332,8 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         var childSelection = childSelectionSet.Selections[0];
         ref var metaDb = ref document._metaDb;
 
-        while (metaDb.NextCursor.Index < 5)
+        // Property 22 takes the last row of the first chunk, property 23 the first row of the next.
+        while (metaDb.NextCursor.Index < CompositeResultDocument.Cursor.RowsPerChunkFor(0) - 24)
         {
             metaDb.AppendNull(parentRow: 0);
         }
@@ -1001,6 +1344,8 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
             propertyCount,
             CompositeResultDocument.ElementFlags.None);
 
+        var propertyRows = new CompositeResultDocument.Cursor[propertyCount];
+
         for (var i = 0; i < propertyCount; i++)
         {
             var flags = i switch
@@ -1010,26 +1355,27 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
                 _ => CompositeResultDocument.ElementFlags.None
             };
 
-            metaDb.AppendEmptyPropertyWithNullValue(
+            propertyRows[i] = metaDb.AppendEmptyProperty(
                 objectStart.Value,
                 childSelection.Id,
                 flags);
         }
 
         metaDb.AppendEndObject();
-        metaDb.Replace(
+        metaDb.ReplaceValue(
             rootValue.Cursor,
             ElementTokenType.Reference,
-            location: objectStart.Value,
-            parentRow: (rootValue.Cursor - 1).Value);
+            location: objectStart.Value);
 
         using var buffer = new PooledArrayWriter();
         var writer = new JsonWriter(
             buffer,
             new JsonWriterOptions { Indented = false, SkipValidation = true });
 
+        // act
         document.WriteDataTo(writer);
 
+        // assert
         var expected = new StringBuilder("{\"productBySlug\":{");
 
         for (var i = 0; i < propertyCount - 2; i++)
@@ -1043,6 +1389,12 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         }
 
         expected.Append("}}");
+        Assert.Equal(
+            CompositeResultDocument.Cursor.From(
+                0,
+                CompositeResultDocument.Cursor.RowsPerChunkFor(0) - 1),
+            propertyRows[22]);
+        Assert.Equal(CompositeResultDocument.Cursor.From(1, 0), propertyRows[23]);
         Assert.Equal(expected.ToString(), Encoding.UTF8.GetString(buffer.WrittenSpan));
     }
 
@@ -1050,11 +1402,11 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
     public void SetObjectValue_Should_MaterializeIdenticalSiblings_When_ManyObjectsShareSelectionSet()
     {
         // arrange
-        // Each sibling object appends a 4-row template block (StartObject, name property row,
-        // value row, EndObject) while the early MetaDb chunks hold far fewer rows than the 400
-        // rows the siblings need, so some blocks must be applied through the chunk-spanning
-        // copy. The act loop records the first block that spans a chunk boundary.
-        const int nodeCount = 100;
+        // Each sibling object appends a 3-row template block (StartObject, name property row,
+        // EndObject) while the early MetaDb chunks hold far fewer rows than the 303 rows the
+        // siblings need, so some blocks must be applied through the chunk-spanning copy.
+        // The act loop records the first block that spans a chunk boundary.
+        const int nodeCount = 101;
         var schema = ComposeShoppingSchema();
 
         var plan = PlanOperation(
@@ -1141,7 +1493,7 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         Assert.True(
             firstSplitIndex >= 0,
             $"With {CompositeResultDocument.Cursor.RowsPerChunkFor(0)} rows in the first chunk "
-            + $"and 4 rows per sibling, at least one of the {nodeCount} sibling blocks must "
+            + $"and 3 rows per sibling, at least one of the {nodeCount} sibling blocks must "
             + "span a chunk boundary.");
         Assert.Equal(
             $"users.nodes[{firstSplitIndex}].name",
@@ -1304,22 +1656,24 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
 
             if (selection.Field.Name == "__typename")
             {
-                var propertyCursor = metaDb.AppendEmptyProperty(manualStart.Value, selection.Id, flags);
                 metaDb.Append(
                     ElementTokenType.String,
                     location: selectionSet.Id,
-                    parentRow: propertyCursor.Value);
+                    parentRow: manualStart.Value,
+                    operationReferenceId: selection.Id,
+                    operationReferenceType: CompositeResultDocument.OperationReferenceType.Selection,
+                    flags: flags);
             }
             else
             {
-                metaDb.AppendEmptyPropertyWithNullValue(manualStart.Value, selection.Id, flags);
+                metaDb.AppendEmptyProperty(manualStart.Value, selection.Id, flags);
             }
         }
 
         metaDb.AppendEndObject();
 
         // assert
-        var rowCount = (selectionSet.Selections.Length * 2) + 2;
+        var rowCount = selectionSet.Selections.Length + 2;
         var templateRows = new List<string>();
         var manualRows = new List<string>();
 
@@ -1374,16 +1728,16 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
 
         // act
         var (includedJson, includedGeometry) =
-            MaterializeSteeredProductResult(plan.Operation, ulong.MaxValue, 4);
+            MaterializeSteeredProductResult(plan.Operation, ulong.MaxValue, 3);
         var (excludedJson, excludedGeometry) =
-            MaterializeSteeredProductResult(plan.Operation, 0, 4);
+            MaterializeSteeredProductResult(plan.Operation, 0, 3);
 
         // assert
         // The document rewriter orders the conditional selection last, so its property row is
-        // block row 7 of 10, in the spanning segment past the split.
+        // block row 4 of 6, in the spanning segment past the split.
         Assert.Equal(
-            "start=chunk0 end=chunk1 splitRows=4 segment2BeginsWithValueRow=True "
-            + "conditionalPropertyRow=7 pastSplit=True namePath=productBySlug.name",
+            "start=chunk0 end=chunk1 splitRows=3 "
+            + "conditionalPropertyRow=4 pastSplit=True namePath=productBySlug.name",
             includedGeometry);
         Assert.Equal(includedGeometry, excludedGeometry);
         Assert.Equal("""{"productBySlug":{"id":1,"name":"Abc","d":"Abc","c":"Abc"}}""", includedJson);
@@ -1463,11 +1817,11 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         expected.Append("}}");
 
         var conditionalIndex = selectionSet.Selections.Length - 1;
-        var conditionalPropertyCursor = blockStart + ((conditionalIndex * 2) + 1);
+        var conditionalPropertyCursor = blockStart + (conditionalIndex + 1);
 
         Assert.True(
             blockStart.Chunk == 0 && blockEnd.Chunk >= 2,
-            $"A block of {(selectionSet.Selections.Length * 2) + 2} rows starting at row index "
+            $"A block of {selectionSet.Selections.Length + 2} rows starting at row index "
             + $"{blockStart.Index} must reach chunk 2: the first two chunks hold only "
             + $"{CompositeResultDocument.Cursor.RowsPerChunkFor(0)} and "
             + $"{CompositeResultDocument.Cursor.RowsPerChunkFor(1)} rows.");
@@ -1512,7 +1866,7 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         {
             if (selectionSet.Selections[i].IsConditional)
             {
-                conditionalPropertyRow = (i * 2) + 1;
+                conditionalPropertyRow = i + 1;
             }
         }
 
@@ -1537,7 +1891,6 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         var geometry =
             $"start=chunk{blockStart.Chunk} end=chunk{blockEnd.Chunk} "
             + $"splitRows={actualSplitRows} "
-            + $"segment2BeginsWithValueRow={actualSplitRows >= 2 && actualSplitRows % 2 == 0} "
             + $"conditionalPropertyRow={conditionalPropertyRow} "
             + $"pastSplit={conditionalPropertyRow >= actualSplitRows} "
             + $"namePath={productBySlug.GetProperty("name").Path}";
@@ -1742,5 +2095,113 @@ public sealed class CompositeResultDocumentTests : FusionTestBase
         Assert.Equal(2, allocatedPath.UnsafeGetBackingArray()!.Length);
         Assert.NotSame(pooledPath.UnsafeGetBackingArray(), allocatedPath.UnsafeGetBackingArray());
         Assert.Equal(pooledPath, allocatedPath);
+    }
+
+    /// <summary>
+    /// Creates a document whose completed <c>first</c> object was upgraded to the selection set of
+    /// <c>second</c>, which selects <paramref name="dimensionFields"/> of the dimension.
+    /// </summary>
+    private static CompositeResultDocument CreateUpgradedDocument(string dimensionFields)
+    {
+        var document = CreateCompletedDocument(dimensionFields);
+        UpgradeFirst(document);
+        return document;
+    }
+
+    private static void UpgradeFirst(CompositeResultDocument document)
+    {
+        var second = document.Data.GetProperty("second").AssertSelection();
+        document.UpgradeObject(
+            document.Data.GetProperty("first"),
+            document.Data.Operation.GetSelectionSet(second));
+    }
+
+    /// <summary>
+    /// Creates a document whose <c>first</c> object is completed and whose <c>second</c> object,
+    /// which selects <paramref name="dimensionFields"/> of the dimension, is undefined.
+    /// </summary>
+    private static CompositeResultDocument CreateCompletedDocument(string dimensionFields)
+    {
+        var schema = ComposeSchema(
+            """
+            type Query {
+              product: Product
+            }
+
+            type Product {
+              dimension: Dimension
+              reviews: [Review!]
+            }
+
+            type Dimension {
+              width: Int
+              height: Int
+            }
+
+            type Review {
+              body: String
+            }
+            """);
+        var plan = PlanOperation(
+            schema,
+            $$"""
+            {
+              first: product { dimension { width } reviews { body } }
+              second: product { dimension { {{dimensionFields}} } reviews { body } }
+            }
+            """);
+        var operation = plan.Operation;
+        var document = new CompositeResultDocument(
+            CommonTestExtensions.CreateArena(),
+            operation,
+            includeFlags: 0);
+        var payload = """{"width":3,"body":"Great"}"""u8.ToArray();
+        var source = SourceResultDocument.Parse(
+            CommonTestExtensions.CreateArena(),
+            payload,
+            payload.Length);
+
+        var first = document.Data.GetProperty("first");
+        first.SetObjectValue(operation.GetSelectionSet(first.AssertSelection()));
+
+        var dimension = first.GetProperty("dimension");
+        dimension.SetObjectValue(operation.GetSelectionSet(dimension.AssertSelection()));
+        dimension.GetProperty("width").SetLeafValue(source.Root.GetProperty("width"));
+
+        var reviews = first.GetProperty("reviews");
+        reviews.SetArrayValue(1);
+        reviews[0].SetObjectValue(operation.GetSelectionSet(reviews.AssertSelection()));
+        reviews[0].GetProperty("body").SetLeafValue(source.Root.GetProperty("body"));
+
+        return document;
+    }
+
+    /// <summary>
+    /// Lets <paramref name="detail"/>, which has the leaf values of
+    /// <paramref name="canonical"/>, share the formatted JSON of that object.
+    /// </summary>
+    private static void ShareFormattedJson(
+        CompositeResultDocument document,
+        CompositeResultElement canonical,
+        CompositeResultElement detail)
+    {
+        var rows = document.CreateRowReader();
+        var canonicalRows = document.CreateRowReader();
+
+        Assert.True(
+            document.TryShareLeafEntity(
+                ref rows,
+                ref canonicalRows,
+                referenceSlot: detail.Cursor,
+                expectedTarget: document.GetStartCursor(detail.Cursor),
+                canonicalStart: document.GetStartCursor(canonical.Cursor),
+                otherLeafRowOffsets: [1, 2]));
+    }
+
+    private static string WriteData(CompositeResultDocument document, bool indented)
+    {
+        using var buffer = new PooledArrayWriter();
+        document.WriteDataTo(new JsonWriter(buffer, new JsonWriterOptions { Indented = indented }));
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }

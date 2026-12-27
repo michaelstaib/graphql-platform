@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -16,9 +17,13 @@ internal sealed class HttpSourceSchemaClientFactory
     , IDisposable
 {
     private static readonly TimeSpan s_maxClientAge = TimeSpan.FromMinutes(2);
+    private static readonly long s_directTransportPauseTicks = 60 * 60 * Stopwatch.Frequency;
     private readonly Lock _sync = new();
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, SharedClientEntry> _sharedClients = [];
     private readonly ConditionalWeakTable<HttpSourceSchemaClientConfiguration, AliasBatchQueryCache> _aliasBatchQueryCaches = [];
+    private readonly ConditionalWeakTable<
+        SocketsHttpHandler,
+        ConcurrentDictionary<DirectHttp11PoolKey, DirectHttp11Pool>> _directPools = [];
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptionsMonitor<HttpClientFactoryOptions>? _httpClientFactoryOptions;
     private readonly IDisposable? _optionsChangeRegistration;
@@ -74,6 +79,17 @@ internal sealed class HttpSourceSchemaClientFactory
         FusionSchemaDefinition schema,
         ISourceSchemaClientConfiguration configuration,
         [NotNullWhen(true)] out SharedSourceSchemaClient? client)
+        => TryGetSharedClient(schema, configuration, Stopwatch.GetTimestamp(), out client);
+
+    /// <summary>
+    /// Gets the client that serves a request which starts at the given <see cref="Stopwatch"/>
+    /// timestamp.
+    /// </summary>
+    internal bool TryGetSharedClient(
+        FusionSchemaDefinition schema,
+        ISourceSchemaClientConfiguration configuration,
+        long now,
+        [NotNullWhen(true)] out SharedSourceSchemaClient? client)
     {
         // Only clients of the default IHttpClientFactory are shared.
         if (!_isDefaultHttpClientFactory
@@ -85,7 +101,6 @@ internal sealed class HttpSourceSchemaClientFactory
         }
 
         var annotateOperationKind = schema.GetRequestOptions().AnnotateOperationKind;
-        var now = Stopwatch.GetTimestamp();
 
         if (!_sharedClients.TryGetValue(httpConfiguration, out var entry)
             || !entry.CanServe(annotateOperationKind, now))
@@ -95,7 +110,12 @@ internal sealed class HttpSourceSchemaClientFactory
                 if (!_sharedClients.TryGetValue(httpConfiguration, out entry)
                     || !entry.CanServe(annotateOperationKind, now))
                 {
-                    entry = CreateSharedClientEntry(schema, httpConfiguration, annotateOperationKind, now);
+                    entry = CreateSharedClientEntry(
+                        schema,
+                        httpConfiguration,
+                        annotateOperationKind,
+                        now,
+                        GetDirectTransportStart(entry, now));
                     _sharedClients.AddOrUpdate(httpConfiguration, entry);
                 }
             }
@@ -105,30 +125,46 @@ internal sealed class HttpSourceSchemaClientFactory
         return client is not null;
     }
 
+    /// <summary>
+    /// Gets the timestamp from which on the client that follows <paramref name="previous"/> can use
+    /// the direct transport.
+    /// </summary>
+    private static long GetDirectTransportStart(SharedClientEntry? previous, long now)
+        => previous?.Client?.Client is HttpSourceSchemaClient { HasReceivedNonPlainAnswer: true }
+            ? now + s_directTransportPauseTicks
+            : previous?.DirectTransportStart ?? 0;
+
     private SharedClientEntry CreateSharedClientEntry(
         FusionSchemaDefinition schema,
         HttpSourceSchemaClientConfiguration configuration,
         bool annotateOperationKind,
-        long now)
+        long now,
+        long directTransportStart)
     {
         var maxAge = GetMaxClientAge(configuration);
 
         if (maxAge == TimeSpan.Zero)
         {
-            return new SharedClientEntry(null, annotateOperationKind);
+            return new SharedClientEntry(null, annotateOperationKind, directTransportStart);
         }
 
         // The client this one replaces is never disposed, because requests that took it before it
         // expired may still be sending with it, and disposing it would cancel them. Its handler
         // belongs to the IHttpClientFactory, so the garbage collector reclaims the replaced client.
-        var client = CreateSharedClient(schema, configuration);
+        var canUseDirectTransport = now >= directTransportStart;
+        var client = CreateSharedClient(schema, configuration, canUseDirectTransport);
         var expiresAt = now + (long)(maxAge.TotalSeconds * Stopwatch.Frequency);
-        return new SharedClientEntry(new SharedSourceSchemaClient(client, expiresAt), annotateOperationKind);
+
+        return new SharedClientEntry(
+            new SharedSourceSchemaClient(client, expiresAt),
+            annotateOperationKind,
+            directTransportStart);
     }
 
     private ISourceSchemaClient CreateSharedClient(
         FusionSchemaDefinition schema,
-        HttpSourceSchemaClientConfiguration configuration)
+        HttpSourceSchemaClientConfiguration configuration,
+        bool canUseDirectTransport)
     {
         if (_httpClientFactory is not IHttpMessageHandlerFactory handlerFactory)
         {
@@ -139,13 +175,31 @@ internal sealed class HttpSourceSchemaClientFactory
         // IHttpClientFactory creates.
         var handler = handlerFactory.CreateHandler(configuration.HttpClientName);
         var httpClient = new HttpClient(handler, disposeHandler: false) { BaseAddress = configuration.BaseAddress };
+        var directClient = canUseDirectTransport
+            ? DirectHttp11Client.TryCreate(
+                handler,
+                configuration.BaseAddress,
+                configuration.DefaultAcceptHeaderValue,
+                configuration.BatchingAcceptHeaderValue,
+                GetOrCreateDirectPool)
+            : null;
 
         return new HttpSourceSchemaClient(
             new DefaultGraphQLHttpClient(httpClient, handler),
             configuration,
             schema.GetRequestOptions().AnnotateOperationKind,
-            GetAliasBatchQueryCache(configuration));
+            GetAliasBatchQueryCache(configuration),
+            directClient);
     }
+
+    // The pools are never disposed, because requests may still use them. They become unreachable
+    // together with their handler, and the garbage collector then closes their connections.
+    private DirectHttp11Pool GetOrCreateDirectPool(
+        SocketsHttpHandler handler,
+        DirectHttp11PoolKey key)
+        => _directPools
+            .GetValue(handler, static _ => new())
+            .GetOrAdd(key, static k => new DirectHttp11Pool(k));
 
     private void InvalidateSharedClients()
     {
@@ -186,7 +240,10 @@ internal sealed class HttpSourceSchemaClientFactory
 
     public void Dispose() => _optionsChangeRegistration?.Dispose();
 
-    private sealed record SharedClientEntry(SharedSourceSchemaClient? Client, bool AnnotateOperationKind)
+    private sealed record SharedClientEntry(
+        SharedSourceSchemaClient? Client,
+        bool AnnotateOperationKind,
+        long DirectTransportStart)
     {
         public bool CanServe(bool annotateOperationKind, long now)
             => AnnotateOperationKind == annotateOperationKind && (Client is null || Client.IsValid(now));

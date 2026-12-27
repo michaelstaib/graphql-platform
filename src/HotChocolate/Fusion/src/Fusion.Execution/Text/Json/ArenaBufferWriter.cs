@@ -208,6 +208,13 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
             position >= 0 && position <= Position,
             "The position must not be after the write position.");
 
+        if (position >= _currentChunkStart)
+        {
+            _currentChunkOffset = position - _currentChunkStart;
+            _advanceFromScratch = false;
+            return;
+        }
+
         while (position < _currentChunkStart)
         {
             _currentChunk--;
@@ -231,6 +238,16 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
         if (positionA == positionB || length == 0)
         {
             return true;
+        }
+
+        var firstLength = _firstSegment.Length;
+
+        if (positionA + length <= firstLength && positionB + length <= firstLength)
+        {
+            var buffer = _firstSegment.Buffer;
+            var baseOffset = _firstSegment.Offset;
+            return buffer.AsSpan(baseOffset + positionA, length)
+                .SequenceEqual(buffer.AsSpan(baseOffset + positionB, length));
         }
 
         var chunkA = FindChunk(positionA, out var offsetA);
@@ -270,6 +287,29 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
                 offsetB = 0;
             }
         }
+    }
+
+    /// <summary>
+    /// Compares <paramref name="bytes"/> with the same number of written bytes at
+    /// <paramref name="position"/>.
+    /// </summary>
+    public bool SequenceEqual(ReadOnlySpan<byte> bytes, int position)
+    {
+        var length = bytes.Length;
+
+        while (length > 0)
+        {
+            var written = Read(ref position, ref length);
+
+            if (!bytes[..written.Length].SequenceEqual(written))
+            {
+                return false;
+            }
+
+            bytes = bytes[written.Length..];
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -316,6 +356,19 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
     /// </summary>
     public ReadOnlySequence<byte> GetSequence(int start, int length)
     {
+        if (length == 0)
+        {
+            return ReadOnlySequence<byte>.Empty;
+        }
+
+        if (start + length <= _firstSegment.Length)
+        {
+            return new ReadOnlySequence<byte>(
+                _firstSegment.Buffer,
+                _firstSegment.Offset + start,
+                length);
+        }
+
         var first = ReadMemory(ref start, ref length);
 
         if (length == 0)
@@ -341,6 +394,13 @@ internal sealed class ArenaBufferWriter : IBufferWriter<byte>, IDisposable
     /// </summary>
     public int GetHashCode(int location, int length)
     {
+        if (location + length <= _firstSegment.Length)
+        {
+            return (int)(ChunkedArrayWriter.ComputeHashCore(
+                0u,
+                _firstSegment.Buffer.AsSpan(_firstSegment.Offset + location, length)) & 0x7FFFFFFF);
+        }
+
         var hash = 0u;
 
         while (length > 0)

@@ -60,6 +60,8 @@ public readonly partial struct CompositeResultElement
     /// </summary>
     internal Cursor Cursor => _cursor;
 
+    internal CompositeResultDocument Document => _parent;
+
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     private ElementTokenType TokenType => _parent?.GetElementTokenType(_cursor) ?? ElementTokenType.None;
 
@@ -130,8 +132,7 @@ public readonly partial struct CompositeResultElement
                 return null;
             }
 
-            // note: the selection is stored on the property not on the value.
-            return _parent.GetSelection(_cursor - 1);
+            return _parent.GetSelection(_cursor);
         }
     }
 
@@ -294,6 +295,20 @@ public readonly partial struct CompositeResultElement
             CheckValidInstance();
 
             return _parent.IsExcludedProperty(_cursor);
+        }
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether the value of this element lies in a source result document.
+    /// The elements or properties of such a value are not part of the composite result.
+    /// </summary>
+    internal bool IsSourceValue
+    {
+        get
+        {
+            CheckValidInstance();
+
+            return _parent.IsSourceValue(_cursor);
         }
     }
 

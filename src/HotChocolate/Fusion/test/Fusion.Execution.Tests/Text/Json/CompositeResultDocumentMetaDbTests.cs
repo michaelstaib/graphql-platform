@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using HotChocolate.Buffers;
 using static HotChocolate.Fusion.Text.Json.CompositeResultDocument;
 
 namespace HotChocolate.Fusion.Text.Json;
@@ -26,10 +29,6 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
 
         return total;
     }
-
-    // Appends null rows until the next write lands on the last free slot of its current chunk.
-    private static void FillToOneFreeSlot(ref MetaDb metaDb)
-        => FillToFreeSlots(ref metaDb, 1);
 
     // Appends null rows until exactly the given number of free slots remain in the current chunk.
     private static void FillToFreeSlots(ref MetaDb metaDb, int freeSlots)
@@ -134,7 +133,6 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         {
             _metaDb.Append(ElementTokenType.String, flags: flags),
             _metaDb.AppendEmptyProperty(parentRow: 0, selectionId: 1, flags: flags),
-            _metaDb.AppendEmptyPropertyWithNullValue(parentRow: 0, selectionId: 2, flags: flags),
             _metaDb.AppendStartObject(
                 parentRow: 0,
                 selectionSetId: 3,
@@ -408,19 +406,17 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
 
         // Act
         var constructed = _metaDb.Append(
-            ElementTokenType.PropertyName,
+            ElementTokenType.None,
             operationReferenceId: wideId,
             operationReferenceType: OperationReferenceType.Selection,
             flags: flags);
         var emptyProperty = _metaDb.AppendEmptyProperty(parentRow: 0, wideId, flags);
-        var propertyWithNull = _metaDb.AppendEmptyPropertyWithNullValue(parentRow: 0, wideId, flags);
         var startObject = _metaDb.AppendStartObject(parentRow: 0, wideId, propertyCount: 1, flags);
 
         var rows = new[]
         {
             _metaDb.Get(constructed),
             _metaDb.Get(emptyProperty),
-            _metaDb.Get(propertyWithNull),
             _metaDb.Get(startObject)
         };
 
@@ -428,7 +424,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         Assert.All(rows, row => Assert.Equal(wideId, row.OperationReferenceId));
         Assert.All(rows, row => Assert.Equal(flags, row.Flags));
         Assert.Equal(OperationReferenceType.Selection, rows[1].OperationReferenceType);
-        Assert.Equal(OperationReferenceType.SelectionSet, rows[3].OperationReferenceType);
+        Assert.Equal(OperationReferenceType.SelectionSet, rows[2].OperationReferenceType);
     }
 
     [Fact]
@@ -515,6 +511,30 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         // Act & Assert - Should not throw
         metaDb.Dispose();
         metaDb.Dispose();
+    }
+
+    [Fact]
+    public void Append_Should_KeepRowsInSpareRoom_When_CurrentPageIsFull()
+    {
+        // arrange
+        // the block keeps 24 KB of room, and the rows take four chunks of 15 KB in total
+        const int rowCount = 700;
+        using var arena = new MemoryArena();
+        arena.Rent(8 * 1024);
+        arena.Rent(74 * 1024);
+        arena.Rent(54 * 1024);
+
+        // act
+        using var metaDb = MetaDb.Create(arena);
+
+        for (var i = 0; i < rowCount; i++)
+        {
+            metaDb.Append(ElementTokenType.String);
+        }
+
+        // assert
+        Assert.Equal(rowCount, metaDb.NextCursor.Index);
+        Assert.Equal(2, arena.RentedPageCount);
     }
 
     [Fact]
@@ -734,7 +754,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
 
         // Assert
         var row = _metaDb.Get(cursor);
-        Assert.Equal(ElementTokenType.PropertyName, row.TokenType);
+        Assert.Equal(ElementTokenType.None, row.TokenType);
         Assert.Equal(7, row.Parent);
         Assert.Equal(99, row.OperationReferenceId);
         Assert.Equal(OperationReferenceType.Selection, row.OperationReferenceType);
@@ -756,7 +776,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
 
         // Assert
         var row = _metaDb.Get(cursor);
-        Assert.Equal(ElementTokenType.PropertyName, row.TokenType);
+        Assert.Equal(ElementTokenType.None, row.TokenType);
         Assert.Equal(0, row.Parent);
         Assert.Equal(1, row.OperationReferenceId);
         Assert.Equal(ElementFlags.None, row.Flags);
@@ -768,7 +788,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         // Arrange
         using var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
         var refCursor = reference.Append(
-            ElementTokenType.PropertyName,
+            ElementTokenType.None,
             parentRow: 13,
             operationReferenceId: 77,
             operationReferenceType: OperationReferenceType.Selection,
@@ -795,102 +815,60 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
     }
 
     [Fact]
-    public void AppendEmptyPropertyWithNullValue_WritesTwoLinkedRows()
+    public void ReplaceValue_Should_PreserveSlotMetadataAndReplaceValueFlags()
     {
-        // Act
-        var propCursor = _metaDb.AppendEmptyPropertyWithNullValue(
+        // arrange
+        var cursor = _metaDb.AppendEmptyProperty(
             parentRow: 5,
             selectionId: 11,
-            flags: ElementFlags.IsNullable);
+            flags: ElementFlags.IsNullable | ElementFlags.IsInternal | ElementFlags.IsEnumValue);
 
-        // Assert — PropertyName row
-        var propRow = _metaDb.Get(propCursor);
-        Assert.Equal(ElementTokenType.PropertyName, propRow.TokenType);
-        Assert.Equal(5, propRow.Parent);
-        Assert.Equal(11, propRow.OperationReferenceId);
-        Assert.Equal(OperationReferenceType.Selection, propRow.OperationReferenceType);
-        Assert.Equal(ElementFlags.IsNullable, propRow.Flags);
+        // act
+        _metaDb.ReplaceValue(
+            cursor,
+            ElementTokenType.String,
+            location: 123,
+            sizeOrLength: 45,
+            sourceDocumentId: 2,
+            flags: ElementFlags.SourceResult | ElementFlags.IsExcluded);
 
-        // Assert — None value row with parent = PropertyName cursor
-        var valueCursor = CreateCursor(propCursor.Index + 1);
-        var valueRow = _metaDb.Get(valueCursor);
-        Assert.Equal(ElementTokenType.None, valueRow.TokenType);
-        Assert.Equal(propCursor.Value, valueRow.Parent);
-        Assert.Equal(0, valueRow.Location);
-        Assert.Equal(0, valueRow.OperationReferenceId);
-        Assert.Equal(ElementFlags.None, valueRow.Flags);
-
-        // Cursor advanced by 2
-        Assert.Equal(propCursor.Index + 2, _metaDb.NextCursor.Index);
+        // assert
+        var row = _metaDb.Get(cursor);
+        Assert.Equal(ElementTokenType.String, row.TokenType);
+        Assert.Equal(5, row.Parent);
+        Assert.Equal(11, row.OperationReferenceId);
+        Assert.Equal(OperationReferenceType.Selection, row.OperationReferenceType);
+        Assert.Equal(
+            ElementFlags.IsNullable | ElementFlags.IsInternal | ElementFlags.IsEnumValue | ElementFlags.SourceResult,
+            row.Flags);
     }
 
     [Fact]
-    public void AppendEmptyPropertyWithNullValue_IsEquivalentToTwoGenericAppends()
+    public void ReplaceValue_Should_ClearStaleValueFlags_When_OverwritingSlot()
     {
-        // Arrange
-        using var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
-        var refProp = reference.Append(
-            ElementTokenType.PropertyName,
-            parentRow: 21,
-            operationReferenceId: 3,
-            operationReferenceType: OperationReferenceType.Selection,
-            flags: ElementFlags.IsInternal);
-        var refNull = reference.Append(
-            ElementTokenType.None,
-            parentRow: refProp.Value);
+        // arrange
+        var cursor = _metaDb.AppendEmptyProperty(
+            parentRow: 5,
+            selectionId: 11,
+            flags: ElementFlags.IsNullable | ElementFlags.IsExcluded);
+        _metaDb.ReplaceValue(
+            cursor,
+            ElementTokenType.String,
+            location: 123,
+            sizeOrLength: 45,
+            sourceDocumentId: 2,
+            flags: ElementFlags.SourceResult | ElementFlags.NullMarker);
 
-        // Act
-        var propCursor = _metaDb.AppendEmptyPropertyWithNullValue(
-            parentRow: 21,
-            selectionId: 3,
-            flags: ElementFlags.IsInternal);
-        var valueCursor = CreateCursor(propCursor.Index + 1);
+        // act
+        _metaDb.ReplaceValue(cursor, ElementTokenType.Null);
 
-        // Assert property rows match byte-for-byte
-        var refPropRow = reference.Get(refProp);
-        var propRow = _metaDb.Get(propCursor);
-        Assert.Equal(refPropRow.TokenType, propRow.TokenType);
-        Assert.Equal(refPropRow.Parent, propRow.Parent);
-        Assert.Equal(refPropRow.OperationReferenceId, propRow.OperationReferenceId);
-        Assert.Equal(refPropRow.OperationReferenceType, propRow.OperationReferenceType);
-        Assert.Equal(refPropRow.Flags, propRow.Flags);
-
-        // Assert value rows match byte-for-byte
-        var refNullRow = reference.Get(refNull);
-        var valueRow = _metaDb.Get(valueCursor);
-        Assert.Equal(refNullRow.TokenType, valueRow.TokenType);
-        Assert.Equal(refNullRow.Parent, valueRow.Parent);
-    }
-
-    [Fact]
-    public void AppendEmptyPropertyWithNullValue_FallsBackAcrossChunkBoundary()
-    {
-        // Arrange — fill the current chunk so only one slot remains, forcing the slow path.
-        var metaDb = MetaDb.Create(CommonTestExtensions.CreateArena());
-
-        try
-        {
-            FillToOneFreeSlot(ref metaDb);
-
-            // Act — pair cannot fit, so the slow path runs (single-row Append + AppendNull).
-            var propCursor = metaDb.AppendEmptyPropertyWithNullValue(
-                parentRow: 0,
-                selectionId: 7,
-                flags: ElementFlags.None);
-            var valueCursor = CreateCursor(propCursor.Index + 1);
-
-            // Assert — correctness preserved across boundary
-            var propRow = metaDb.Get(propCursor);
-            var valueRow = metaDb.Get(valueCursor);
-            Assert.Equal(ElementTokenType.PropertyName, propRow.TokenType);
-            Assert.Equal(7, propRow.OperationReferenceId);
-            Assert.Equal(ElementTokenType.None, valueRow.TokenType);
-            Assert.Equal(propCursor.Value, valueRow.Parent);
-        }
-        finally
-        {
-            metaDb.Dispose();
-        }
+        // assert
+        var row = _metaDb.Get(cursor);
+        Assert.Equal(ElementTokenType.Null, row.TokenType);
+        Assert.Equal(11, row.OperationReferenceId);
+        Assert.Equal(ElementFlags.IsNullable | ElementFlags.IsExcluded, row.Flags);
+        Assert.Equal(0, row.Location);
+        Assert.Equal(0, row.SourceDocumentId);
     }
 
     [Fact]
@@ -942,7 +920,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         Assert.Equal(OperationReferenceType.SelectionSet, row.OperationReferenceType);
         Assert.Equal(ElementFlags.IsRoot, row.Flags);
         Assert.Equal(3, row.SizeOrLength);
-        Assert.Equal(7, row.NumberOfRows);
+        Assert.Equal(4, row.NumberOfRows);
         Assert.Equal(0, row.SourceDocumentId);
     }
 
@@ -957,7 +935,7 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
             parentRow: 11,
             operationReferenceId: 7,
             operationReferenceType: OperationReferenceType.SelectionSet,
-            numberOfRows: 9,
+            numberOfRows: 5,
             flags: ElementFlags.IsInternal);
 
         // Act
@@ -1137,6 +1115,362 @@ public sealed class CompositeResultDocumentMetaDbTests : IDisposable
         {
             metaDb.Dispose();
         }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void AppendArrayBlock_Should_MatchSeparateAppends_When_WithinChunk(int length)
+    {
+        // arrange
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            var refCursor = reference.AppendStartArray(parentRow: 7, length, ElementFlags.None);
+            reference.AppendNullRange(refCursor.Value, length);
+            reference.AppendEndArray();
+
+            // act
+            var cursor = actual.AppendArrayBlock(parentRow: 7, length);
+
+            // assert
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, 0, length + 2);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(3)]
+    public void AppendArrayBlock_Should_MatchSeparateAppends_When_AtAndAcrossChunkBoundary(int freeSlots)
+    {
+        // arrange
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            FillToFreeSlots(ref reference, freeSlots);
+            FillToFreeSlots(ref actual, freeSlots);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendStartArray(parentRow: 11, length: 5, ElementFlags.None);
+            reference.AppendNullRange(refCursor.Value, count: 5);
+            reference.AppendEndArray();
+
+            // act
+            var cursor = actual.AppendArrayBlock(parentRow: 11, length: 5);
+
+            // assert
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, 7);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(5)]
+    [InlineData(3)]
+    public void AppendObjectBlock_Should_MatchGeneralOverload_When_NoExcludedProperties(int freeSlots)
+    {
+        // arrange
+        const int selectionCount = 3;
+        var template = CreateObjectTemplate(selectionCount);
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            FillToFreeSlots(ref reference, freeSlots);
+            FillToFreeSlots(ref actual, freeSlots);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendObjectBlock(template, parentRow: 9, excludedRowOffsets: []);
+
+            // act
+            var cursor = actual.AppendObjectBlock(template, parentRow: 9, selectionCount);
+
+            // assert
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, selectionCount + 2);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Fact]
+    public void TryAppendArrayBlock_Should_AppendTheBlock_When_ChunkHasRoomForOneMoreRow()
+    {
+        // arrange
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an array of five elements has seven rows
+            FillToFreeSlots(ref reference, freeSlots: 8);
+            FillToFreeSlots(ref actual, freeSlots: 8);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendStartArray(parentRow: 11, length: 5, ElementFlags.None);
+            reference.AppendNullRange(refCursor.Value, count: 5);
+            reference.AppendEndArray();
+
+            // act
+            ref var blockStart = ref actual.TryAppendArrayBlock(
+                parentRow: 11,
+                length: 5,
+                out var cursor);
+
+            // assert
+            Assert.True(Unsafe.AreSame(ref blockStart, ref actual.RowRef(refCursor)));
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, 7);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(3)]
+    public void TryAppendArrayBlock_Should_AppendNothing_When_ChunkHasNoRoomForOneMoreRow(int freeSlots)
+    {
+        // arrange
+        var metaDb = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an array of five elements has seven rows, so seven free slots leave none after it
+            FillToFreeSlots(ref metaDb, freeSlots);
+            var next = metaDb.NextCursor;
+
+            // act
+            ref var blockStart = ref metaDb.TryAppendArrayBlock(parentRow: 11, length: 5, out _);
+
+            // assert
+            Assert.True(Unsafe.IsNullRef(ref blockStart));
+            Assert.Equal(next, metaDb.NextCursor);
+        }
+        finally
+        {
+            metaDb.Dispose();
+        }
+    }
+
+    [Fact]
+    public void TryAppendObjectBlock_Should_AppendTheBlock_When_ChunkHasRoomForOneMoreRow()
+    {
+        // arrange
+        const int selectionCount = 3;
+        var template = CreateObjectTemplate(selectionCount);
+        var reference = MetaDb.Create(CommonTestExtensions.CreateArena());
+        var actual = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an object of three selections has five rows
+            FillToFreeSlots(ref reference, freeSlots: 6);
+            FillToFreeSlots(ref actual, freeSlots: 6);
+            var startIndex = actual.NextCursor.Index;
+
+            var refCursor = reference.AppendObjectBlock(
+                template,
+                parentRow: 9,
+                excludedRowOffsets: []);
+
+            // act
+            ref var blockStart = ref actual.TryAppendObjectBlock(
+                template,
+                parentRow: 9,
+                selectionCount,
+                out var cursor);
+
+            // assert
+            Assert.True(Unsafe.AreSame(ref blockStart, ref actual.RowRef(refCursor)));
+            Assert.Equal(refCursor, cursor);
+            Assert.Equal(reference.NextCursor, actual.NextCursor);
+            AssertRowsEqual(ref reference, ref actual, startIndex, selectionCount + 2);
+        }
+        finally
+        {
+            reference.Dispose();
+            actual.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(3)]
+    public void TryAppendObjectBlock_Should_AppendNothing_When_ChunkHasNoRoomForOneMoreRow(int freeSlots)
+    {
+        // arrange
+        const int selectionCount = 3;
+        var template = CreateObjectTemplate(selectionCount);
+        var metaDb = MetaDb.Create(CommonTestExtensions.CreateArena());
+
+        try
+        {
+            // an object of three selections has five rows, so five free slots leave none after it
+            FillToFreeSlots(ref metaDb, freeSlots);
+            var next = metaDb.NextCursor;
+
+            // act
+            ref var blockStart = ref metaDb.TryAppendObjectBlock(
+                template,
+                parentRow: 9,
+                selectionCount,
+                out _);
+
+            // assert
+            Assert.True(Unsafe.IsNullRef(ref blockStart));
+            Assert.Equal(next, metaDb.NextCursor);
+        }
+        finally
+        {
+            metaDb.Dispose();
+        }
+    }
+
+    [Fact]
+    public void GetBlockRow_Should_ReturnTheRowAtTheOffset_When_BlockIsContiguous()
+    {
+        // arrange
+        var template = CreateObjectTemplate(selectionCount: 3);
+        var startCursor = _metaDb.AppendObjectBlock(template, parentRow: 9, excludedRowOffsets: []);
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows: 4);
+
+        // act
+        ref var row = ref MetaDb.GetBlockRow(ref blockStart, rowOffset: 2);
+
+        // assert
+        Assert.True(Unsafe.AreSame(ref row, ref _metaDb.RowRef(startCursor + 2)));
+    }
+
+    [Fact]
+    public void WriteReference_Should_PreserveSlotMetadata_When_ValueIsWritten()
+    {
+        // arrange
+        var template = CreateObjectTemplate(selectionCount: 3);
+        var startCursor = _metaDb.AppendObjectBlock(
+            template,
+            parentRow: 9,
+            excludedRowOffsets: [1]);
+        var value = _metaDb.AppendArrayBlock(parentRow: (startCursor + 1).Value, length: 0);
+
+        // act
+        MetaDb.WriteReference(ref _metaDb.RowRef(startCursor + 1), value);
+
+        // assert
+        var expected = new DbRow(
+            ElementTokenType.Reference,
+            location: value.Value,
+            parentRow: startCursor.Value,
+            operationReferenceId: 11,
+            operationReferenceType: OperationReferenceType.Selection,
+            flags: ElementFlags.IsNullable | ElementFlags.IsExcluded);
+        Assert.Equal(expected, _metaDb.Get(startCursor + 1));
+    }
+
+    [Fact]
+    public void WriteNewObjectScalarLeaf_Should_PreserveSlotMetadata_When_ValueIsWritten()
+    {
+        // arrange
+        var template = CreateObjectTemplate(selectionCount: 3);
+        var startCursor = _metaDb.AppendObjectBlock(
+            template,
+            parentRow: 9,
+            excludedRowOffsets: [1]);
+        ref var blockStart = ref _metaDb.TryGetContiguousObjectBlock(startCursor, numberOfRows: 4);
+
+        // act
+        MetaDb.WriteNewObjectScalarLeaf(
+            ref blockStart,
+            rowOffset: 1,
+            ElementTokenType.Number,
+            location: 123,
+            sizeOrLength: 45,
+            sourceDocumentId: 2);
+
+        // assert
+        var expected = new DbRow(
+            ElementTokenType.Number,
+            location: 123,
+            sizeOrLength: 45,
+            sourceDocumentId: 2,
+            parentRow: startCursor.Value,
+            operationReferenceId: 11,
+            operationReferenceType: OperationReferenceType.Selection,
+            flags: ElementFlags.IsNullable | ElementFlags.IsExcluded | ElementFlags.SourceResult);
+        Assert.Equal(expected, _metaDb.Get(startCursor + 1));
+    }
+
+    private static byte[] CreateObjectTemplate(int selectionCount)
+    {
+        var bytes = new byte[(selectionCount + 2) * DbRow.Size];
+        var startRow = new DbRow(
+            ElementTokenType.StartObject,
+            sizeOrLength: selectionCount,
+            operationReferenceId: 10,
+            operationReferenceType: OperationReferenceType.SelectionSet,
+            numberOfRows: selectionCount + 1);
+        MemoryMarshal.Write(bytes, in startRow);
+        var offset = DbRow.Size;
+
+        for (var i = 0; i < selectionCount; i++)
+        {
+            // Slot 0 holds a synthesized __typename string, so a non-zero value is copied too.
+            var propRow = new DbRow(
+                i == 0 ? ElementTokenType.String : ElementTokenType.None,
+                location: i == 0 ? 10 : 0,
+                operationReferenceId: 11 + i,
+                operationReferenceType: OperationReferenceType.Selection,
+                flags: i == 0 ? ElementFlags.IsNullable : ElementFlags.None);
+            MemoryMarshal.Write(bytes.AsSpan(offset), in propRow);
+            offset += DbRow.Size;
+        }
+
+        var endRow = new DbRow(ElementTokenType.EndObject);
+        MemoryMarshal.Write(bytes.AsSpan(offset), in endRow);
+        return bytes;
+    }
+
+    private static void AssertRowsEqual(ref MetaDb expected, ref MetaDb actual, int startIndex, int count)
+    {
+        var expectedRows = new DbRow[count];
+        var actualRows = new DbRow[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            var cursor = CreateCursor(startIndex + i);
+            expectedRows[i] = expected.Get(cursor);
+            actualRows[i] = actual.Get(cursor);
+        }
+
+        Assert.Equal(expectedRows, actualRows);
     }
 
     public void Dispose() => _metaDb.Dispose();

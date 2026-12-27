@@ -237,6 +237,54 @@ public sealed class FixedSizeArrayPoolTests
         Assert.Equal(3, rented.Distinct(ReferenceEqualityComparer.Instance).Count());
     }
 
+    [Fact]
+    public void Rent_Should_ReturnArrayOutsideOfSmallObjectHeap_When_ArrayIsSmall()
+    {
+        // arrange
+        using var pool = new FixedSizeArrayPool(
+            poolId: 1,
+            ArraySize,
+            [1, 2],
+            TimeSpan.FromMinutes(10),
+            preAllocate: true);
+
+        // act
+        // the first array is pre-allocated, the second fills a slot, the third exceeds the pool.
+        var rented = RentMany(pool, 3);
+
+        // assert
+        // a new array on the small object heap would be in generation 0.
+        Assert.All(rented, array => Assert.Equal(GC.MaxGeneration, GC.GetGeneration(array)));
+    }
+
+    [Fact]
+    public void Rent_Should_ReturnClearedArray_When_ArrayIsNew()
+    {
+        // arrange
+        // collected arrays leave their bytes in the memory that new arrays are allocated from.
+        const int arraySize = 4096;
+
+        for (var i = 0; i < 100; i++)
+        {
+            GC.AllocateArray<byte>(arraySize, pinned: true).AsSpan().Fill(byte.MaxValue);
+        }
+
+        GC.Collect();
+        using var pool = new FixedSizeArrayPool(
+            poolId: 1,
+            arraySize,
+            [1, 2],
+            TimeSpan.FromMinutes(10),
+            preAllocate: true);
+
+        // act
+        // the first array is pre-allocated, the second fills a slot, the third exceeds the pool.
+        var rented = RentMany(pool, 3);
+
+        // assert
+        Assert.All(rented, array => Assert.Equal(new byte[arraySize], array));
+    }
+
     private static FixedSizeArrayPool CreatePool(params int[] levels)
         => new(poolId: 1, ArraySize, levels, TimeSpan.FromMinutes(10), preAllocate: false);
 

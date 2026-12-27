@@ -1,3 +1,4 @@
+using HotChocolate.Fusion.Execution.Results;
 using HotChocolate.Fusion.Text.Json;
 
 namespace HotChocolate.Fusion.Execution.Clients;
@@ -13,6 +14,10 @@ public sealed class SourceSchemaResult : IDisposable
     private static ReadOnlySpan<byte> ExtensionsProperty => "extensions"u8;
     private readonly SourceResultDocument _document;
     private readonly IDisposable? _documentOwner;
+    private readonly TargetCursorPathSource? _pathSource;
+    private readonly int _pathCursor;
+    private CompactPath _path;
+    private bool _isPathCreated;
     private SourceSchemaErrors? _errors;
     private bool _errorsParsed;
 
@@ -51,7 +56,30 @@ public sealed class SourceSchemaResult : IDisposable
             errors,
             // The errors of a shared document are routed per result, so a result that shares one
             // never reads its errors from the document.
-            errorsParsed: errors is not null || documentOwner is not null)
+            errorsParsed: errors is not null || documentOwner is not null,
+            pathSource: null,
+            pathCursor: 0)
+    {
+    }
+
+    internal SourceSchemaResult(
+        in VariableValues variables,
+        SourceResultDocument document,
+        SourceResultDocumentOwner? documentOwner = null,
+        SourceResultElement? lookupData = null,
+        SourceSchemaErrors? errors = null,
+        FinalMessage final = FinalMessage.Undefined)
+        : this(
+            variables.RawPath,
+            document,
+            final,
+            documentOwner ?? (IDisposable)document,
+            variables.AdditionalPaths,
+            lookupData,
+            errors,
+            errorsParsed: errors is not null || documentOwner is not null,
+            variables.PathSource,
+            variables.PathCursor)
     {
     }
 
@@ -63,24 +91,36 @@ public sealed class SourceSchemaResult : IDisposable
         CompactPathSegment additionalPaths,
         SourceResultElement? lookupData,
         SourceSchemaErrors? errors,
-        bool errorsParsed)
+        bool errorsParsed,
+        TargetCursorPathSource? pathSource,
+        int pathCursor)
     {
         ArgumentNullException.ThrowIfNull(document);
 
         _document = document;
         _documentOwner = documentOwner;
+        _pathSource = pathSource;
+        _pathCursor = pathCursor;
+        _path = path;
+        _isPathCreated = pathSource is null;
         _errors = errors;
         _errorsParsed = errorsParsed;
         AdditionalPaths = additionalPaths;
         LookupData = lookupData;
-        Path = path;
         Final = final;
     }
 
     /// <summary>
     /// Gets the primary path in the composite result into which this source schema result will be merged.
     /// </summary>
-    public CompactPath Path { get; }
+    public CompactPath Path
+        => _isPathCreated ? _path : _pathSource!.CreatePath(_pathCursor);
+
+    internal TargetCursorPathSource? PathSource => _pathSource;
+
+    internal int PathCursor => _pathCursor;
+
+    internal CompactPath RawPath => _path;
 
     /// <summary>
     /// Gets the additional paths in the composite result into which this source schema result will
@@ -151,6 +191,19 @@ public sealed class SourceSchemaResult : IDisposable
     /// </summary>
     public FinalMessage Final { get; }
 
+    /// <summary>
+    /// Creates <see cref="Path"/> if it does not exist yet. Reading the path does not access the
+    /// result store afterwards.
+    /// </summary>
+    internal void ResolvePath()
+    {
+        if (!_isPathCreated)
+        {
+            _path = _pathSource!.CreatePath(_pathCursor);
+            _isPathCreated = true;
+        }
+    }
+
     internal SourceSchemaResult WithPath(CompactPath path, CompactPathSegment additionalPaths)
         => new(
             path,
@@ -160,7 +213,22 @@ public sealed class SourceSchemaResult : IDisposable
             additionalPaths,
             LookupData,
             _errors,
-            _errorsParsed);
+            _errorsParsed,
+            pathSource: null,
+            pathCursor: 0);
+
+    internal SourceSchemaResult WithPath(in VariableValues variables)
+        => new(
+            variables.RawPath,
+            _document,
+            Final,
+            documentOwner: null,
+            variables.AdditionalPaths,
+            LookupData,
+            _errors,
+            _errorsParsed,
+            variables.PathSource,
+            variables.PathCursor);
 
     /// <summary>
     /// Releases this result's hold on the underlying result document.

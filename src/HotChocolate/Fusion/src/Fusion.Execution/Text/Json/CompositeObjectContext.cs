@@ -35,6 +35,12 @@ internal readonly struct CompositeObjectContext
     /// </summary>
     public SelectionSet? SelectionSet => _selectionSet;
 
+    internal CompositeResultDocument Document => _document;
+
+    internal CompositeResultDocument.Cursor ObjectStartCursor => _objectStartCursor;
+
+    internal int NumberOfRows => _numberOfRows;
+
     /// <summary>
     /// Gets a value indicating whether the properties of the object are the selections of
     /// <see cref="SelectionSet"/>.
@@ -52,8 +58,10 @@ internal readonly struct CompositeObjectContext
         Debug.Assert(HasSelectionProperties);
 
         var valueCursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(_selectionSet!, selection);
-        Debug.Assert(_document._metaDb.GetElementTokenType(valueCursor - 1) is ElementTokenType.PropertyName);
-        Debug.Assert(_document._metaDb.Get(valueCursor - 1).OperationReferenceId == selection.Id);
+        Debug.Assert(
+            _document._metaDb.Get(valueCursor).OperationReferenceType
+                is CompositeResultDocument.OperationReferenceType.Selection);
+        Debug.Assert(_document._metaDb.Get(valueCursor).OperationReferenceId == selection.Id);
         return new CompositeResultElement(_document, valueCursor);
     }
 
@@ -63,26 +71,26 @@ internal readonly struct CompositeObjectContext
         out CompositeResultElement value,
         out Selection selection)
     {
-        // An object that a selection set describes resolves the property by its selection;
-        // a single row (EndObject only) has no properties.
+        // Only an object that a selection set describes has properties;
+        // a single row (EndObject only) has none.
         if (_selectionSet is { } selectionSet && _numberOfRows != 1)
         {
             if (selectionSet.TryGetSelection(propertyName, out var found))
             {
                 selection = found;
                 var valueCursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(selectionSet, found);
-                Debug.Assert(_document._metaDb.GetElementTokenType(valueCursor - 1) is ElementTokenType.PropertyName);
-                Debug.Assert(_document._metaDb.Get(valueCursor - 1).OperationReferenceId == found.Id);
+                Debug.Assert(
+                    _document._metaDb.Get(valueCursor).OperationReferenceType
+                        is CompositeResultDocument.OperationReferenceType.Selection);
+                Debug.Assert(_document._metaDb.Get(valueCursor).OperationReferenceId == found.Id);
                 value = new CompositeResultElement(_document, valueCursor);
                 return true;
             }
-
-            value = default;
-            selection = null!;
-            return false;
         }
 
-        return TryGetRawObjectProperty(propertyName, out value, out selection);
+        value = default;
+        selection = null!;
+        return false;
     }
 
     public bool TryGetVisibleProperty(
@@ -93,7 +101,7 @@ internal readonly struct CompositeObjectContext
         if (_selectionSet is not null && _selectionSet.TryGetSelection(responseName, out selection))
         {
             var cursor = _objectStartCursor + CompositeResultDocument.GetValueRowOffset(_selectionSet, selection);
-            var flags = _document._metaDb.GetFlags(cursor - 1);
+            var flags = _document._metaDb.GetFlags(cursor);
             if ((flags & (ElementFlags.IsInternal | ElementFlags.IsExcluded)) == ElementFlags.None)
             {
                 value = new CompositeResultElement(_document, cursor);
@@ -103,36 +111,6 @@ internal readonly struct CompositeObjectContext
 
         value = default;
         selection = null;
-        return false;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool TryGetRawObjectProperty(
-        ReadOnlySpan<byte> propertyName,
-        out CompositeResultElement value,
-        out Selection selection)
-    {
-        // Only one row means it was EndObject.
-        if (_numberOfRows == 1)
-        {
-            value = default;
-            selection = null!;
-            return false;
-        }
-
-        var endCursor = _objectStartCursor + (_numberOfRows - 1);
-
-        if (_document.TryFindPropertyLinear(
-            _objectStartCursor + 1,
-            endCursor,
-            propertyName,
-            out value))
-        {
-            selection = value.AssertSelection();
-            return true;
-        }
-
-        selection = null!;
         return false;
     }
 }

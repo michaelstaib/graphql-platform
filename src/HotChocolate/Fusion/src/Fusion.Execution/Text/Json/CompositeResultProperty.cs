@@ -22,7 +22,6 @@ public readonly struct CompositeResultProperty
 
     /// <summary>
     ///   The name of this property.
-    ///   This allocates a new string instance for each call.
     /// </summary>
     public string Name => Value.GetPropertyName();
 

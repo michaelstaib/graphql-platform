@@ -8,33 +8,37 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HotChocolate.Fusion.Execution.Pipeline;
 
-internal sealed class OperationVariableCoercionMiddleware
+internal sealed class OperationVariableCoercionMiddleware : RequestPipelineStep
 {
     private static readonly ImmutableArray<IVariableValueCollection> s_noVariables = [VariableValueCollection.Empty];
+    private readonly RequestPipelineStep _next;
     private readonly ICoreExecutionDiagnosticEvents _diagnosticEvents;
     private readonly bool _ignoreAdditionalInputFields;
 
     private OperationVariableCoercionMiddleware(
+        RequestDelegate next,
         ICoreExecutionDiagnosticEvents diagnosticEvents,
         FusionRequestOptions options)
     {
+        _next = FromDelegate(next);
         _diagnosticEvents = diagnosticEvents;
         _ignoreAdditionalInputFields = options.IgnoreAdditionalInputFields;
     }
 
-    public ValueTask InvokeAsync(
-        RequestContext context,
-        RequestDelegate next)
+    public override ValueTask InvokeAsync(RequestContext context)
     {
         var operation = context.GetNormalizedOperation();
 
-        return TryCoerceVariables(
+        if (!TryCoerceVariables(
             context,
             operation.VariableDefinitions,
             _diagnosticEvents,
-            _ignoreAdditionalInputFields)
-            ? next(context)
-            : default;
+            _ignoreAdditionalInputFields))
+        {
+            return default;
+        }
+
+        return _next.InvokeAsync(context);
     }
 
     private static bool TryCoerceVariables(
@@ -118,8 +122,11 @@ internal sealed class OperationVariableCoercionMiddleware
             {
                 var diagnosticEvents = fc.SchemaServices.GetRequiredService<ICoreExecutionDiagnosticEvents>();
                 var options = fc.SchemaServices.GetRequiredService<FusionRequestOptions>();
-                var middleware = new OperationVariableCoercionMiddleware(diagnosticEvents, options);
-                return requestContext => middleware.InvokeAsync(requestContext, next);
+                var middleware = new OperationVariableCoercionMiddleware(
+                    next,
+                    diagnosticEvents,
+                    options);
+                return middleware.Delegate;
             },
             WellKnownRequestMiddleware.OperationVariableCoercionMiddleware);
 }

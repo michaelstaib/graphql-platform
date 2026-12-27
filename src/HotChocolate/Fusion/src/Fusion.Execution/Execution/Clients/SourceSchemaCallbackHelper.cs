@@ -20,12 +20,17 @@ internal static class SourceSchemaCallbackHelper
     /// <param name="context">The current operation plan execution context.</param>
     /// <param name="node">The execution node that produced the request.</param>
     /// <param name="configuration">The transport configuration providing the callbacks.</param>
+    /// <param name="client">The client that sends the request.</param>
     public static void ConfigureCallbacks(
         GraphQLHttpRequest request,
         OperationPlanContext context,
         ExecutionNode node,
-        HttpSourceSchemaClientConfiguration configuration)
+        HttpSourceSchemaClientConfiguration configuration,
+        GraphQLHttpClient client)
     {
+        // Any other client can change the hooks of the request while it is sent.
+        request.HasFinalCallbacks = client is DefaultGraphQLHttpClient;
+
         if (configuration.OnBeforeSend is null && configuration.OnAfterReceive is null)
         {
             return;

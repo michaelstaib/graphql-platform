@@ -6,21 +6,23 @@ namespace HotChocolate.Fusion.Text.Json;
 public sealed class PathSegmentPoolTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Create_Should_ReserveOnlyInitialLevel_When_MaximumLevelIsLarge(bool preAllocate)
+    [InlineData(false, 0)]
+    [InlineData(true, 4)]
+    public void Create_Should_ReserveOnlyPreAllocatedLevel_When_MaximumLevelIsLarge(
+        bool preAllocate,
+        int capacity)
     {
         // arrange
         // act
         using var pool = new PathSegmentPool(64, [4, 13620260], TimeSpan.FromMinutes(1), preAllocate);
 
         // assert
-        Assert.Equal(4, pool.Capacity);
+        Assert.Equal(capacity, pool.Capacity);
         Assert.Equal(0, pool.InUse);
     }
 
     [Theory]
-    [InlineData(0, 4)]
+    [InlineData(0, 0)]
     [InlineData(1, 4)]
     [InlineData(4, 4)]
     [InlineData(5, 8)]
@@ -279,6 +281,53 @@ public sealed class PathSegmentPoolTests
         Assert.Equal(count, pool.InUse);
         Assert.Equal(count, new HashSet<int[]?>(second, ReferenceEqualityComparer.Instance).Count);
         Assert.Equal(4093, second.Intersect(first, ReferenceEqualityComparer.Instance).Count());
+    }
+
+    [Fact]
+    public void Rent_Should_ReuseEveryPage_When_PageTableGrewBeforeTrim()
+    {
+        // arrange
+        using var pool = new PathSegmentPool(
+            segmentArraySize: 64,
+            levels: [4096, 8192, 20480],
+            trimInterval: TimeSpan.FromMinutes(1),
+            preAllocate: false);
+        var first = new int[]?[20480];
+        pool.Rent(first);
+        pool.Return(first);
+        pool.Trim();
+        pool.Trim();
+        var second = new int[]?[20480];
+        var third = new int[]?[20480];
+
+        // act
+        pool.Rent(second);
+        pool.Return(second);
+        pool.Rent(third);
+
+        // assert
+        Assert.Equal(20480, pool.Capacity);
+        Assert.Equal(4096, second.Intersect(first, ReferenceEqualityComparer.Instance).Count());
+        Assert.True(
+            new HashSet<int[]?>(second, ReferenceEqualityComparer.Instance).SetEquals(third));
+    }
+
+    [Fact]
+    public void Return_Should_DropArrays_When_EveryPageIsFull()
+    {
+        // arrange
+        using var pool = new PathSegmentPool(64, [4096, 12288], TimeSpan.FromMinutes(1), false);
+        var first = new int[]?[12300];
+        pool.Rent(first);
+        var second = new int[]?[12300];
+
+        // act
+        pool.Return(first);
+        pool.Rent(second);
+
+        // assert
+        Assert.Equal(12288, pool.Capacity);
+        Assert.Equal(12288, second.Intersect(first, ReferenceEqualityComparer.Instance).Count());
     }
 
     [Fact]

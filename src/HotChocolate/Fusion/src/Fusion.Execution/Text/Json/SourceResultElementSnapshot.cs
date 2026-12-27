@@ -71,7 +71,7 @@ internal readonly ref struct SourceResultElementSnapshot
     /// <exception cref="ObjectDisposedException">
     /// The parent <see cref="SourceResultDocument"/> has been disposed.
     /// </exception>
-    public int GetArrayLength() => _parent.GetArrayLength(_row);
+    public int GetArrayLength() => _parent.GetArrayLength(in _row);
 
     /// <summary>
     /// Gets the number of properties in the current object.
@@ -89,14 +89,14 @@ internal readonly ref struct SourceResultElementSnapshot
     /// Gets for every property of this object, in the order of the properties, the selection of
     /// <paramref name="selectionSet"/> whose response name is the name of the property, or
     /// <c>null</c> for a property that the selection set does not select. Returns <c>null</c> when
-    /// the properties of the object have to be looked up by their names.
+    /// the properties of the object have to be looked up by their names or the value is no object.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Selection?[]? GetPropertySelections(SelectionSet selectionSet)
     {
         var shape = _parent.Shape;
 
-        if (shape is null)
+        if (shape is null || _row.TokenType is not JsonTokenType.StartObject)
         {
             return null;
         }
